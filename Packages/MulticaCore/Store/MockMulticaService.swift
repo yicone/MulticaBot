@@ -392,6 +392,67 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         }
     }
 
+    public func steerAgent(
+        text: String,
+        attachments: [URL],
+        in threadId: String,
+        runId: String?
+    ) async throws -> AsyncStream<ChatStreamUpdate> {
+        let trimmedPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachmentCount = attachments.count
+        let delay = stepDelayNanoseconds
+        let primaryAgent = Self.sampleThreads
+            .first(where: { $0.id == threadId })?
+            .primaryAgent ?? Self.sampleAgents[0]
+
+        let agentId = primaryAgent.id
+        let agentName = primaryAgent.name
+        let resolvedRunId = runId ?? "run-904"
+        let ackMessageId = UUID()
+        let runMessageId = UUID()
+
+        return AsyncStream { continuation in
+            let task = Task {
+                func pause() async {
+                    guard delay > 0 else { return }
+                    try? await Task.sleep(nanoseconds: delay)
+                }
+
+                let attachmentSuffix = attachmentCount > 0 ? " (\(attachmentCount) attachment(s))" : ""
+                let ack = ChatMessageItem.agentText(
+                    id: ackMessageId,
+                    senderAgentId: agentId,
+                    senderName: agentName,
+                    markdown: "Steer received for `\(resolvedRunId)`\(attachmentSuffix): applying **\"\(trimmedPrompt)\"** to the active run.",
+                    isStreaming: false
+                )
+                continuation.yield(.upsertMessage(ack))
+
+                await pause()
+                guard !Task.isCancelled else {
+                    continuation.finish()
+                    return
+                }
+
+                continuation.yield(
+                    .updateRunStatus(
+                        messageId: runMessageId,
+                        runId: resolvedRunId,
+                        currentStep: "Steered run: \(trimmedPrompt)",
+                        elapsedSeconds: 28,
+                        appendLog: "[steer] Injected user guidance: \(trimmedPrompt)",
+                        isCompleted: false
+                    )
+                )
+                continuation.finish()
+            }
+
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
     public func submitReviewDecision(
         _ decision: ReviewDecision,
         for issueId: String,

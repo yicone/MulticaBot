@@ -17,6 +17,40 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Hashable, CustomSt
         "multica.server.\(id.uuidString)"
     }
 
+    public static let defaultCloudBaseURL = URL(string: "https://cloud.multica.dev")!
+
+    public static func cloud(
+        id: UUID = UUID(),
+        name: String = "Multica Cloud",
+        baseURL: URL = defaultCloudBaseURL,
+        apiToken: String = "",
+        workspaceId: String
+    ) -> ServerProfile {
+        ServerProfile(
+            id: id,
+            name: name,
+            baseURL: baseURL,
+            apiToken: apiToken,
+            workspaceId: workspaceId
+        )
+    }
+
+    public static func selfHosted(
+        id: UUID = UUID(),
+        name: String = "Self-Hosted Multica",
+        baseURL: URL,
+        apiToken: String = "",
+        workspaceId: String
+    ) -> ServerProfile {
+        ServerProfile(
+            id: id,
+            name: name,
+            baseURL: baseURL,
+            apiToken: apiToken,
+            workspaceId: workspaceId
+        )
+    }
+
     public init(
         id: UUID = UUID(),
         name: String,

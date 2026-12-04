@@ -5,16 +5,20 @@ import Observation
 @Observable
 public final class AgentStore {
     public private(set) var agents: [AgentContact]
+    public private(set) var mode: MulticaDataSourceMode
     public private(set) var isLoading: Bool = false
     public private(set) var lastErrorMessage: String?
 
-    private let service: any MulticaServiceProtocol
+    @ObservationIgnored
+    private var service: any MulticaServiceProtocol
 
     public init(
         service: any MulticaServiceProtocol = MockMulticaService(),
+        mode: MulticaDataSourceMode? = nil,
         initialAgents: [AgentContact] = []
     ) {
         self.service = service
+        self.mode = mode ?? (service is MockMulticaService ? .mock : .live)
         self.agents = initialAgents
     }
 
@@ -30,6 +34,12 @@ public final class AgentStore {
         agents.filter { $0.status != .offline }
     }
 
+    public func setService(_ service: any MulticaServiceProtocol, mode: MulticaDataSourceMode) {
+        self.service = service
+        self.mode = mode
+        self.lastErrorMessage = nil
+    }
+
     public func loadAgents() async {
         isLoading = true
         lastErrorMessage = nil
@@ -38,7 +48,7 @@ public final class AgentStore {
         do {
             agents = try await service.fetchAgents()
         } catch {
-            lastErrorMessage = String(describing: error)
+            lastErrorMessage = error.localizedDescription
         }
     }
 
@@ -49,5 +59,24 @@ public final class AgentStore {
     public func updateStatus(_ status: AgentStatus, for agentId: String) {
         guard let index = agents.firstIndex(where: { $0.id == agentId }) else { return }
         agents[index].status = status
+    }
+
+    public func upsertAgent(_ agent: AgentContact) {
+        if let index = agents.firstIndex(where: { $0.id == agent.id }) {
+            agents[index] = agent
+        } else {
+            agents.append(agent)
+        }
+    }
+
+    public func applySSEEvent(_ event: MulticaSSEEvent) {
+        switch event {
+        case .agentStatusUpdated(let agentId, let status, _):
+            updateStatus(status, for: agentId)
+        case .agentUpserted(let agent):
+            upsertAgent(agent)
+        default:
+            break
+        }
     }
 }
