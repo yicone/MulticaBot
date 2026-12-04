@@ -1,9 +1,7 @@
 import SwiftUI
 
 /// Monospaced, auto-following log box shared by `LiveRunPillView` and the macOS Inspector.
-///
-/// TODO: Step 4 - Render ANSI colors instead of stripping them once the Inspector
-/// streams raw terminal output.
+/// ANSI colour and bold sequences are rendered; other escape sequences are dropped.
 struct TerminalLogView: View {
     let lines: [String]
     var isLive: Bool = false
@@ -69,10 +67,8 @@ private struct TerminalLogLine: View {
     let text: String
 
     var body: some View {
-        let clean = ANSIEscape.strip(text)
-        Text(clean)
+        Text(ANSIEscape.attributed(text, defaultColor: tint(for: ANSIEscape.strip(text))))
             .font(.system(.caption, design: .monospaced))
-            .foregroundStyle(tint(for: clean))
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -103,6 +99,98 @@ enum ANSIEscape {
     static func strip(_ text: String) -> String {
         guard text.contains("\u{1B}") else { return text }
         return text.replacing(/\u{1B}\[[0-9;?]*[ -\/]*[@-~]/, with: "")
+    }
+
+    /// Applies SGR foreground colours and bold (`ESC[…m`). Text outside any colour sequence
+    /// uses `defaultColor`.
+    static func attributed(_ text: String, defaultColor: Color) -> AttributedString {
+        guard text.contains("\u{1B}") else {
+            var plain = AttributedString(text)
+            plain.foregroundColor = defaultColor
+            return plain
+        }
+
+        var output = AttributedString()
+        var color: Color?
+        var isBold = false
+        var cursor = text.startIndex
+
+        func append(_ segment: Substring) {
+            guard !segment.isEmpty else { return }
+            var piece = AttributedString(String(segment))
+            piece.foregroundColor = color ?? defaultColor
+            if isBold {
+                piece.inlinePresentationIntent = .stronglyEmphasized
+            }
+            output.append(piece)
+        }
+
+        for match in text.matches(of: /\u{1B}\[([0-9;?]*)[ -\/]*([@-~])/) {
+            append(text[cursor..<match.range.lowerBound])
+            cursor = match.range.upperBound
+            guard match.output.2 == "m" else { continue }
+
+            var codes = match.output.1.split(separator: ";").compactMap { Int($0) }
+            if codes.isEmpty {
+                codes = [0]
+            }
+            var index = 0
+            while index < codes.count {
+                let code = codes[index]
+                switch code {
+                case 0:
+                    color = nil
+                    isBold = false
+                case 1:
+                    isBold = true
+                case 22:
+                    isBold = false
+                case 30...37:
+                    color = basicColor(code - 30)
+                case 90...97:
+                    color = basicColor(code - 90)
+                case 39:
+                    color = nil
+                case 38, 48:
+                    // Extended colour: `38;5;n` or `38;2;r;g;b`. Backgrounds are skipped.
+                    let isForeground = code == 38
+                    if index + 2 < codes.count, codes[index + 1] == 5 {
+                        if isForeground, codes[index + 2] < 16 {
+                            color = basicColor(codes[index + 2] % 8)
+                        }
+                        index += 2
+                    } else if index + 4 < codes.count, codes[index + 1] == 2 {
+                        if isForeground {
+                            color = Color(
+                                red: Double(codes[index + 2]) / 255,
+                                green: Double(codes[index + 3]) / 255,
+                                blue: Double(codes[index + 4]) / 255
+                            )
+                        }
+                        index += 4
+                    }
+                default:
+                    break
+                }
+                index += 1
+            }
+        }
+        append(text[cursor...])
+        return output
+    }
+
+    /// The eight ANSI colours, tuned for the log box's dark background.
+    private static func basicColor(_ index: Int) -> Color {
+        switch index {
+        case 0: return .gray
+        case 1: return .red
+        case 2: return .green
+        case 3: return .yellow
+        case 4: return Color(red: 0.45, green: 0.65, blue: 1)
+        case 5: return .pink
+        case 6: return .cyan
+        default: return .white
+        }
     }
 }
 

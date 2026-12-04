@@ -9,28 +9,47 @@
 /* Begin PBXBuildFile section */
 		011E069BF847F2D3DFB12CB7 /* MulticaMenuBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B218F8C7534B707CAB16D4D /* MulticaMenuBarView.swift */; platformFilters = (macos, ); };
 		02E9D4998A687EB980FF4A58 /* BlockerAlertCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02F022B2D6A0AF05AE9D38ED /* BlockerAlertCard.swift */; };
+		04D7CE7A95598D0D3D5FA19E /* IOSPlatformServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9935CD56D5A851571FEC9CE /* IOSPlatformServices.swift */; platformFilters = (ios, ); };
 		13C1FCD51F2577118BF6564E /* MainShellRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E362383EE15046BFDFA9F48 /* MainShellRouter.swift */; };
 		1705A98257983190784714E9 /* ReviewDiffContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB73BB7E16D974F82DBDA4CF /* ReviewDiffContext.swift */; };
 		1D4A22F0A31D099B615740D9 /* ReviewInboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9ECB36701438FD4B3852E4EE /* ReviewInboxView.swift */; };
+		1FC32AE6F0BCC024FFD1EBC0 /* GlobalHotKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD601B72D8100CE9A79C913E /* GlobalHotKey.swift */; platformFilters = (macos, ); };
+		29F74C68BF776C7A7E692598 /* MulticaBotWidgetBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C5ACE58A7710BDC46E0EBC2 /* MulticaBotWidgetBundle.swift */; };
 		2BFA24B40551AC44A6833828 /* LocalDaemonMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = E35F2CAF1B4944D56C0A9055 /* LocalDaemonMonitor.swift */; platformFilters = (macos, ); };
 		417BFF6D7773131FFE4A0221 /* ReviewGateNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E3C3DDD77FF70C4D22C8D15 /* ReviewGateNotificationManager.swift */; platformFilters = (ios, ); };
+		45A6F6E80610A7A09BDD9193 /* MulticaRunLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DC9D023E711273F25098195 /* MulticaRunLiveActivity.swift */; };
+		467B971B924EACE2ECD3F863 /* DiffSyntaxHighlighter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9532A391731AE421A0D1216 /* DiffSyntaxHighlighter.swift */; };
+		49677351A54F65D707D58332 /* LocalDaemonModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E808D573B65F931E62C0305 /* LocalDaemonModels.swift */; platformFilters = (macos, ); };
+		4BB865296BA709D0281E52EC /* MulticaRunAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = F99EE557E2E5D5E6DCE5ACAD /* MulticaRunAttributes.swift */; };
 		50D9EFB29DAEBD06FE5E03E4 /* ChatBubbleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A028BF0DF7CECFCE0EB2B93 /* ChatBubbleView.swift */; };
 		527C6D590195709E756A51E5 /* ReviewGateCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25FC2F4772BEE05F76664FED /* ReviewGateCard.swift */; };
 		5A1091BD1284E63A0BCCBA04 /* ConversationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4FCEC21E974A181C70026D5 /* ConversationView.swift */; };
 		5E42B559DBD1103CF52CEE83 /* DetailInspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCD800FC77F19D95562C8C5B /* DetailInspectorView.swift */; platformFilters = (macos, ); };
 		652A75CDC486F3B0C66C6779 /* StatusPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C59B92CEB5B9771DB30A67F9 /* StatusPresentation.swift */; };
+		6A62B2D41114154CC7D7AB6A /* MacPlatformServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC347786DA2C5F286C55D67 /* MacPlatformServices.swift */; platformFilters = (macos, ); };
 		70515DBDA7540258792832E8 /* TerminalLogView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BEA97D05036B08692D6F782 /* TerminalLogView.swift */; };
+		7431E73F53D6EC12E69C9A21 /* ShellDeepLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9033006F3BB75A071EFDBCDE /* ShellDeepLink.swift */; };
 		88218BB3F407D78AAC1BEDFD /* DesktopSplitShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3185A2F59EAC31EFD7C4428C /* DesktopSplitShell.swift */; };
 		919045F83715961B1B5AE031 /* StatusPillView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3AFE13C509B54F7280DAFC1 /* StatusPillView.swift */; };
+		952192CB81A265ADFD7C7570 /* RunLiveActivityController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38F097B838754068F8E20B7C /* RunLiveActivityController.swift */; platformFilters = (ios, ); };
+		9DD6164E966519E6E0A4AEF6 /* InspectorContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1336C750D164D6B148DE627 /* InspectorContent.swift */; platformFilters = (macos, ); };
 		9E95D22561226C9A7AE2D10E /* PreviewSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86C23A305BA985F3F9B7535F /* PreviewSupport.swift */; };
+		A2D661F8090D544635D74649 /* MulticaRunAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = F99EE557E2E5D5E6DCE5ACAD /* MulticaRunAttributes.swift */; platformFilters = (ios, ); };
 		B4ABD7B87D399843AC84F449 /* MobileTabShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29A1450CBF799E60A65D98AD /* MobileTabShell.swift */; };
 		B7D4C0F4EB1A855EE869745D /* AgentsRuntimesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71D245C8A19462C28E39039E /* AgentsRuntimesView.swift */; };
+		B98AC32C8AC4282970E620B0 /* MulticaBotWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 12020DAB8C5818D8549760BD /* MulticaBotWidgets.appex */; platformFilters = (ios, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		BE32228F5C0B22CD9D12E777 /* QuickDispatchPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6785DB85546001E9EB43D2B /* QuickDispatchPanel.swift */; platformFilters = (macos, ); };
 		C48737F23493E985FBA4DCCB /* MainRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C788AC6C4E747B579E298D6 /* MainRootView.swift */; };
+		C9222CBC34F4B53E3D3EEBE5 /* LocalDaemonProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2E7F1FA084EE80327F520FD /* LocalDaemonProbe.swift */; platformFilters = (macos, ); };
+		C967571044E16632926380D2 /* BackgroundTaskHold.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BEDA4AB24CADD93BB4F04C1 /* BackgroundTaskHold.swift */; platformFilters = (ios, ); };
 		CEE711CE6178EC50C2453E3A /* CodeDiffView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFB0B171644DD790BE890C4E /* CodeDiffView.swift */; };
 		D3BAC2B7C2D831FDC6B7EB40 /* MentionSuggestion.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3684265B68BD49C6BCCAE95 /* MentionSuggestion.swift */; };
+		D5E81D16FA548BEDC165A7A8 /* MulticaTaskDispatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD02D5EDC2815B6C695114EF /* MulticaTaskDispatcher.swift */; platformFilters = (ios, ); };
 		D9342C8429ABDE0E243E2CDB /* DispatchMulticaTaskIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AEEE5431383A95607FCBACEB /* DispatchMulticaTaskIntent.swift */; platformFilters = (ios, ); };
+		DAC9306343B48BF914963865 /* LocalDaemonStatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 547809DFB4144271F1E0C9F3 /* LocalDaemonStatusView.swift */; platformFilters = (macos, ); };
 		DBBE08681757B8DC2CE89004 /* LiveRunPillView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C45EB029A09259CEC1135A36 /* LiveRunPillView.swift */; };
 		DC53DA4510FB0265356F04F7 /* MulticaCore in Frameworks */ = {isa = PBXBuildFile; productRef = 360CD2046EC2E2B5EBB2FB0B /* MulticaCore */; };
+		DF0CE81D1129F66F9E03B5E7 /* LocalDaemonController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50055265E02FE24ACA5BA34D /* LocalDaemonController.swift */; platformFilters = (macos, ); };
 		E47C8B669AA6539720FF0DC1 /* AgentAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ED0705AC159ED9173411B80 /* AgentAvatarView.swift */; };
 		ED156DCAE49451F29F6039C3 /* OmniComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 633A5AFED3B302FBE5F1013A /* OmniComposerView.swift */; };
 		EE7D1B22BB3CDD021272316F /* MulticaBotApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63C537E335992499F0FFE170 /* MulticaBotApp.swift */; };
@@ -38,35 +57,77 @@
 		FC2E0DA8EC9DAB5A06997C0E /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7364C0FF4C35DA2B68604E65 /* SidebarView.swift */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		AB36F7B261FE9BC9A869D7B5 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 09F87F6BA8FBCF98FBA22A72 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F92B7B14CA8B21A89F0AE46E;
+			remoteInfo = MulticaBotWidgets;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		B540CE679F2B11601081F59E /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				B98AC32C8AC4282970E620B0 /* MulticaBotWidgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
 		02F022B2D6A0AF05AE9D38ED /* BlockerAlertCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlockerAlertCard.swift; sourceTree = "<group>"; };
 		0A028BF0DF7CECFCE0EB2B93 /* ChatBubbleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatBubbleView.swift; sourceTree = "<group>"; };
 		0B323AF40BBDC22A17D26E3A /* MulticaBot.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MulticaBot.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		0C5ACE58A7710BDC46E0EBC2 /* MulticaBotWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticaBotWidgetBundle.swift; sourceTree = "<group>"; };
 		0ED0705AC159ED9173411B80 /* AgentAvatarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentAvatarView.swift; sourceTree = "<group>"; };
+		12020DAB8C5818D8549760BD /* MulticaBotWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = MulticaBotWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		25FC2F4772BEE05F76664FED /* ReviewGateCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewGateCard.swift; sourceTree = "<group>"; };
 		29A1450CBF799E60A65D98AD /* MobileTabShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileTabShell.swift; sourceTree = "<group>"; };
 		2C788AC6C4E747B579E298D6 /* MainRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainRootView.swift; sourceTree = "<group>"; };
 		2E3C3DDD77FF70C4D22C8D15 /* ReviewGateNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewGateNotificationManager.swift; sourceTree = "<group>"; };
 		3185A2F59EAC31EFD7C4428C /* DesktopSplitShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSplitShell.swift; sourceTree = "<group>"; };
+		38F097B838754068F8E20B7C /* RunLiveActivityController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunLiveActivityController.swift; sourceTree = "<group>"; };
 		3DC9D023E711273F25098195 /* MulticaRunLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticaRunLiveActivity.swift; sourceTree = "<group>"; };
+		50055265E02FE24ACA5BA34D /* LocalDaemonController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDaemonController.swift; sourceTree = "<group>"; };
+		547809DFB4144271F1E0C9F3 /* LocalDaemonStatusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDaemonStatusView.swift; sourceTree = "<group>"; };
 		5B218F8C7534B707CAB16D4D /* MulticaMenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticaMenuBarView.swift; sourceTree = "<group>"; };
 		633A5AFED3B302FBE5F1013A /* OmniComposerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniComposerView.swift; sourceTree = "<group>"; };
 		63C537E335992499F0FFE170 /* MulticaBotApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticaBotApp.swift; sourceTree = "<group>"; };
+		6BEDA4AB24CADD93BB4F04C1 /* BackgroundTaskHold.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundTaskHold.swift; sourceTree = "<group>"; };
 		6E362383EE15046BFDFA9F48 /* MainShellRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainShellRouter.swift; sourceTree = "<group>"; };
 		71D245C8A19462C28E39039E /* AgentsRuntimesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsRuntimesView.swift; sourceTree = "<group>"; };
 		7364C0FF4C35DA2B68604E65 /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
 		7BEA97D05036B08692D6F782 /* TerminalLogView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalLogView.swift; sourceTree = "<group>"; };
 		86C23A305BA985F3F9B7535F /* PreviewSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewSupport.swift; sourceTree = "<group>"; };
+		8E808D573B65F931E62C0305 /* LocalDaemonModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDaemonModels.swift; sourceTree = "<group>"; };
+		9033006F3BB75A071EFDBCDE /* ShellDeepLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellDeepLink.swift; sourceTree = "<group>"; };
 		9ECB36701438FD4B3852E4EE /* ReviewInboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewInboxView.swift; sourceTree = "<group>"; };
+		A2E7F1FA084EE80327F520FD /* LocalDaemonProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDaemonProbe.swift; sourceTree = "<group>"; };
+		A50C89B2840988E05219B4B3 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		AD601B72D8100CE9A79C913E /* GlobalHotKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalHotKey.swift; sourceTree = "<group>"; };
 		AEEE5431383A95607FCBACEB /* DispatchMulticaTaskIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DispatchMulticaTaskIntent.swift; sourceTree = "<group>"; };
 		B3684265B68BD49C6BCCAE95 /* MentionSuggestion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MentionSuggestion.swift; sourceTree = "<group>"; };
 		B4FCEC21E974A181C70026D5 /* ConversationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationView.swift; sourceTree = "<group>"; };
+		B9532A391731AE421A0D1216 /* DiffSyntaxHighlighter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiffSyntaxHighlighter.swift; sourceTree = "<group>"; };
+		B9935CD56D5A851571FEC9CE /* IOSPlatformServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSPlatformServices.swift; sourceTree = "<group>"; };
+		BD02D5EDC2815B6C695114EF /* MulticaTaskDispatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticaTaskDispatcher.swift; sourceTree = "<group>"; };
 		C45EB029A09259CEC1135A36 /* LiveRunPillView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveRunPillView.swift; sourceTree = "<group>"; };
 		C59B92CEB5B9771DB30A67F9 /* StatusPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusPresentation.swift; sourceTree = "<group>"; };
 		CC47A033C604E7133A2F63DB /* MulticaCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MulticaCore; path = Packages/MulticaCore; sourceTree = SOURCE_ROOT; };
+		DCC347786DA2C5F286C55D67 /* MacPlatformServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacPlatformServices.swift; sourceTree = "<group>"; };
 		DCD800FC77F19D95562C8C5B /* DetailInspectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailInspectorView.swift; sourceTree = "<group>"; };
 		E35F2CAF1B4944D56C0A9055 /* LocalDaemonMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDaemonMonitor.swift; sourceTree = "<group>"; };
+		F1336C750D164D6B148DE627 /* InspectorContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorContent.swift; sourceTree = "<group>"; };
 		F3AFE13C509B54F7280DAFC1 /* StatusPillView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusPillView.swift; sourceTree = "<group>"; };
+		F6785DB85546001E9EB43D2B /* QuickDispatchPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickDispatchPanel.swift; sourceTree = "<group>"; };
+		F99EE557E2E5D5E6DCE5ACAD /* MulticaRunAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticaRunAttributes.swift; sourceTree = "<group>"; };
 		FB73BB7E16D974F82DBDA4CF /* ReviewDiffContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewDiffContext.swift; sourceTree = "<group>"; };
 		FFB0B171644DD790BE890C4E /* CodeDiffView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodeDiffView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -95,6 +156,7 @@
 			isa = PBXGroup;
 			children = (
 				FFB0B171644DD790BE890C4E /* CodeDiffView.swift */,
+				B9532A391731AE421A0D1216 /* DiffSyntaxHighlighter.swift */,
 				FB73BB7E16D974F82DBDA4CF /* ReviewDiffContext.swift */,
 			);
 			path = Diff;
@@ -103,7 +165,9 @@
 		458D1E685EF87F1382221904 /* MenuBar */ = {
 			isa = PBXGroup;
 			children = (
+				AD601B72D8100CE9A79C913E /* GlobalHotKey.swift */,
 				5B218F8C7534B707CAB16D4D /* MulticaMenuBarView.swift */,
+				F6785DB85546001E9EB43D2B /* QuickDispatchPanel.swift */,
 			);
 			path = MenuBar;
 			sourceTree = "<group>";
@@ -136,10 +200,23 @@
 			);
 			sourceTree = "<group>";
 		};
+		6783211C8325D01689DDE9BC /* WidgetExtension */ = {
+			isa = PBXGroup;
+			children = (
+				A50C89B2840988E05219B4B3 /* Info.plist */,
+				0C5ACE58A7710BDC46E0EBC2 /* MulticaBotWidgetBundle.swift */,
+			);
+			path = WidgetExtension;
+			sourceTree = "<group>";
+		};
 		7C4FC8752B30AF346E5ADD56 /* LocalDaemon */ = {
 			isa = PBXGroup;
 			children = (
+				50055265E02FE24ACA5BA34D /* LocalDaemonController.swift */,
+				8E808D573B65F931E62C0305 /* LocalDaemonModels.swift */,
 				E35F2CAF1B4944D56C0A9055 /* LocalDaemonMonitor.swift */,
+				A2E7F1FA084EE80327F520FD /* LocalDaemonProbe.swift */,
+				547809DFB4144271F1E0C9F3 /* LocalDaemonStatusView.swift */,
 			);
 			path = LocalDaemon;
 			sourceTree = "<group>";
@@ -148,6 +225,7 @@
 			isa = PBXGroup;
 			children = (
 				0B323AF40BBDC22A17D26E3A /* MulticaBot.app */,
+				12020DAB8C5818D8549760BD /* MulticaBotWidgets.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -164,6 +242,7 @@
 			isa = PBXGroup;
 			children = (
 				AEEE5431383A95607FCBACEB /* DispatchMulticaTaskIntent.swift */,
+				BD02D5EDC2815B6C695114EF /* MulticaTaskDispatcher.swift */,
 			);
 			path = Intents;
 			sourceTree = "<group>";
@@ -179,6 +258,7 @@
 				29A1450CBF799E60A65D98AD /* MobileTabShell.swift */,
 				86C23A305BA985F3F9B7535F /* PreviewSupport.swift */,
 				9ECB36701438FD4B3852E4EE /* ReviewInboxView.swift */,
+				9033006F3BB75A071EFDBCDE /* ShellDeepLink.swift */,
 				7364C0FF4C35DA2B68604E65 /* SidebarView.swift */,
 			);
 			path = Navigation;
@@ -190,6 +270,8 @@
 				A9E781856A396B741BBD49CE /* Intents */,
 				F636C11B745118BAD2169032 /* LiveActivities */,
 				13823597AD892E4F4C282663 /* Notifications */,
+				6BEDA4AB24CADD93BB4F04C1 /* BackgroundTaskHold.swift */,
+				B9935CD56D5A851571FEC9CE /* IOSPlatformServices.swift */,
 			);
 			path = iOS;
 			sourceTree = "<group>";
@@ -198,6 +280,7 @@
 			isa = PBXGroup;
 			children = (
 				DCD800FC77F19D95562C8C5B /* DetailInspectorView.swift */,
+				F1336C750D164D6B148DE627 /* InspectorContent.swift */,
 			);
 			path = Inspector;
 			sourceTree = "<group>";
@@ -218,6 +301,7 @@
 				CC2A096CE9A3C205BB77FE2D /* Inspector */,
 				7C4FC8752B30AF346E5ADD56 /* LocalDaemon */,
 				458D1E685EF87F1382221904 /* MenuBar */,
+				DCC347786DA2C5F286C55D67 /* MacPlatformServices.swift */,
 			);
 			path = macOS;
 			sourceTree = "<group>";
@@ -242,7 +326,10 @@
 		F636C11B745118BAD2169032 /* LiveActivities */ = {
 			isa = PBXGroup;
 			children = (
+				6783211C8325D01689DDE9BC /* WidgetExtension */,
+				F99EE557E2E5D5E6DCE5ACAD /* MulticaRunAttributes.swift */,
 				3DC9D023E711273F25098195 /* MulticaRunLiveActivity.swift */,
+				38F097B838754068F8E20B7C /* RunLiveActivityController.swift */,
 			);
 			path = LiveActivities;
 			sourceTree = "<group>";
@@ -256,10 +343,12 @@
 			buildPhases = (
 				B9031E3B946F469D21899199 /* Sources */,
 				05613E93370BC2F449DAF127 /* Frameworks */,
+				B540CE679F2B11601081F59E /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				9A9CB7AF85D208D5F97842B7 /* PBXTargetDependency */,
 			);
 			name = MulticaBot;
 			packageProductDependencies = (
@@ -268,6 +357,23 @@
 			productName = MulticaBot;
 			productReference = 0B323AF40BBDC22A17D26E3A /* MulticaBot.app */;
 			productType = "com.apple.product-type.application";
+		};
+		F92B7B14CA8B21A89F0AE46E /* MulticaBotWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DBDAD90EA1DA0BB44D659078 /* Build configuration list for PBXNativeTarget "MulticaBotWidgets" */;
+			buildPhases = (
+				849585F3A7498129F3751D4B /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MulticaBotWidgets;
+			packageProductDependencies = (
+			);
+			productName = MulticaBotWidgets;
+			productReference = 12020DAB8C5818D8549760BD /* MulticaBotWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -279,6 +385,9 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					335AB705D6650D2FE821EFF5 = {
+						ProvisioningStyle = Automatic;
+					};
+					F92B7B14CA8B21A89F0AE46E = {
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -301,39 +410,65 @@
 			projectRoot = "";
 			targets = (
 				335AB705D6650D2FE821EFF5 /* MulticaBot */,
+				F92B7B14CA8B21A89F0AE46E /* MulticaBotWidgets */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXSourcesBuildPhase section */
+		849585F3A7498129F3751D4B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				29F74C68BF776C7A7E692598 /* MulticaBotWidgetBundle.swift in Sources */,
+				4BB865296BA709D0281E52EC /* MulticaRunAttributes.swift in Sources */,
+				45A6F6E80610A7A09BDD9193 /* MulticaRunLiveActivity.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		B9031E3B946F469D21899199 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				E47C8B669AA6539720FF0DC1 /* AgentAvatarView.swift in Sources */,
 				B7D4C0F4EB1A855EE869745D /* AgentsRuntimesView.swift in Sources */,
+				C967571044E16632926380D2 /* BackgroundTaskHold.swift in Sources */,
 				02E9D4998A687EB980FF4A58 /* BlockerAlertCard.swift in Sources */,
 				50D9EFB29DAEBD06FE5E03E4 /* ChatBubbleView.swift in Sources */,
 				CEE711CE6178EC50C2453E3A /* CodeDiffView.swift in Sources */,
 				5A1091BD1284E63A0BCCBA04 /* ConversationView.swift in Sources */,
 				88218BB3F407D78AAC1BEDFD /* DesktopSplitShell.swift in Sources */,
 				5E42B559DBD1103CF52CEE83 /* DetailInspectorView.swift in Sources */,
+				467B971B924EACE2ECD3F863 /* DiffSyntaxHighlighter.swift in Sources */,
 				D9342C8429ABDE0E243E2CDB /* DispatchMulticaTaskIntent.swift in Sources */,
+				1FC32AE6F0BCC024FFD1EBC0 /* GlobalHotKey.swift in Sources */,
+				04D7CE7A95598D0D3D5FA19E /* IOSPlatformServices.swift in Sources */,
+				9DD6164E966519E6E0A4AEF6 /* InspectorContent.swift in Sources */,
 				DBBE08681757B8DC2CE89004 /* LiveRunPillView.swift in Sources */,
+				DF0CE81D1129F66F9E03B5E7 /* LocalDaemonController.swift in Sources */,
+				49677351A54F65D707D58332 /* LocalDaemonModels.swift in Sources */,
 				2BFA24B40551AC44A6833828 /* LocalDaemonMonitor.swift in Sources */,
+				C9222CBC34F4B53E3D3EEBE5 /* LocalDaemonProbe.swift in Sources */,
+				DAC9306343B48BF914963865 /* LocalDaemonStatusView.swift in Sources */,
+				6A62B2D41114154CC7D7AB6A /* MacPlatformServices.swift in Sources */,
 				C48737F23493E985FBA4DCCB /* MainRootView.swift in Sources */,
 				13C1FCD51F2577118BF6564E /* MainShellRouter.swift in Sources */,
 				D3BAC2B7C2D831FDC6B7EB40 /* MentionSuggestion.swift in Sources */,
 				B4ABD7B87D399843AC84F449 /* MobileTabShell.swift in Sources */,
 				EE7D1B22BB3CDD021272316F /* MulticaBotApp.swift in Sources */,
 				011E069BF847F2D3DFB12CB7 /* MulticaMenuBarView.swift in Sources */,
+				A2D661F8090D544635D74649 /* MulticaRunAttributes.swift in Sources */,
 				FB13586F601656A9D536DAFA /* MulticaRunLiveActivity.swift in Sources */,
+				D5E81D16FA548BEDC165A7A8 /* MulticaTaskDispatcher.swift in Sources */,
 				ED156DCAE49451F29F6039C3 /* OmniComposerView.swift in Sources */,
 				9E95D22561226C9A7AE2D10E /* PreviewSupport.swift in Sources */,
+				BE32228F5C0B22CD9D12E777 /* QuickDispatchPanel.swift in Sources */,
 				1705A98257983190784714E9 /* ReviewDiffContext.swift in Sources */,
 				527C6D590195709E756A51E5 /* ReviewGateCard.swift in Sources */,
 				417BFF6D7773131FFE4A0221 /* ReviewGateNotificationManager.swift in Sources */,
 				1D4A22F0A31D099B615740D9 /* ReviewInboxView.swift in Sources */,
+				952192CB81A265ADFD7C7570 /* RunLiveActivityController.swift in Sources */,
+				7431E73F53D6EC12E69C9A21 /* ShellDeepLink.swift in Sources */,
 				FC2E0DA8EC9DAB5A06997C0E /* SidebarView.swift in Sources */,
 				919045F83715961B1B5AE031 /* StatusPillView.swift in Sources */,
 				652A75CDC486F3B0C66C6779 /* StatusPresentation.swift in Sources */,
@@ -342,6 +477,17 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		9A9CB7AF85D208D5F97842B7 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			platformFilters = (
+				ios,
+			);
+			target = F92B7B14CA8B21A89F0AE46E /* MulticaBotWidgets */;
+			targetProxy = AB36F7B261FE9BC9A869D7B5 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		329024F72FC863FA2906A054 /* Release */ = {
@@ -401,7 +547,6 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				SDKROOT = auto;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 6.0;
@@ -472,12 +617,31 @@
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				SDKROOT = auto;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 6.0;
 			};
 			name = Debug;
+		};
+		A38B4AFEF6ECDB079B262B84 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Platforms/iOS/LiveActivities/WidgetExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.yicone.MulticaBot.Widgets;
+				PRODUCT_NAME = MulticaBotWidgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
 		};
 		AC5D8E8065753B89C8452703 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -485,8 +649,10 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				ENABLE_PREVIEWS = YES;
+				INFOPLIST_FILE = Platforms/iOS/LiveActivities/WidgetExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = MulticaBot;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -513,8 +679,10 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				ENABLE_PREVIEWS = YES;
+				INFOPLIST_FILE = Platforms/iOS/LiveActivities/WidgetExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = MulticaBot;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -534,6 +702,26 @@
 			};
 			name = Release;
 		};
+		D59EE0661F038F31311BD1B6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Platforms/iOS/LiveActivities/WidgetExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.yicone.MulticaBot.Widgets;
+				PRODUCT_NAME = MulticaBotWidgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -551,6 +739,15 @@
 			buildConfigurations = (
 				AC5D8E8065753B89C8452703 /* Debug */,
 				CF63E67E3AE0ED88D1E9FC90 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		DBDAD90EA1DA0BB44D659078 /* Build configuration list for PBXNativeTarget "MulticaBotWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D59EE0661F038F31311BD1B6 /* Debug */,
+				A38B4AFEF6ECDB079B262B84 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

@@ -50,7 +50,22 @@ public struct MainRootView: View {
                 if runtimeStore.runtimes.isEmpty {
                     await runtimeStore.loadRuntimes()
                 }
+                consumeDeepLink()
             }
+            .onChange(of: ShellDeepLinkCenter.shared.pending) {
+                consumeDeepLink()
+            }
+            .onOpenURL { url in
+                if let link = ShellDeepLink(url: url) {
+                    ShellDeepLinkCenter.shared.open(link)
+                }
+            }
+    }
+
+    /// A link that arrives before the first load stays pending until the load finishes.
+    private func consumeDeepLink() {
+        guard !chatStore.threads.isEmpty, let link = ShellDeepLinkCenter.shared.take() else { return }
+        router.open(link, chatStore: chatStore)
     }
 
     @ViewBuilder

@@ -11,8 +11,8 @@ MulticaBot/
 ├── project.yml             # XcodeGen spec — regenerate with `xcodegen generate`
 ├── Packages/MulticaCore/   # Shared models, networking/SSE, stores, utils
 ├── SharedUI/               # Cross-platform SwiftUI components
-├── Platforms/iOS/          # Live Activities, AppIntents, notifications (iOS only)
-├── Platforms/macOS/        # MenuBarExtra, local daemon, inspector (macOS only)
+├── Platforms/iOS/          # Live Activities (+ Widget Extension sources), AppIntents, notifications
+├── Platforms/macOS/        # MenuBarExtra + global hotkey, local daemon, Inspector
 ├── AGENTS.md               # Agent coding guidelines
 └── SPEC.md                 # Product & architecture spec
 ```
@@ -45,6 +45,31 @@ cd Packages/MulticaCore
 swift build
 swift test
 ```
+
+## Native integrations
+
+The app starts in Mock mode, so everything below can be tried without a backend.
+
+| Platform | Feature | Where |
+| --- | --- | --- |
+| Both | Adaptive `CodeDiffView`: single column in the iOS sheet, side by side in the macOS Inspector (and on any width of 520 pt or more) | `SharedUI/Diff` |
+| iOS | Live Activity for a run on the Lock Screen and in the Dynamic Island | `Platforms/iOS/LiveActivities`, target `MulticaBotWidgets` |
+| iOS | `DispatchMulticaTaskIntent` for the Action Button, Siri and Shortcuts | `Platforms/iOS/Intents` |
+| iOS | `REVIEW_GATE_CATEGORY` notifications with `APPROVE_ACTION` / `REJECT_ACTION` | `Platforms/iOS/Notifications` |
+| macOS | Menu bar popover (quick dispatch, active runs, pending reviews) and the ⌘⇧M quick dispatch panel | `Platforms/macOS/MenuBar` |
+| macOS | Local `multica` daemon detection and start / restart / stop | `Platforms/macOS/LocalDaemon` |
+| macOS | Inspector with the diff and the full terminal log | `Platforms/macOS/Inspector` |
+
+### Project configuration
+
+`project.yml` sets no `DEVELOPMENT_TEAM`. Before running on a device or distributing:
+
+- **Signing**: pick a team for both `MulticaBot` and `MulticaBotWidgets`. The extension's bundle id must stay prefixed by the app's (`com.yicone.MulticaBot.Widgets`).
+- **Live Activities**: `NSSupportsLiveActivities` is already set on the app. Activities are updated locally, so they stop updating once iOS suspends the app. Updating them from the server needs the Push Notifications capability, `pushType: .token` in `RunLiveActivityController`, and a backend that sends ActivityKit pushes.
+- **Notifications**: local review notifications need no capability. Remote ones need the Push Notifications capability (`aps-environment`) and a payload with `"category": "REVIEW_GATE_CATEGORY"` plus `issue_id` and `thread_id` next to `aps`. Add the Time Sensitive Notifications capability if they should break through Focus.
+- **App Intents**: no capability. The Action Button binding is made by the user in Settings on a device that has one.
+- **macOS App Sandbox**: leave it off, or the daemon integration stops working: a sandboxed app cannot read `~/.multica`, cannot inspect other processes, and cannot launch the `multica` CLI. Detection also makes a loopback HTTP request, which under the sandbox would need `com.apple.security.network.client`.
+- **Daemon control in Mock mode** is a dry run that only reports the command. Real `multica daemon start|restart|stop` runs in Live mode.
 
 ## Docs
 

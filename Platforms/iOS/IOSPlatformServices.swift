@@ -1,0 +1,34 @@
+#if os(iOS)
+import AppIntents
+import MulticaCore
+
+/// The iOS native integrations, created once at launch: Live Activities, the task dispatch
+/// App Intent's dependency, and interactive review notifications.
+@MainActor
+final class IOSPlatformServices {
+    let liveActivities: RunLiveActivityController
+    let notifications: ReviewGateNotificationManager
+    let taskDispatcher: MulticaTaskDispatcher
+
+    /// Everything here also has to work when the system launches the app in the background
+    /// for an intent or a notification action, before any scene exists.
+    init(chatStore: ChatStore) {
+        liveActivities = RunLiveActivityController(chatStore: chatStore)
+        notifications = ReviewGateNotificationManager(chatStore: chatStore)
+        taskDispatcher = MulticaTaskDispatcher(chatStore: chatStore)
+
+        notifications.activate()
+        notifications.startObservingReviews()
+        liveActivities.start()
+
+        let dispatcher = taskDispatcher
+        AppDependencyManager.shared.add(dependency: dispatcher)
+        MulticaAppShortcuts.updateAppShortcutParameters()
+    }
+
+    /// Called once the main interface is on screen.
+    func didShowInterface() async {
+        await notifications.requestAuthorization()
+    }
+}
+#endif

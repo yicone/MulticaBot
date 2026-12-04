@@ -1,7 +1,8 @@
 #if os(iOS)
-#if canImport(UserNotifications)
 import Foundation
+import Observation
 import UserNotifications
+import MulticaCore
 
 public enum ReviewGateNotificationIdentifier {
     public static let category = "REVIEW_GATE_CATEGORY"
@@ -9,36 +10,234 @@ public enum ReviewGateNotificationIdentifier {
     public static let rejectAction = "REJECT_ACTION"
 }
 
-/// Interactive notification registration placeholder for Lock Screen PR approval (SPEC.md §5.1).
+/// What a review gate notification carries in `userInfo`. A remote push uses the same keys
+/// next to `aps`:
 ///
-/// TODO: Step 4 - Implement `UNUserNotificationCenterDelegate` handler that invokes
-/// `MulticaAPIClient.submitReviewDecision` on background notification actions.
+///     {"aps": {"alert": {"title": "…", "body": "…"}, "category": "REVIEW_GATE_CATEGORY"},
+///      "issue_id": "ISS-1042", "thread_id": "thread-lead"}
+struct ReviewGateNotificationPayload: Sendable, Equatable {
+    static let issueIdKey = "issue_id"
+    static let threadIdKey = "thread_id"
+
+    let issueId: String
+    let threadId: String?
+
+    init(issueId: String, threadId: String?) {
+        self.issueId = issueId
+        self.threadId = threadId
+    }
+
+    init?(userInfo: [AnyHashable: Any]) {
+        guard let issueId = userInfo[Self.issueIdKey] as? String, !issueId.isEmpty else {
+            return nil
+        }
+        self.issueId = issueId
+        self.threadId = userInfo[Self.threadIdKey] as? String
+    }
+
+    var userInfo: [String: String] {
+        var result = [Self.issueIdKey: issueId]
+        result[Self.threadIdKey] = threadId
+        return result
+    }
+}
+
+/// Interactive review gate notifications (SPEC.md §5.1): registers `REVIEW_GATE_CATEGORY`
+/// with `APPROVE_ACTION` / `REJECT_ACTION`, applies the chosen action through `ChatStore`
+/// without opening the app, and posts a local notification when a new gate appears.
 @MainActor
-public final class ReviewGateNotificationManager {
-    public init() {}
+public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCenterDelegate {
+    private let chatStore: ChatStore
+    private let center: UNUserNotificationCenter
+
+    /// Gates that were already pending when observation began; they are not announced again.
+    private var announcedIssueKeys: Set<String>?
+    private var isObserving = false
+
+    public init(chatStore: ChatStore, center: UNUserNotificationCenter = .current()) {
+        self.chatStore = chatStore
+        self.center = center
+    }
+
+    // MARK: - Setup
+
+    /// Must run before the app finishes launching, so that an action which launches the app
+    /// in the background finds its delegate.
+    public func activate() {
+        center.delegate = self
+        registerCategories()
+    }
 
     public func registerCategories() {
+        // Both decisions change the repository, so they ask for the device to be unlocked.
         let approve = UNNotificationAction(
             identifier: ReviewGateNotificationIdentifier.approveAction,
-            title: "Approve & Merge",
-            options: [.authenticationRequired]
+            title: "批准并合并",
+            options: [.authenticationRequired],
+            icon: UNNotificationActionIcon(systemImageName: "checkmark.circle")
         )
-
         let reject = UNNotificationAction(
             identifier: ReviewGateNotificationIdentifier.rejectAction,
-            title: "Reject",
-            options: [.destructive, .authenticationRequired]
+            title: "拒绝",
+            options: [.destructive, .authenticationRequired],
+            icon: UNNotificationActionIcon(systemImageName: "xmark.circle")
         )
-
         let category = UNNotificationCategory(
             identifier: ReviewGateNotificationIdentifier.category,
             actions: [approve, reject],
             intentIdentifiers: [],
             options: []
         )
+        center.setNotificationCategories([category])
+    }
 
-        UNUserNotificationCenter.current().setNotificationCategories([category])
+    @discardableResult
+    public func requestAuthorization() async -> Bool {
+        (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+    }
+
+    // MARK: - Local notifications for new gates
+
+    /// Posts a notification for each review gate that becomes pending from now on, and
+    /// withdraws it once the gate is decided.
+    public func startObservingReviews() {
+        guard !isObserving else { return }
+        isObserving = true
+        observe()
+        syncPendingReviews()
+    }
+
+    private func observe() {
+        withObservationTracking {
+            _ = chatStore.pendingReviews
+            _ = chatStore.isLoading
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.syncPendingReviews()
+                self?.observe()
+            }
+        }
+    }
+
+    private func syncPendingReviews() {
+        // Threads arrive before their messages during the first load; a baseline taken in
+        // between would announce every gate that was already pending.
+        guard !chatStore.isLoading, !chatStore.threads.isEmpty else { return }
+        let pending = chatStore.pendingReviews
+        let pendingKeys = Set(pending.map { Self.requestIdentifier(issueId: $0.issueId) })
+
+        guard let announced = announcedIssueKeys else {
+            announcedIssueKeys = pendingKeys
+            return
+        }
+
+        for review in pending where !announced.contains(Self.requestIdentifier(issueId: review.issueId)) {
+            post(review)
+        }
+
+        let resolved = announced.subtracting(pendingKeys)
+        if !resolved.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: Array(resolved))
+            center.removePendingNotificationRequests(withIdentifiers: Array(resolved))
+        }
+        announcedIssueKeys = pendingKeys
+    }
+
+    private func post(_ review: PendingReviewSummary) {
+        let content = UNMutableNotificationContent()
+        content.title = "\(review.issueId) 等待审批"
+        content.subtitle = review.title
+        content.body = "\(review.threadTitle) · \(review.filesChanged) 个文件 +\(review.additions) −\(review.deletions)"
+        content.sound = .default
+        content.categoryIdentifier = ReviewGateNotificationIdentifier.category
+        content.threadIdentifier = review.threadId
+        content.userInfo = ReviewGateNotificationPayload(issueId: review.issueId, threadId: review.threadId).userInfo
+
+        let request = UNNotificationRequest(
+            identifier: Self.requestIdentifier(issueId: review.issueId),
+            content: content,
+            trigger: nil
+        )
+        center.add(request)
+    }
+
+    private static func requestIdentifier(issueId: String) -> String {
+        "review-gate-\(issueId)"
+    }
+
+    // MARK: - Actions
+
+    /// Applies a notification action. Returns whether the decision was accepted.
+    @discardableResult
+    func handleAction(_ actionIdentifier: String, payload: ReviewGateNotificationPayload) async -> Bool {
+        switch actionIdentifier {
+        case ReviewGateNotificationIdentifier.approveAction:
+            return await decide(.approved, payload: payload)
+        case ReviewGateNotificationIdentifier.rejectAction:
+            return await decide(.rejected, payload: payload)
+        case UNNotificationDefaultActionIdentifier:
+            ShellDeepLinkCenter.shared.open(.review(issueId: payload.issueId, threadId: payload.threadId))
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func decide(_ decision: ReviewDecision, payload: ReviewGateNotificationPayload) async -> Bool {
+        // The action may have launched the app in the background with nothing loaded yet.
+        if chatStore.threads.isEmpty {
+            await chatStore.loadInitialData()
+        }
+
+        let accepted = await chatStore.resolveReview(
+            issueId: payload.issueId,
+            in: payload.threadId,
+            decision: decision,
+            comment: decision == .rejected ? "Rejected from notification" : nil
+        )
+        if !accepted {
+            postFailure(decision, payload: payload)
+        }
+        return accepted
+    }
+
+    /// The action ran silently, so a failure has to be surfaced as its own notification.
+    private func postFailure(_ decision: ReviewDecision, payload: ReviewGateNotificationPayload) {
+        let content = UNMutableNotificationContent()
+        content.title = decision == .approved ? "\(payload.issueId) 批准失败" : "\(payload.issueId) 拒绝失败"
+        content.body = "操作没有生效，请打开 MulticaBot 重试。"
+        content.sound = .default
+        content.categoryIdentifier = ReviewGateNotificationIdentifier.category
+        content.userInfo = payload.userInfo
+
+        center.add(
+            UNNotificationRequest(
+                identifier: "review-gate-failure-\(payload.issueId)",
+                content: content,
+                trigger: nil
+            )
+        )
+    }
+
+    // MARK: - UNUserNotificationCenterDelegate
+
+    public nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+
+    public nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let content = response.notification.request.content
+        guard content.categoryIdentifier == ReviewGateNotificationIdentifier.category,
+              let payload = ReviewGateNotificationPayload(userInfo: content.userInfo) else {
+            return
+        }
+        await handleAction(response.actionIdentifier, payload: payload)
     }
 }
-#endif
 #endif

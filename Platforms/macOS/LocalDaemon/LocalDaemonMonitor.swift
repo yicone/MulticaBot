@@ -2,33 +2,168 @@
 import Foundation
 import Observation
 
-public enum LocalDaemonStatus: String, Sendable, Equatable {
-    case running
-    case stopped
-    case unknown
-}
-
-/// Monitors a local `multica` daemon running on the current macOS host (SPEC.md §5.2).
+/// Monitors and controls the local `multica` daemon on this Mac (SPEC.md §5.2).
 ///
-/// TODO: Step 4 - Probe local daemon health endpoint / process status and provide
-/// start/restart controls via `Process` or launchd integration.
+/// Detection always reads real state through the probe. Control goes through the injected
+/// controller, which is a dry run in Mock mode so the demo never touches a real daemon.
 @MainActor
 @Observable
 public final class LocalDaemonMonitor {
-    public private(set) var status: LocalDaemonStatus = .unknown
-    public private(set) var lastCheckedAt: Date?
+    public struct ActionReport: Equatable, Sendable {
+        public let action: LocalDaemonAction
+        public let succeeded: Bool
+        public let message: String
+        public let date: Date
+    }
 
-    public init() {}
+    public private(set) var snapshot: LocalDaemonSnapshot?
+    public private(set) var isRefreshing = false
+    public private(set) var runningAction: LocalDaemonAction?
+    public private(set) var lastReport: ActionReport?
+
+    private let probe: any LocalDaemonProbing
+    private var controller: any LocalDaemonControlling
+    private var pollingTask: Task<Void, Never>?
+    private var pollingClients = 0
+
+    public init(
+        probe: any LocalDaemonProbing = SystemLocalDaemonProbe(),
+        controller: any LocalDaemonControlling = DryRunDaemonController()
+    ) {
+        self.probe = probe
+        self.controller = controller
+    }
+
+    /// Dry-run control in Mock mode, the real CLI in Live mode. Mock mode runs commands for
+    /// real only against a stub CLI (see `LocalDaemonEnvironment.forcesExecution`).
+    public static func controller(isMockMode: Bool) -> any LocalDaemonControlling {
+        if isMockMode && !LocalDaemonEnvironment.forcesExecution() {
+            return DryRunDaemonController()
+        }
+        return MulticaCLIDaemonController()
+    }
+
+    public func setController(_ controller: any LocalDaemonControlling) {
+        self.controller = controller
+    }
+
+    public var status: LocalDaemonStatus {
+        snapshot?.status ?? .unknown
+    }
+
+    public var lastCheckedAt: Date? {
+        snapshot?.checkedAt
+    }
+
+    public var isDryRunControl: Bool {
+        controller.isDryRun
+    }
+
+    /// Actions that make sense for the current status.
+    public var availableActions: [LocalDaemonAction] {
+        switch status {
+        case .running:
+            return [.restart, .stop]
+        case .stopped:
+            return [.start]
+        case .notInstalled, .unknown:
+            return []
+        }
+    }
+
+    // MARK: - Detection
 
     public func refreshStatus() async {
-        // Placeholder until Step 4 local daemon probing is implemented.
-        status = .unknown
-        lastCheckedAt = Date()
+        isRefreshing = true
+        let latest = await probe.probe()
+        if latest != snapshot {
+            snapshot = latest
+        }
+        isRefreshing = false
+    }
+
+    /// Polls while at least one view is showing daemon status. Balanced by `stopPolling()`.
+    public func startPolling(interval: Duration = .seconds(10)) {
+        pollingClients += 1
+        guard pollingTask == nil else { return }
+        pollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshStatus()
+                try? await Task.sleep(for: interval)
+            }
+        }
+    }
+
+    public func stopPolling() {
+        pollingClients = max(0, pollingClients - 1)
+        if pollingClients == 0 {
+            pollingTask?.cancel()
+            pollingTask = nil
+        }
+    }
+
+    // MARK: - Control
+
+    public func startDaemon() async {
+        await perform(.start)
     }
 
     public func restartDaemon() async {
-        // Placeholder until Step 4 daemon lifecycle management is implemented.
-        lastCheckedAt = Date()
+        await perform(.restart)
+    }
+
+    public func stopDaemon() async {
+        await perform(.stop)
+    }
+
+    public func command(for action: LocalDaemonAction) -> LocalDaemonCommand? {
+        guard let executablePath = snapshot?.cliPath ?? snapshot?.primary?.executablePath else {
+            return nil
+        }
+        return LocalDaemonCommand(
+            action: action,
+            profile: snapshot?.primary?.profile ?? "",
+            executablePath: executablePath
+        )
+    }
+
+    public func perform(_ action: LocalDaemonAction) async {
+        guard runningAction == nil else { return }
+        if snapshot == nil {
+            await refreshStatus()
+        }
+        guard let command = command(for: action) else {
+            report(action, succeeded: false, message: LocalDaemonControlError.cliNotFound.localizedDescription)
+            return
+        }
+
+        runningAction = action
+        defer { runningAction = nil }
+
+        do {
+            let result = try await controller.run(command)
+            if result.timedOut {
+                report(action, succeeded: false, message: "\(command.displayString) 超时")
+            } else if result.succeeded {
+                report(action, succeeded: true, message: result.output.isEmpty ? "\(command.displayString) 已完成" : result.output)
+            } else {
+                let detail = result.output.isEmpty ? "退出码 \(result.exitCode)" : result.output
+                report(action, succeeded: false, message: "\(command.displayString) 失败: \(detail)")
+            }
+        } catch {
+            report(action, succeeded: false, message: error.localizedDescription)
+        }
+
+        // The daemon writes its pid and port files shortly after the CLI returns.
+        await refreshStatus()
+        if !controller.isDryRun {
+            try? await Task.sleep(for: .seconds(1.5))
+            await refreshStatus()
+        }
+    }
+
+    private func report(_ action: LocalDaemonAction, succeeded: Bool, message: String) {
+        lastReport = ActionReport(action: action, succeeded: succeeded, message: message, date: Date())
     }
 }
 #endif

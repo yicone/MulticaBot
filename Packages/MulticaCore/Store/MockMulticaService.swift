@@ -6,8 +6,12 @@ import Foundation
 /// 1. Streaming `.agentText` reply chunks
 /// 2. Live `.liveRunStatus` pill step/elapsed/log progression
 /// 3. Interactive `.reviewGate` approval card insertion
+/// 4. A unified diff per issue from `MockDiffLibrary`
 public struct MockMulticaService: MulticaServiceProtocol, Sendable {
     public let stepDelayNanoseconds: UInt64
+
+    /// Titles of issues created by simulated runs, so their diffs can quote the request.
+    private let issueTitles = MockIssueTitleRegistry()
 
     public init(stepDelayNanoseconds: UInt64 = 180_000_000) {
         self.stepDelayNanoseconds = stepDelayNanoseconds
@@ -121,6 +125,8 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         ),
     ]
 
+    private static let authDiffStats = MockDiffLibrary.stats(forIssueId: MockDiffLibrary.authIssueId)
+
     public static func sampleMessages(for threadId: String) -> [ChatMessageItem] {
         switch threadId {
         case "thread-lead":
@@ -148,7 +154,15 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
                     elapsedSeconds: 38,
                     logs: [
                         "[info] Checking out branch fix/auth-timeout",
+                        "[exec] swift build",
+                        "Compiling Auth AuthMiddleware.swift",
+                        "Compiling Auth RetryPolicy.swift",
+                        "\u{1B}[33mwarning:\u{1B}[0m 'TimeInterval' timeout is deprecated, use Duration",
+                        "\u{1B}[1mBuild complete!\u{1B}[0m (4.87s)",
                         "[exec] swift test --filter AuthMiddlewareTests",
+                        "Test Case 'AuthMiddlewareTests.testValidTokenPassesThrough' \u{1B}[32mpassed\u{1B}[0m (0.012 seconds)",
+                        "Test Case 'AuthMiddlewareTests.testStalledValidatorTimesOut' \u{1B}[32mpassed\u{1B}[0m (0.061 seconds)",
+                        "Test Case 'AuthMiddlewareTests.testTransientFailureIsRetriedWithBackoff' \u{1B}[32mpassed\u{1B}[0m (0.438 seconds)",
                         "[ok] Executed 24 tests, with 0 failures in 3.412s",
                     ],
                     isCompleted: true
@@ -158,12 +172,12 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
                     createdAt: referenceDate.addingTimeInterval(-90),
                     senderAgentId: "agent-lead",
                     senderName: "Lead Bot",
-                    issueId: "ISS-1042",
+                    issueId: MockDiffLibrary.authIssueId,
                     title: "Fix auth middleware timeout & retry backoff",
-                    filesChanged: 3,
-                    additions: 124,
-                    deletions: 38,
-                    summary: "Adds configurable timeout guard, exponential retry backoff, and 6 new concurrency test cases.",
+                    filesChanged: authDiffStats.filesChanged,
+                    additions: authDiffStats.additions,
+                    deletions: authDiffStats.deletions,
+                    summary: "Adds a configurable timeout guard, exponential retry backoff with jitter, and timeout/retry test cases.",
                     status: .pending
                 ),
             ]
@@ -186,6 +200,9 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
                     logs: [
                         "[info] Preparing ephemeral postgres container",
                         "[exec] npm run test -- --runInBand",
+                        "\u{1B}[32m PASS \u{1B}[0m test/migrations/dry-run.test.ts",
+                        "\u{1B}[32m PASS \u{1B}[0m test/migrations/rollback.test.ts",
+                        "\u{1B}[36m RUNS \u{1B}[0m test/migrations/019-drop-legacy-index.test.ts",
                     ],
                     isCompleted: false
                 ),
@@ -263,6 +280,9 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         let deterministicSeed = trimmedPrompt.utf8.reduce(0) { ($0 &* 31 &+ Int($1)) & 0x7FFF }
         let runId = "run-sim-\((deterministicSeed % 900) + 100)"
         let issueId = "ISS-\((deterministicSeed % 8000) + 1100)"
+        let reviewTitle = trimmedPrompt.isEmpty ? "Proposed Changes" : trimmedPrompt
+        let diffStats = MockDiffLibrary.stats(forIssueId: issueId, title: reviewTitle)
+        await issueTitles.register(title: reviewTitle, for: issueId)
 
         return AsyncStream { continuation in
             let task = Task {
@@ -358,7 +378,7 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
                         runId: runId,
                         currentStep: "All 14 verification checks passed",
                         elapsedSeconds: 36,
-                        appendLog: "[ok] Test Suite 'MulticaCoreTests' passed (14/14).",
+                        appendLog: "[ok] Test Suite 'MulticaCoreTests' \u{1B}[32mpassed\u{1B}[0m (14/14).",
                         isCompleted: true
                     )
                 )
@@ -374,10 +394,10 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
                     senderAgentId: agentId,
                     senderName: agentName,
                     issueId: issueId,
-                    title: trimmedPrompt.isEmpty ? "Proposed Changes" : trimmedPrompt,
-                    filesChanged: 3,
-                    additions: 86,
-                    deletions: 19,
+                    title: reviewTitle,
+                    filesChanged: diffStats.filesChanged,
+                    additions: diffStats.additions,
+                    deletions: diffStats.deletions,
                     summary: "Completed implementation and verified automated checks. Ready for your approval.",
                     status: .pending
                 )
@@ -470,11 +490,33 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         _ = (option, issueId, threadId)
     }
 
+    public func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String {
+        _ = threadId
+        // Half a step, so the loading state is visible in Mock mode without dragging tests.
+        if stepDelayNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: stepDelayNanoseconds / 2)
+        }
+        let title = await issueTitles.title(for: issueId)
+        return MockDiffLibrary.unifiedDiff(forIssueId: issueId, title: title)
+    }
+
     private static func deterministicUUID(_ raw: String) -> UUID {
         UUID(uuidString: raw) ?? UUID()
     }
 
     private static func safeURL(_ raw: String) -> URL {
         URL(string: raw) ?? URL(fileURLWithPath: "/")
+    }
+}
+
+private actor MockIssueTitleRegistry {
+    private var titles: [String: String] = [:]
+
+    func register(title: String, for issueId: String) {
+        titles[issueId] = title
+    }
+
+    func title(for issueId: String) -> String? {
+        titles[issueId]
     }
 }

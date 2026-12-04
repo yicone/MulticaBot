@@ -39,44 +39,47 @@ struct ReviewDiffContext: Identifiable, Hashable {
     }
 }
 
-/// Step 3 stand-in for real diff data.
-///
-/// TODO: Step 4 - Replace with a diff fetch on `MulticaServiceProtocol` (per issue) parsed by
-/// `DiffParser`, and feed the result to the same two hosts (`DiffSheetView`, Inspector).
-enum ReviewDiffPlaceholder {
-    static func files(for context: ReviewDiffContext) -> [DiffFile] {
-        let count = max(1, context.filesChanged)
-        return (0..<count).map { index in
-            DiffFile(
-                id: "\(context.issueId)-placeholder-\(index)",
-                path: "\(context.issueId) · 文件 \(index + 1)/\(count)（占位）",
-                additions: share(of: context.additions, index: index, count: count),
-                deletions: share(of: context.deletions, index: index, count: count),
-                hunks: index == 0 ? [placeholderHunk(for: context)] : []
-            )
+/// Loads and renders one issue's review diff from `ChatStore`: spinner, error with retry,
+/// or `CodeDiffView`. Shared by the iOS diff sheet and the macOS Inspector.
+struct ReviewDiffPane: View {
+    let issueId: String
+    let threadId: String
+    let chatStore: ChatStore
+
+    var body: some View {
+        Group {
+            switch chatStore.diffState(forIssueId: issueId) {
+            case .idle, .loading:
+                ProgressView("正在加载 Diff…")
+                    .controlSize(.small)
+            case .failed(let message):
+                ContentUnavailableView {
+                    Label("Diff 加载失败", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(message)
+                } actions: {
+                    Button("重试") {
+                        Task {
+                            await chatStore.loadDiff(forIssueId: issueId, in: threadId, force: true)
+                        }
+                    }
+                }
+            case .loaded(let files):
+                CodeDiffView(files: files)
+            }
         }
-    }
-
-    private static func share(of total: Int, index: Int, count: Int) -> Int {
-        total / count + (index < total % count ? 1 : 0)
-    }
-
-    private static func placeholderHunk(for context: ReviewDiffContext) -> DiffHunk {
-        DiffHunk(
-            header: "@@ placeholder @@",
-            lines: [
-                DiffLine(kind: .header, text: "@@ Step 3 占位预览 · 真实 Diff 将在 Step 4 接入 @@"),
-                DiffLine(kind: .context, text: "  // \(context.title)"),
-                DiffLine(kind: .deletion, text: "- // previous implementation (placeholder)"),
-                DiffLine(kind: .addition, text: "+ // proposed implementation (placeholder)"),
-            ]
-        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: issueId) {
+            await chatStore.loadDiff(forIssueId: issueId, in: threadId)
+        }
     }
 }
 
-/// Full-screen diff host for iOS (SPEC.md §4.2.2). Hosts the placeholder `CodeDiffView`.
+/// Full-screen diff host for iOS (SPEC.md §4.2.2): summary header over a single-column
+/// `CodeDiffView` (side by side when the device is wide enough).
 struct DiffSheetView: View {
     let context: ReviewDiffContext
+    let chatStore: ChatStore
 
     @Environment(\.dismiss) private var dismiss
 
@@ -85,8 +88,7 @@ struct DiffSheetView: View {
             VStack(spacing: 0) {
                 DiffSummaryHeader(context: context)
                 Divider()
-                CodeDiffView(files: ReviewDiffPlaceholder.files(for: context))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ReviewDiffPane(issueId: context.issueId, threadId: context.threadId, chatStore: chatStore)
             }
             .navigationTitle(context.issueId)
             #if os(iOS)
@@ -133,7 +135,7 @@ struct DiffSummaryHeader: View {
 #Preview("DiffSheetView") {
     let item = MockMulticaService.sampleMessages(for: "thread-lead").last
     if let item, let context = ReviewDiffContext(item: item, threadId: "thread-lead") {
-        DiffSheetView(context: context)
+        DiffSheetView(context: context, chatStore: PreviewStores().chatStore)
             .frame(minWidth: 420, minHeight: 480)
     }
 }

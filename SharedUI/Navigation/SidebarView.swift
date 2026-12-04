@@ -7,18 +7,11 @@ struct ThreadGroups {
     let agents: [ChatThread]
     let squads: [ChatThread]
 
-    /// `ChatThread` has no lead flag, so the Lead Agent thread is inferred: the first 1:1
-    /// thread whose agent id or name mentions "lead", else the first 1:1 thread.
     init(threads: [ChatThread]) {
-        let direct = threads.filter { !$0.isGroup }
-        let lead = direct.first { thread in
-            guard let agent = thread.primaryAgent else { return false }
-            return agent.id.localizedCaseInsensitiveContains("lead")
-                || agent.name.localizedCaseInsensitiveContains("lead")
-        } ?? direct.first
+        let lead = threads.leadThread
 
         self.lead = lead
-        self.agents = direct.filter { $0.id != lead?.id }
+        self.agents = threads.filter { !$0.isGroup && $0.id != lead?.id }
         self.squads = threads.filter(\.isGroup)
     }
 }
@@ -100,7 +93,11 @@ struct SidebarView: View {
                 .padding(.vertical, 8)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
+            #if os(macOS)
+            LocalDaemonSidebarFooter(runtimeStore: runtimeStore)
+            #else
             LocalRuntimeStatusView(runtimeStore: runtimeStore, localRuntimeId: localRuntimeId)
+            #endif
         }
     }
 
@@ -293,10 +290,9 @@ private struct WorkspaceSwitcherView: View {
 
 // MARK: - Local runtime footer
 
-/// Bottom-of-sidebar indicator for the runtime hosted on this machine.
-///
-/// TODO: Step 4 - Drive this from `LocalDaemonMonitor` (macOS) instead of matching the
-/// runtime list, and add the start/restart control from SPEC.md §5.2.
+#if os(iOS)
+/// Bottom-of-sidebar indicator on iPad for the runtime hosted on this device. macOS shows
+/// the local daemon instead (`LocalDaemonSidebarFooter`).
 private struct LocalRuntimeStatusView: View {
     let runtimeStore: RuntimeStore
     let localRuntimeId: String?
@@ -349,6 +345,7 @@ private struct LocalRuntimeStatusView: View {
         return "\(localRuntime.hostname) · 负载 \(localRuntime.loadSummary)"
     }
 }
+#endif
 
 #Preview("SidebarView") {
     let stores = PreviewStores()

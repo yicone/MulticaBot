@@ -35,11 +35,16 @@ targets:
       - path: SharedUI
       - path: Platforms/iOS
         destinationFilters: [iOS]
+        excludes:
+          - "LiveActivities/WidgetExtension/**"
       - path: Platforms/macOS
         destinationFilters: [macOS]
     dependencies:
       - package: MulticaCore
         product: MulticaCore
+      # Hosts the run Live Activity. Embedded in the iOS app only.
+      - target: MulticaBotWidgets
+        destinationFilters: [iOS]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yicone.MulticaBot
@@ -47,6 +52,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: MulticaBot
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSSupportsLiveActivities: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         ENABLE_PREVIEWS: YES
@@ -58,3 +64,30 @@ targets:
     scheme:
       testTargets: []
       gatherCoverageData: false
+
+  # iOS Widget Extension that renders the `MulticaRunAttributes` Live Activity on the Lock
+  # Screen and in the Dynamic Island. Shares the attributes and views with the app by source.
+  MulticaBotWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Platforms/iOS/LiveActivities/WidgetExtension
+      - path: Platforms/iOS/LiveActivities/MulticaRunAttributes.swift
+      - path: Platforms/iOS/LiveActivities/MulticaRunLiveActivity.swift
+    info:
+      path: Platforms/iOS/LiveActivities/WidgetExtension/Info.plist
+      properties:
+        CFBundleDisplayName: MulticaBot
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yicone.MulticaBot.Widgets
+        PRODUCT_NAME: MulticaBotWidgets
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        SWIFT_STRICT_CONCURRENCY: complete
+        TARGETED_DEVICE_FAMILY: "1,2"

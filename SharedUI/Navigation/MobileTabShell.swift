@@ -45,7 +45,7 @@ struct MobileTabShell: View {
             .badge(chatStore.pendingReviewCount)
         }
         .fullScreenCover(item: $router.diffSheetContext) { context in
-            DiffSheetView(context: context)
+            DiffSheetView(context: context, chatStore: chatStore)
         }
     }
 

@@ -1,6 +1,14 @@
 import Foundation
 import Observation
 
+/// Load state of one issue's review diff.
+public enum DiffLoadState: Sendable, Equatable {
+    case idle
+    case loading
+    case loaded([DiffFile])
+    case failed(String)
+}
+
 @MainActor
 @Observable
 public final class ChatStore {
@@ -13,6 +21,8 @@ public final class ChatStore {
     public private(set) var connectionState: MulticaConnectionState = .disconnected
     public private(set) var isLoading: Bool = false
     public private(set) var lastErrorMessage: String?
+    /// Parsed review diffs keyed by issue id, loaded on demand by `loadDiff`.
+    public private(set) var diffStateByIssue: [String: DiffLoadState] = [:]
 
     public var onAgentStatusChanged: (@MainActor (String, AgentStatus) -> Void)?
     public var onSSEEvent: (@MainActor (MulticaSSEEvent) -> Void)?
@@ -61,6 +71,7 @@ public final class ChatStore {
         self.service = service
         self.mode = mode
         self.lastErrorMessage = nil
+        self.diffStateByIssue = [:]
     }
 
     public func setConnectionState(_ state: MulticaConnectionState) {
@@ -282,6 +293,50 @@ public final class ChatStore {
                 messagesByThread[threadId] = reverted
             }
             lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Review Diff
+
+    public func diffState(forIssueId issueId: String) -> DiffLoadState {
+        diffStateByIssue[issueId] ?? .idle
+    }
+
+    /// Fetches and parses the diff for `issueId`. A loaded or in-flight diff is reused
+    /// unless `force` is set.
+    public func loadDiff(forIssueId issueId: String, in threadId: String, force: Bool = false) async {
+        switch diffState(forIssueId: issueId) {
+        case .loading:
+            return
+        case .loaded where !force:
+            return
+        case .idle, .failed, .loaded:
+            break
+        }
+
+        diffStateByIssue[issueId] = .loading
+        do {
+            let text = try await service.fetchDiff(forIssueId: issueId, in: threadId)
+            diffStateByIssue[issueId] = .loaded(DiffParser().parse(text))
+        } catch {
+            diffStateByIssue[issueId] = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Submits a review decision for an issue that has no loaded review gate card,
+    /// such as one acted on from a notification before the thread was fetched.
+    func submitReviewDecisionWithoutCard(
+        _ decision: ReviewDecision,
+        forIssueId issueId: String,
+        in threadId: String,
+        comment: String?
+    ) async -> Bool {
+        do {
+            try await service.submitReviewDecision(decision, for: issueId, in: threadId, comment: comment)
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
         }
     }
 

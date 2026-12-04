@@ -10,19 +10,32 @@ struct MulticaBotApp: App {
     @State private var activeWorkspaceId: UUID?
 
     #if os(macOS)
-    @State private var daemonMonitor = LocalDaemonMonitor()
+    @NSApplicationDelegateAdaptor(MacAppDelegate.self) private var appDelegate
+    @State private var platform: MacPlatformServices
+    #elseif os(iOS)
+    @State private var platform: IOSPlatformServices
     #endif
 
     init() {
         // A visible step delay so streaming replies and run pill updates can be watched in Mock mode.
         let mockService = MockMulticaService(stepDelayNanoseconds: 700_000_000)
-        _coordinator = State(
-            initialValue: MulticaSyncCoordinator(
-                mode: .mock,
-                authManager: AuthManager.inMemory(profiles: Self.demoProfiles),
-                mockService: mockService
+        let coordinator = MulticaSyncCoordinator(
+            mode: .mock,
+            authManager: AuthManager.inMemory(profiles: Self.demoProfiles),
+            mockService: mockService
+        )
+        _coordinator = State(initialValue: coordinator)
+
+        #if os(macOS)
+        _platform = State(
+            initialValue: MacPlatformServices(
+                chatStore: coordinator.chatStore,
+                isMockMode: coordinator.mode == .mock
             )
         )
+        #elseif os(iOS)
+        _platform = State(initialValue: IOSPlatformServices(chatStore: coordinator.chatStore))
+        #endif
     }
 
     /// Demo workspaces for the sidebar switcher. Mock mode serves one dataset, so switching
@@ -40,24 +53,28 @@ struct MulticaBotApp: App {
         #if os(macOS)
         // No root min-width frame: the Inspector column is added on top of the root's minimum,
         // so column minimums live in `DesktopSplitShell` instead.
-        WindowGroup {
+        WindowGroup(id: MulticaMenuBarView.mainWindowId) {
             rootView
+                .environment(platform.daemonMonitor)
         }
         .defaultSize(width: 1200, height: 800)
 
-        MenuBarExtra("Multica", systemImage: "sparkles") {
+        MenuBarExtra {
             MulticaMenuBarView(
                 chatStore: coordinator.chatStore,
-                runtimeStore: coordinator.runtimeStore
+                runtimeStore: coordinator.runtimeStore,
+                daemonMonitor: platform.daemonMonitor
             )
-            .task {
-                await daemonMonitor.refreshStatus()
-            }
+        } label: {
+            MulticaMenuBarLabel(chatStore: coordinator.chatStore)
         }
         .menuBarExtraStyle(.window)
         #else
         WindowGroup {
             rootView
+                .task {
+                    await platform.didShowInterface()
+                }
         }
         #endif
     }

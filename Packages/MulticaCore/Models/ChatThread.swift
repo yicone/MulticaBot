@@ -39,3 +39,16 @@ public struct ChatThread: Identifiable, Codable, Sendable, Hashable {
         self.lastActivityAt = lastActivityAt
     }
 }
+
+public extension Array where Element == ChatThread {
+    /// `ChatThread` has no lead flag, so the Lead Agent thread is inferred: the first 1:1
+    /// thread whose agent id or name mentions "lead", else the first 1:1 thread.
+    var leadThread: ChatThread? {
+        let direct = filter { !$0.isGroup }
+        return direct.first { thread in
+            guard let agent = thread.primaryAgent else { return false }
+            return agent.id.localizedCaseInsensitiveContains("lead")
+                || agent.name.localizedCaseInsensitiveContains("lead")
+        } ?? direct.first
+    }
+}

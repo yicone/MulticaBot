@@ -94,9 +94,16 @@ public protocol MulticaServiceProtocol: Sendable {
         for issueId: String,
         in threadId: String
     ) async throws
+    /// Unified diff text for the changes under review on `issueId`.
+    func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String
 }
 
 public extension MulticaServiceProtocol {
+    func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String {
+        _ = (issueId, threadId)
+        throw MulticaAPIError.notImplemented
+    }
+
     func steerAgent(
         text: String,
         attachments: [URL],
@@ -594,6 +601,25 @@ private struct WireBlockerAnswerResponse: Decodable, Sendable {
     let accepted: Bool?
 }
 
+private struct WireDiffPayload: Decodable, Sendable {
+    struct Body: Decodable, Sendable {
+        let diff: String?
+        let patch: String?
+        let unifiedDiff: String?
+
+        var text: String? { diff ?? patch ?? unifiedDiff }
+    }
+
+    let diff: String?
+    let patch: String?
+    let unifiedDiff: String?
+    let data: Body?
+
+    var resolvedText: String? {
+        diff ?? patch ?? unifiedDiff ?? data?.text
+    }
+}
+
 private struct WireErrorPayload: Decodable, Sendable {
     struct NestedError: Decodable, Sendable {
         let code: String?
@@ -984,6 +1010,30 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             request.setValue(lastEventId, forHTTPHeaderField: "Last-Event-ID")
         }
         return request
+    }
+
+    // MARK: - Review Diff
+
+    /// `GET issues/{id}/diff`. Accepts a raw unified diff body, or JSON carrying the text
+    /// under `diff`, `patch` or `unified_diff` (optionally inside a `data` envelope).
+    public func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String {
+        let encodedIssueId = encodePathSegment(issueId)
+        var request = try await buildRequest(
+            method: "GET",
+            relativePath: "issues/\(encodedIssueId)/diff",
+            extraQueryItems: threadId.isEmpty ? [] : [URLQueryItem(name: "thread_id", value: threadId)]
+        )
+        request.setValue("application/json, text/x-diff, text/plain", forHTTPHeaderField: "Accept")
+        let data = try await execute(request)
+
+        if let payload = try? MulticaJSONCoding.makeDecoder().decode(WireDiffPayload.self, from: data),
+           let text = payload.resolvedText {
+            return text
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw MulticaAPIError.decodingFailure("Diff response is not valid UTF-8 text.")
+        }
+        return text
     }
 
     // MARK: - Internal Helpers

@@ -31,7 +31,8 @@ struct DesktopSplitShell: View {
                 .frame(minWidth: 400, minHeight: 480)
                 .inspector(isPresented: $router.isInspectorPresented) {
                     inspectorColumn
-                        .inspectorColumnWidth(min: 380, ideal: 420, max: 640)
+                        // The ideal width clears `CodeDiffView`'s side-by-side threshold.
+                        .inspectorColumnWidth(min: 380, ideal: 640, max: 1000)
                 }
                 .toolbar {
                     ToolbarItem {
@@ -69,76 +70,13 @@ struct DesktopSplitShell: View {
     }
 
     private var inspectorColumn: some View {
-        let content = InspectorContent(target: router.inspectorTarget, chatStore: chatStore)
-        return DetailInspectorView(
-            title: content.title,
-            subtitle: content.subtitle,
-            diffFiles: content.diffFiles,
-            terminalLogs: content.terminalLogs,
-            isRunLive: content.isRunLive,
+        DetailInspectorView(
+            target: router.inspectorTarget,
+            chatStore: chatStore,
             selectedTab: $inspectorTab
         ) {
             router.isInspectorPresented = false
         }
-    }
-}
-
-/// Resolves an `InspectorTarget` against live store data: the tapped run or review gate,
-/// plus its sibling in the same thread so both Inspector tabs have content.
-private struct InspectorContent {
-    var title = "检视器"
-    var subtitle: String?
-    var diffFiles: [DiffFile] = []
-    var terminalLogs: [String] = []
-    var isRunLive = false
-
-    @MainActor
-    init(target: InspectorTarget?, chatStore: ChatStore) {
-        guard let target else { return }
-        let messages = chatStore.messages(for: target.threadId)
-
-        var runItem: ChatMessageItem?
-        var reviewItem: ChatMessageItem?
-
-        switch target {
-        case .run(_, let messageId):
-            guard let index = messages.firstIndex(where: { $0.id == messageId }) else { return }
-            runItem = messages[index]
-            reviewItem = messages[index...].first(where: \.isReviewGate)
-        case .review(_, let messageId):
-            guard let index = messages.firstIndex(where: { $0.id == messageId }) else { return }
-            reviewItem = messages[index]
-            runItem = messages[...index].last(where: \.isLiveRun)
-        }
-
-        if let runItem, case .liveRunStatus(let runId, let currentStep, _, let logs, let isCompleted) = runItem.content {
-            terminalLogs = logs
-            isRunLive = !isCompleted
-            if case .run = target {
-                title = "Run \(runId)"
-                subtitle = currentStep
-            }
-        }
-
-        if let reviewItem, let context = ReviewDiffContext(item: reviewItem, threadId: target.threadId) {
-            diffFiles = ReviewDiffPlaceholder.files(for: context)
-            if case .review = target {
-                title = context.issueId
-                subtitle = context.title
-            }
-        }
-    }
-}
-
-private extension ChatMessageItem {
-    var isReviewGate: Bool {
-        if case .reviewGate = content { return true }
-        return false
-    }
-
-    var isLiveRun: Bool {
-        if case .liveRunStatus = content { return true }
-        return false
     }
 }
 #endif

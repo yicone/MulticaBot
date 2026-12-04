@@ -1,53 +1,40 @@
 #if os(macOS)
+import AppKit
 import SwiftUI
 import MulticaCore
 
-public enum InspectorTab: String, CaseIterable, Sendable {
-    case diff = "Diff"
-    case terminal = "Terminal"
+enum InspectorTab: String, CaseIterable, Sendable {
+    case diff
+    case terminal
+
+    var title: String {
+        switch self {
+        case .diff: return "Diff"
+        case .terminal: return "终端日志"
+        }
+    }
 }
 
-/// macOS right-side collapsible Detail Inspector (SPEC.md §4.1 & §2.2).
+/// macOS right-side collapsible Inspector panel (SPEC.md §4.1 / §2.2).
 ///
-/// Hosts the placeholder `CodeDiffView` and the run's log for whichever `LiveRunPillView`
-/// or `ReviewGateCard` was tapped in the conversation.
-///
-/// TODO: Step 4 - Swap the Diff tab to the side-by-side `CodeDiffView` once real diff data
-/// exists, and stream raw ANSI terminal output into the Terminal tab.
-public struct DetailInspectorView: View {
-    public let title: String
-    public let subtitle: String?
-    public let diffFiles: [DiffFile]
-    public let terminalLogs: [String]
-    public let isRunLive: Bool
-    @Binding private var selectedTab: InspectorTab
-    private let onClose: (() -> Void)?
+/// Container for whichever `LiveRunPillView` or `ReviewGateCard` was tapped in the
+/// conversation: the Diff tab loads the review's diff into `CodeDiffView` (side by side when
+/// the column is wide enough), and the log tab shows the run's full terminal output.
+struct DetailInspectorView: View {
+    let target: InspectorTarget?
+    let chatStore: ChatStore
+    @Binding var selectedTab: InspectorTab
+    var onClose: (() -> Void)?
 
-    public init(
-        title: String = "检视器",
-        subtitle: String? = nil,
-        diffFiles: [DiffFile] = [],
-        terminalLogs: [String] = [],
-        isRunLive: Bool = false,
-        selectedTab: Binding<InspectorTab>,
-        onClose: (() -> Void)? = nil
-    ) {
-        self.title = title
-        self.subtitle = subtitle
-        self.diffFiles = diffFiles
-        self.terminalLogs = terminalLogs
-        self.isRunLive = isRunLive
-        self._selectedTab = selectedTab
-        self.onClose = onClose
-    }
+    var body: some View {
+        let content = InspectorContent(target: target, chatStore: chatStore)
 
-    public var body: some View {
         VStack(spacing: 0) {
-            InspectorHeader(title: title, subtitle: subtitle, onClose: onClose)
+            InspectorHeader(title: content.title, subtitle: content.subtitle, onClose: onClose)
 
-            Picker("Inspector", selection: $selectedTab) {
+            Picker("检视内容", selection: $selectedTab) {
                 ForEach(InspectorTab.allCases, id: \.self) { tab in
-                    Text(tab.rawValue).tag(tab)
+                    Text(tab.title).tag(tab)
                 }
             }
             .pickerStyle(.segmented)
@@ -59,10 +46,9 @@ public struct DetailInspectorView: View {
 
             switch selectedTab {
             case .diff:
-                CodeDiffView(files: diffFiles)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                InspectorDiffPane(review: content.review, chatStore: chatStore)
             case .terminal:
-                InspectorTerminalPane(logs: terminalLogs, isRunLive: isRunLive)
+                InspectorLogPane(run: content.run)
             }
         }
     }
@@ -103,46 +89,116 @@ private struct InspectorHeader: View {
     }
 }
 
-private struct InspectorTerminalPane: View {
-    let logs: [String]
-    let isRunLive: Bool
+private struct InspectorDiffPane: View {
+    let review: ReviewDiffContext?
+    let chatStore: ChatStore
 
     var body: some View {
-        if logs.isEmpty {
+        if let review {
+            VStack(spacing: 0) {
+                DiffSummaryHeader(context: review)
+                Divider()
+                ReviewDiffPane(issueId: review.issueId, threadId: review.threadId, chatStore: chatStore)
+            }
+        } else {
+            ContentUnavailableView(
+                "未选择 Diff",
+                systemImage: "doc.text.magnifyingglass",
+                description: Text("点击对话中的 Review 卡片或 View Diff，在这里查看代码变更。")
+            )
+        }
+    }
+}
+
+private struct InspectorLogPane: View {
+    let run: InspectorContent.RunLog?
+
+    var body: some View {
+        if let run {
+            VStack(spacing: 0) {
+                InspectorLogHeader(run: run)
+                TerminalLogView(lines: run.logs, isLive: run.isLive)
+            }
+        } else {
             ContentUnavailableView(
                 "暂无终端输出",
                 systemImage: "terminal",
                 description: Text("点击对话中的运行胶囊，在这里查看完整日志。")
             )
-        } else {
-            TerminalLogView(lines: logs, isLive: isRunLive)
         }
     }
 }
 
-#Preview("DetailInspectorView · Terminal") {
-    @Previewable @State var tab: InspectorTab = .terminal
-    DetailInspectorView(
-        title: "Run run-904",
-        subtitle: "Running integration suite: npm run test",
-        terminalLogs: [
-            "[info] Preparing ephemeral postgres container",
-            "[exec] npm run test -- --runInBand",
-        ],
-        isRunLive: true,
-        selectedTab: $tab
-    )
-    .frame(width: 400, height: 480)
+private struct InspectorLogHeader: View {
+    let run: InspectorContent.RunLog
+
+    @State private var didCopy = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(run.isLive ? Color.blue : Color.green)
+                .frame(width: 7, height: 7)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(run.isLive ? "正在执行: \(run.currentStep)" : "已完成: \(run.currentStep)")
+                    .font(.caption)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+                Text("\(run.runId) · \(run.isLive ? "已耗时" : "耗时") \(RelativeTimeFormatter.elapsedString(seconds: run.elapsedSeconds)) · \(run.logs.count) 行")
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Button(action: copyLog) {
+                Label(didCopy ? "已复制" : "复制全部", systemImage: didCopy ? "checkmark" : "doc.on.doc")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .disabled(run.logs.isEmpty)
+            .help("复制完整日志（不含颜色控制符）")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func copyLog() {
+        let text = run.logs.map(ANSIEscape.strip).joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        didCopy = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            didCopy = false
+        }
+    }
 }
 
 #Preview("DetailInspectorView · Diff") {
     @Previewable @State var tab: InspectorTab = .diff
+    let stores = PreviewStores()
+    let review = MockMulticaService.sampleMessages(for: "thread-lead").last
     DetailInspectorView(
-        title: "ISS-1042",
-        subtitle: "Fix auth middleware timeout & retry backoff",
-        diffFiles: [DiffFile(path: "Sources/AuthMiddleware.swift", additions: 124, deletions: 38)],
+        target: review.map { .review(threadId: "thread-lead", messageId: $0.id) },
+        chatStore: stores.chatStore,
         selectedTab: $tab
     )
-    .frame(width: 400, height: 480)
+    .frame(width: 600, height: 560)
+}
+
+#Preview("DetailInspectorView · 终端日志") {
+    @Previewable @State var tab: InspectorTab = .terminal
+    let stores = PreviewStores()
+    let run = MockMulticaService.sampleMessages(for: "thread-lead").dropLast().last
+    DetailInspectorView(
+        target: run.map { .run(threadId: "thread-lead", messageId: $0.id) },
+        chatStore: stores.chatStore,
+        selectedTab: $tab
+    )
+    .frame(width: 420, height: 480)
 }
 #endif
