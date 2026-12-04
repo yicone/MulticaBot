@@ -10,6 +10,8 @@ final class MulticaTaskDispatcher {
         let threadId: String
         let threadTitle: String
         let prompt: String
+        /// Runs that existed before the dispatch, to tell the new one apart.
+        let knownRunIds: Set<String>
     }
 
     enum DispatchError: Error, CustomLocalizedStringResourceConvertible {
@@ -25,6 +27,12 @@ final class MulticaTaskDispatcher {
             }
         }
     }
+
+    /// How long `waitForRunStart` gives the agent to turn the prompt into a run.
+    private static let runStartTimeout: Duration = .seconds(6)
+
+    /// Brings Live Activities in line with the store before returning.
+    var syncLiveActivities: (@MainActor () async -> Void)?
 
     private let chatStore: ChatStore
 
@@ -45,6 +53,9 @@ final class MulticaTaskDispatcher {
         guard let thread = chatStore.leadThread else {
             throw DispatchError.noLeadAgent
         }
+        // Lets the Live Activity controller record the runs that exist before this one.
+        await syncLiveActivities?()
+        let knownRunIds = Set(chatStore.runActivitySnapshots.map(\.id))
 
         // The reply streams after the intent has returned; hold background time for it.
         let chatStore = chatStore
@@ -55,7 +66,28 @@ final class MulticaTaskDispatcher {
             hold.end()
         }
 
-        return Receipt(threadId: thread.id, threadTitle: thread.title, prompt: trimmed)
+        return Receipt(threadId: thread.id, threadTitle: thread.title, prompt: trimmed, knownRunIds: knownRunIds)
+    }
+
+    /// Waits for the dispatched prompt to start a run and has its Live Activity requested.
+    ///
+    /// iOS lets a background app start an activity only while a `LiveActivityIntent` is
+    /// being performed, so the intent calls this before it returns. When no run shows up in
+    /// time the activity starts later, once the app is in the foreground.
+    @discardableResult
+    func waitForRunStart(after receipt: Receipt) async -> Bool {
+        let deadline = ContinuousClock.now + Self.runStartTimeout
+        while ContinuousClock.now < deadline {
+            let hasNewRun = chatStore.activeRuns.contains { run in
+                run.threadId == receipt.threadId && !receipt.knownRunIds.contains(run.id)
+            }
+            if hasNewRun {
+                await syncLiveActivities?()
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        return false
     }
 }
 #endif

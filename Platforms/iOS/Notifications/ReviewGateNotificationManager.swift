@@ -248,23 +248,42 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
 
     // MARK: - UNUserNotificationCenterDelegate
 
+    // The completion handler forms are used on purpose. With the `async` forms Swift calls
+    // the system's completion handler from a background thread once the method returns, and
+    // UIKit then aborts the app ("call must be made on main thread") while it updates the
+    // snapshot for the handled response.
+
     public nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
     }
 
     public nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
         let content = response.notification.request.content
+        let actionIdentifier = response.actionIdentifier
         guard content.categoryIdentifier == ReviewGateNotificationIdentifier.category,
               let payload = ReviewGateNotificationPayload(userInfo: content.userInfo) else {
+            completionHandler()
             return
         }
-        await handleAction(response.actionIdentifier, payload: payload)
+
+        let completion = ResponseCompletion(call: completionHandler)
+        Task { @MainActor in
+            await self.handleAction(actionIdentifier, payload: payload)
+            completion.call()
+        }
     }
+}
+
+/// Carries the system's completion handler to the main actor, where it has to be called.
+private struct ResponseCompletion: @unchecked Sendable {
+    let call: () -> Void
 }
 #endif

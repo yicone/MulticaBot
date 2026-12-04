@@ -28,6 +28,11 @@ final class IOSPlatformServices {
         }
         liveActivities.start()
 
+        let liveActivities = liveActivities
+        taskDispatcher.syncLiveActivities = {
+            await liveActivities.syncNow()
+        }
+
         let dispatcher = taskDispatcher
         AppDependencyManager.shared.add(dependency: dispatcher)
         MulticaAppShortcuts.updateAppShortcutParameters()

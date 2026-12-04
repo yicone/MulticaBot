@@ -55,6 +55,8 @@ final class RunLiveActivityController {
     private let chatStore: ChatStore
     private var foregroundObserver: (any NSObjectProtocol)?
     private var tracked: [String: Tracked] = [:]
+    /// Ended activities that are still on the Lock Screen until their dismissal date.
+    private var lingering: [ActivityHandle] = []
     /// Runs that already existed when observation began. Only runs launched afterwards
     /// start an activity, so history does not flood the Lock Screen.
     private var baselineRunIds: Set<String>?
@@ -118,6 +120,13 @@ final class RunLiveActivityController {
         }
     }
 
+    /// Applies the store's current runs and returns once the activities are requested, for
+    /// a caller that has to finish before its permission to start one ends.
+    func syncNow() async {
+        scheduleSync()
+        await syncTask?.value
+    }
+
     /// Activities outlive the process; pick up the ones a previous launch started.
     private func adoptExistingActivities() {
         for activity in Activity<MulticaRunAttributes>.activities {
@@ -151,6 +160,9 @@ final class RunLiveActivityController {
                 await update(entry, with: snapshot)
             } else if snapshot.phase == .running, baselineRunIds?.contains(snapshot.id) == false {
                 startActivity(for: snapshot)
+                if tracked[snapshot.id] != nil {
+                    await dismissLingering()
+                }
             }
         }
 
@@ -178,7 +190,7 @@ final class RunLiveActivityController {
         do {
             let activity = try Activity.request(
                 attributes: attributes,
-                content: ActivityContent(state: state, staleDate: nil),
+                content: Self.content(for: state),
                 pushType: nil
             )
             tracked[snapshot.id] = Tracked(activity: ActivityHandle(activity: activity), state: state)
@@ -198,7 +210,7 @@ final class RunLiveActivityController {
         case .finished: state.phase = .completed
         }
 
-        let content = ActivityContent(state: state, staleDate: nil)
+        let content = Self.content(for: state)
 
         switch state.phase {
         case .running:
@@ -221,16 +233,12 @@ final class RunLiveActivityController {
             tracked[snapshot.id] = Tracked(activity: entry.activity, state: state)
 
         case .completed:
-            let dismissal = ActivityUIDismissalPolicy.after(Date().addingTimeInterval(Self.dismissalDelay))
-
             if entry.state.phase == .waitingReview {
                 // The review was decided.
-                await entry.activity.end(content, dismissalPolicy: dismissal)
-                tracked[snapshot.id] = nil
+                await finish(entry, key: snapshot.id, content: content)
             } else if let deadline = entry.reviewGraceDeadline {
                 if deadline <= Date() {
-                    await entry.activity.end(content, dismissalPolicy: dismissal)
-                    tracked[snapshot.id] = nil
+                    await finish(entry, key: snapshot.id, content: content)
                 }
             } else {
                 // Just completed: show it, and give the review gate a moment to arrive.
@@ -248,6 +256,33 @@ final class RunLiveActivityController {
         }
     }
 
+    /// Ends a finished run's activity. Alone, it stays on the Lock Screen for a while as a
+    /// receipt. The Lock Screen keeps an app's activities in the order they started, so an
+    /// ended one would sit on top of a run that is still going and hide it; in that case,
+    /// and as soon as another run starts, it is removed at once.
+    private func finish(
+        _ entry: Tracked,
+        key: String,
+        content: ActivityContent<MulticaRunAttributes.ContentState>
+    ) async {
+        tracked[key] = nil
+        if tracked.isEmpty {
+            let dismissal = ActivityUIDismissalPolicy.after(Date().addingTimeInterval(Self.dismissalDelay))
+            await entry.activity.end(content, dismissalPolicy: dismissal)
+            lingering.append(entry.activity)
+        } else {
+            await entry.activity.end(content, dismissalPolicy: .immediate)
+        }
+    }
+
+    private func dismissLingering() async {
+        let ended = lingering
+        lingering = []
+        for activity in ended {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+    }
+
     // MARK: - Background time
 
     /// Holds background time while a run is still running, so a short run can finish
@@ -262,6 +297,20 @@ final class RunLiveActivityController {
         } else {
             backgroundHold.end()
         }
+    }
+
+    /// When several runs have an activity, the system gives the Dynamic Island to the most
+    /// relevant one: a run waiting for a decision comes before one that is still running.
+    private static func content(
+        for state: MulticaRunAttributes.ContentState
+    ) -> ActivityContent<MulticaRunAttributes.ContentState> {
+        let relevance: Double
+        switch state.phase {
+        case .waitingReview: relevance = 100
+        case .running: relevance = 50
+        case .completed: relevance = 0
+        }
+        return ActivityContent(state: state, staleDate: nil, relevanceScore: relevance)
     }
 
     private static func key(runId: String, threadId: String) -> String {

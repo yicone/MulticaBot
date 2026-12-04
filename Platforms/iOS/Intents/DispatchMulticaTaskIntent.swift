@@ -9,7 +9,10 @@ import Foundation
 /// `requestValueDialog`; through Siri that is a spoken question answered by dictation.
 /// After an optional confirmation the task goes to the default Lead Agent without opening
 /// the app.
-struct DispatchMulticaTaskIntent: AppIntent {
+///
+/// `LiveActivityIntent` is what allows the run's Live Activity to start while the app is in
+/// the background; `perform()` therefore waits briefly for the run to begin.
+struct DispatchMulticaTaskIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "派发 Multica 任务"
     static let description = IntentDescription(
         "用一句话描述需求，交给默认的 Lead Agent 处理。",
@@ -58,7 +61,8 @@ struct DispatchMulticaTaskIntent: AppIntent {
         if confirmBeforeDispatch {
             let confirmed = try await $prompt.requestConfirmation(
                 for: trimmed,
-                dialog: IntentDialog("把这个任务派发给 Lead Agent？")
+                // The system's confirmation shows only this text, so it restates the task.
+                dialog: IntentDialog("把「\(trimmed)」派发给 Lead Agent？")
             )
             guard confirmed else {
                 return .result(value: "", dialog: IntentDialog("已取消，没有派发任务。"))
@@ -66,6 +70,7 @@ struct DispatchMulticaTaskIntent: AppIntent {
         }
 
         let receipt = try await dispatcher.dispatch(trimmed)
+        await dispatcher.waitForRunStart(after: receipt)
         return .result(
             value: receipt.threadId,
             dialog: IntentDialog("已派发给 \(receipt.threadTitle)：\(trimmed)")
