@@ -85,6 +85,9 @@ struct MobileTabShell: View {
             ConversationView(thread: thread, chatStore: chatStore, agentStore: agentStore, router: router)
                 .id(thread.id)
                 .toolbar { statusPillItem }
+                // Chat-first on compact width: a pushed conversation gives the tab bar's
+                // room to the message flow and composer, as messaging apps do.
+                .toolbar(isCompact ? .hidden : .automatic, for: .tabBar)
         } else {
             ContentUnavailableView("选择一个会话", systemImage: "bubble.left.and.bubble.right")
         }
@@ -146,11 +149,7 @@ private struct CompactChatListView: View {
 
     private func link(to thread: ChatThread, isPinned: Bool = false) -> some View {
         NavigationLink(value: thread.id) {
-            ThreadRowView(
-                thread: thread,
-                preview: chatStore.messages(for: thread.id).last?.previewText ?? thread.activeIssueId ?? "",
-                isPinned: isPinned
-            )
+            ThreadRowView(thread: thread, chatStore: chatStore, isPinned: isPinned)
         }
     }
 }

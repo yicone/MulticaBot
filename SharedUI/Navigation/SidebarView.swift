@@ -70,7 +70,7 @@ struct SidebarView: View {
         List(selection: selection) {
             if let lead = groups.lead {
                 Section("总调度") {
-                    ThreadRowView(thread: lead, preview: preview(for: lead), isPinned: true)
+                    row(for: lead, isPinned: true)
                         .tag(lead.id)
                 }
             }
@@ -78,7 +78,7 @@ struct SidebarView: View {
             if !groups.agents.isEmpty {
                 Section("Agent 会话") {
                     ForEach(groups.agents) { thread in
-                        ThreadRowView(thread: thread, preview: preview(for: thread))
+                        row(for: thread)
                             .tag(thread.id)
                     }
                 }
@@ -87,7 +87,7 @@ struct SidebarView: View {
             if !groups.squads.isEmpty {
                 Section("Squad 群聊") {
                     ForEach(groups.squads) { thread in
-                        ThreadRowView(thread: thread, preview: preview(for: thread))
+                        row(for: thread)
                             .tag(thread.id)
                     }
                 }
@@ -104,8 +104,8 @@ struct SidebarView: View {
         }
     }
 
-    private func preview(for thread: ChatThread) -> String {
-        chatStore.messages(for: thread.id).last?.previewText ?? thread.activeIssueId ?? ""
+    private func row(for thread: ChatThread, isPinned: Bool = false) -> ThreadRowView {
+        ThreadRowView(thread: thread, chatStore: chatStore, isPinned: isPinned)
     }
 }
 
@@ -114,7 +114,15 @@ struct SidebarView: View {
 struct ThreadRowView: View {
     let thread: ChatThread
     let preview: String
+    let hasPendingReview: Bool
     var isPinned: Bool = false
+
+    init(thread: ChatThread, chatStore: ChatStore, isPinned: Bool = false) {
+        self.thread = thread
+        self.preview = chatStore.messages(for: thread.id).last?.previewText ?? thread.activeIssueId ?? ""
+        self.hasPendingReview = chatStore.hasPendingReview(in: thread.id)
+        self.isPinned = isPinned
+    }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -148,7 +156,7 @@ struct ThreadRowView: View {
 
             Spacer(minLength: 4)
 
-            ThreadRowBadges(thread: thread)
+            ThreadRowBadges(thread: thread, hasPendingReview: hasPendingReview)
         }
         .padding(.vertical, 2)
     }
@@ -156,13 +164,16 @@ struct ThreadRowView: View {
 
 private struct ThreadRowBadges: View {
     let thread: ChatThread
+    let hasPendingReview: Bool
+
+    @Environment(\.isOnEmphasizedSelection) private var isOnEmphasizedSelection
 
     var body: some View {
         HStack(spacing: 4) {
-            if thread.hasWaitingReview {
+            if hasPendingReview {
                 Image(systemName: "checkmark.shield.fill")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(isOnEmphasizedSelection ? Color.white : Color.orange)
                     .accessibilityLabel("待审批")
             }
 
@@ -174,9 +185,27 @@ private struct ThreadRowBadges: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
-                    .background(Color.accentColor, in: Capsule())
+                    .background(
+                        isOnEmphasizedSelection ? Color.white.opacity(0.25) : Color.accentColor,
+                        in: Capsule()
+                    )
                     .accessibilityLabel("\(thread.unreadCount) 条未读")
             }
+        }
+    }
+}
+
+extension ChatStore {
+    /// Whether the thread itself holds an unresolved review gate.
+    ///
+    /// `ChatThread.hasWaitingReview` looks at participant status, so a Squad would light up
+    /// for a gate that lives in one member's own thread.
+    func hasPendingReview(in threadId: String) -> Bool {
+        messages(for: threadId).contains { item in
+            if case .reviewGate(_, _, _, _, _, _, let status) = item.content {
+                return status == .pending
+            }
+            return false
         }
     }
 }

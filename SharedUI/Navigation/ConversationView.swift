@@ -38,7 +38,11 @@ struct ConversationView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ConversationStatusHeader(thread: thread, isRunning: isRunning)
+            ConversationStatusHeader(
+                thread: thread,
+                isRunning: isRunning,
+                hasPendingReview: chatStore.hasPendingReview(in: thread.id)
+            )
 
             Divider()
 
@@ -104,10 +108,13 @@ struct ConversationView: View {
 private struct ConversationStatusHeader: View {
     let thread: ChatThread
     let isRunning: Bool
+    let hasPendingReview: Bool
 
     private var status: AgentStatus {
         if isRunning { return .running }
-        if thread.hasWaitingReview { return .waitingReview }
+        if hasPendingReview { return .waitingReview }
+        // A Squad has no single agent status; without a run or gate of its own it is idle.
+        if thread.isGroup { return .idle }
         return thread.primaryAgent?.status ?? .offline
     }
 
@@ -175,6 +182,10 @@ private struct MessageListView: View {
     /// Whether the bottom sentinel is on screen, so new content only pulls the view down
     /// when the reader is already at the end rather than scrolled up in history.
     @State private var isNearBottom = true
+    /// When the sentinel last left the screen. A shrinking viewport (keyboard, growing
+    /// composer) can push it off just before the size change is reported.
+    @State private var lostBottomAt: Date?
+    @State private var viewportHeight: CGFloat = 0
 
     /// Changes when a message is appended or the last one mutates (streaming, log lines).
     private var scrollToken: Int {
@@ -208,7 +219,10 @@ private struct MessageListView: View {
                         .frame(height: 1)
                         .id(Self.bottomAnchor)
                         .onAppear { isNearBottom = true }
-                        .onDisappear { isNearBottom = false }
+                        .onDisappear {
+                            isNearBottom = false
+                            lostBottomAt = .now
+                        }
                 }
                 .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
                 .padding(.vertical, 12)
@@ -220,7 +234,24 @@ private struct MessageListView: View {
                     followBottom(with: proxy)
                 }
             }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                // The keyboard or a taller composer shrank the viewport: keep the latest
+                // message in view instead of letting it slide under the composer.
+                let didShrink = newHeight < viewportHeight - 1
+                viewportHeight = newHeight
+                if didShrink, wasAtBottom {
+                    followBottom(with: proxy)
+                }
+            }
         }
+    }
+
+    private var wasAtBottom: Bool {
+        if isNearBottom { return true }
+        guard let lostBottomAt else { return false }
+        return Date.now.timeIntervalSince(lostBottomAt) < 0.6
     }
 
     /// Scrolls now and once more after layout settles: a newly inserted card is measured

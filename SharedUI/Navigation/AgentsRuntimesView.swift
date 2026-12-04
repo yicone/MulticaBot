@@ -48,10 +48,15 @@ private struct AgentRosterRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 if let runtimeName {
-                    Label(runtimeName, systemImage: "server.rack")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+                    // Plain HStack: a `Label` inside a List row reserves the row's icon column,
+                    // which leaves a wide gap before the hostname on iOS.
+                    HStack(spacing: 4) {
+                        Image(systemName: "server.rack")
+                        Text(runtimeName)
+                            .lineLimit(1)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
                 }
             }
 

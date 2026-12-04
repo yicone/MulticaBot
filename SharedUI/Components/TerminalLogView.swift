@@ -8,8 +8,18 @@ struct TerminalLogView: View {
     let lines: [String]
     var isLive: Bool = false
     var emptyText: String = "暂无日志输出"
+    /// When set, the box hugs its content up to this height and scrolls beyond it.
+    /// Leave `nil` to fill the space the parent offers (Inspector).
+    var fitsContentUpTo: CGFloat?
+
+    @State private var contentHeight: CGFloat = 0
 
     private static let bottomAnchor = "terminal-log-bottom"
+
+    /// Measured rather than estimated from the line count: long lines wrap on narrow widths.
+    private var fittedHeight: CGFloat? {
+        fitsContentUpTo.map { min($0, max(contentHeight, 36)) }
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -35,7 +45,13 @@ struct TerminalLogView: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { height in
+                    contentHeight = height
+                }
             }
+            .frame(height: fittedHeight)
             .onAppear {
                 proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
             }

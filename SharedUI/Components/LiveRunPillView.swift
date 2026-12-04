@@ -90,6 +90,9 @@ private struct RunPillStatusLine: View {
                 .fontWeight(.medium)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                // On compact widths the step keeps its room and the affordance
+                // falls back to the bare chevron.
+                .layoutPriority(1)
 
             Text("· \(isCompleted ? "耗时" : "已耗时") \(RelativeTimeFormatter.elapsedString(seconds: elapsedSeconds))")
                 .font(.caption)
@@ -161,11 +164,8 @@ private struct RunLogPanel: View {
     let isCompleted: Bool
     let onInspect: (() -> Void)?
 
-    /// Fits short logs exactly and caps long ones, which then scroll inside the box.
-    private var logHeight: CGFloat {
-        let visibleLines = max(1, logs.count + (isCompleted ? 0 : 1))
-        return min(200, CGFloat(visibleLines) * 18 + 22)
-    }
+    /// Short logs are shown whole; longer ones scroll inside a box of this height.
+    private static let maxLogHeight: CGFloat = 200
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -185,8 +185,7 @@ private struct RunLogPanel: View {
                 }
             }
 
-            TerminalLogView(lines: logs, isLive: !isCompleted)
-                .frame(height: logHeight)
+            TerminalLogView(lines: logs, isLive: !isCompleted, fitsContentUpTo: Self.maxLogHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
         }
         .padding(.horizontal, 12)
