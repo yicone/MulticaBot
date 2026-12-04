@@ -1,10 +1,10 @@
 import SwiftUI
 import MulticaCore
 
-/// Step 1 cross-platform placeholder for the collapsible execution progress pill.
+/// Collapsible execution progress pill (SPEC.md §4.2.1).
 ///
-/// TODO: Step 3 - Polish shimmer/spinner animation, ANSI color stripping,
-/// and macOS Inspector handoff on tap.
+/// Collapsed by default into one dense status line; tapping expands a monospaced log box.
+/// `onInspect` fires when the pill is expanded so the macOS shell can open the Inspector.
 public struct LiveRunPillView: View {
     public let runId: String
     public let currentStep: String
@@ -13,7 +13,7 @@ public struct LiveRunPillView: View {
     public let isCompleted: Bool
     public var onInspect: (() -> Void)?
 
-    @State private var isExpanded = false
+    @State private var isExpanded: Bool
 
     public init(
         runId: String,
@@ -21,6 +21,7 @@ public struct LiveRunPillView: View {
         elapsedSeconds: Int,
         logs: [String],
         isCompleted: Bool,
+        initiallyExpanded: Bool = false,
         onInspect: (() -> Void)? = nil
     ) {
         self.runId = runId
@@ -29,78 +30,196 @@ public struct LiveRunPillView: View {
         self.logs = logs
         self.isCompleted = isCompleted
         self.onInspect = onInspect
+        self._isExpanded = State(initialValue: initiallyExpanded)
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    if isCompleted {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                    } else {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-
-                    Text(currentStep)
-                        .font(.callout)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                        .foregroundStyle(.primary)
-
-                    Spacer()
-
-                    Text(RelativeTimeFormatter.elapsedString(seconds: elapsedSeconds))
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: toggle) {
+                RunPillStatusLine(
+                    currentStep: currentStep,
+                    elapsedSeconds: elapsedSeconds,
+                    isCompleted: isCompleted,
+                    isExpanded: isExpanded
+                )
             }
             .buttonStyle(.plain)
+            .accessibilityHint(isExpanded ? "收起日志" : "展开日志")
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Run \(runId)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if let onInspect {
-                            Button("Inspect", action: onInspect)
-                                .font(.caption2)
-                                .buttonStyle(.borderless)
-                        }
-                    }
-
-                    if logs.isEmpty {
-                        Text("No logs captured yet.")
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(Array(logs.enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.primary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }
-                .padding(10)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                RunLogPanel(
+                    runId: runId,
+                    logs: logs,
+                    isCompleted: isCompleted,
+                    onInspect: onInspect
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+        .background(Color.secondary.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.accentColor.opacity(isCompleted ? 0 : 0.3), lineWidth: 1)
+        )
+        .animation(.snappy(duration: 0.28), value: isExpanded)
     }
+
+    private func toggle() {
+        isExpanded.toggle()
+        if isExpanded {
+            onInspect?()
+        }
+    }
+}
+
+// MARK: - Collapsed status line
+
+private struct RunPillStatusLine: View {
+    let currentStep: String
+    let elapsedSeconds: Int
+    let isCompleted: Bool
+    let isExpanded: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            RunStateGlyph(isCompleted: isCompleted)
+
+            Text(isCompleted ? "已完成: \(currentStep)" : "正在执行: \(currentStep)")
+                .font(.callout)
+                .fontWeight(.medium)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Text("· \(isCompleted ? "耗时" : "已耗时") \(RelativeTimeFormatter.elapsedString(seconds: elapsedSeconds))")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .fixedSize()
+
+            Spacer(minLength: 4)
+
+            ExpandAffordance(isExpanded: isExpanded)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct ExpandAffordance: View {
+    let isExpanded: Bool
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 3) {
+                Text(isExpanded ? "收起日志" : "展开日志")
+                chevron
+            }
+            chevron
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.down")
+            .rotationEffect(.degrees(isExpanded ? 180 : 0))
+    }
+}
+
+private struct RunStateGlyph: View {
+    let isCompleted: Bool
+
+    var body: some View {
+        if isCompleted {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let seconds = context.date.timeIntervalSinceReferenceDate
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .foregroundStyle(
+                        AngularGradient(
+                            colors: [.accentColor, .accentColor.opacity(0.25), .accentColor],
+                            center: .center
+                        )
+                    )
+                    .rotationEffect(.degrees(seconds.truncatingRemainder(dividingBy: 1.6) / 1.6 * 360))
+            }
+            .accessibilityLabel("运行中")
+        }
+    }
+}
+
+// MARK: - Expanded log
+
+private struct RunLogPanel: View {
+    let runId: String
+    let logs: [String]
+    let isCompleted: Bool
+    let onInspect: (() -> Void)?
+
+    /// Fits short logs exactly and caps long ones, which then scroll inside the box.
+    private var logHeight: CGFloat {
+        let visibleLines = max(1, logs.count + (isCompleted ? 0 : 1))
+        return min(200, CGFloat(visibleLines) * 18 + 22)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Run \(runId) · \(logs.count) 行日志")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                if let onInspect {
+                    Button(action: onInspect) {
+                        Label("在检视器中查看", systemImage: "sidebar.trailing")
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.borderless)
+                }
+            }
+
+            TerminalLogView(lines: logs, isLive: !isCompleted)
+                .frame(height: logHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+    }
+}
+
+#Preview("LiveRunPillView") {
+    VStack(alignment: .leading, spacing: 12) {
+        LiveRunPillView(
+            runId: "run-904",
+            currentStep: "npm run test",
+            elapsedSeconds: 38,
+            logs: ["[info] Preparing ephemeral postgres container", "[exec] npm run test -- --runInBand"],
+            isCompleted: false
+        )
+        LiveRunPillView(
+            runId: "run-904",
+            currentStep: "npm run test",
+            elapsedSeconds: 38,
+            logs: ["[info] Preparing ephemeral postgres container", "[exec] npm run test -- --runInBand"],
+            isCompleted: false,
+            initiallyExpanded: true,
+            onInspect: {}
+        )
+        LiveRunPillView(
+            runId: "run-901",
+            currentStep: "All 24 unit tests passed",
+            elapsedSeconds: 96,
+            logs: ["[ok] Executed 24 tests, with 0 failures in 3.412s"],
+            isCompleted: true
+        )
+    }
+    .padding()
+    .frame(width: 460)
 }

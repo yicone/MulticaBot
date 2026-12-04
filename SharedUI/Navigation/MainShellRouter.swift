@@ -1,0 +1,82 @@
+import SwiftUI
+import MulticaCore
+
+enum MainTab: Hashable {
+    case chats
+    case agents
+    case inbox
+}
+
+/// What the macOS Inspector is showing. Resolved against `ChatStore` on every render,
+/// so a streaming run keeps updating while it is inspected.
+enum InspectorTarget: Hashable {
+    case run(threadId: String, messageId: UUID)
+    case review(threadId: String, messageId: UUID)
+
+    var threadId: String {
+        switch self {
+        case .run(let threadId, _), .review(let threadId, _):
+            return threadId
+        }
+    }
+}
+
+/// Shell-level routing shared by the iOS tab shell and the macOS split shell:
+/// tab and thread navigation, Inspector target, diff presentation, composer focus.
+@MainActor
+@Observable
+final class MainShellRouter {
+    var selectedTab: MainTab = .chats
+    /// Thread ids pushed on the compact iOS Chats stack.
+    var chatPath: [String] = []
+
+    var inspectorTarget: InspectorTarget?
+    var isInspectorPresented = false
+    /// Bumped on every inspect request, so re-tapping the same card still switches the Inspector tab.
+    private(set) var inspectRequestCount = 0
+
+    /// Drives the iOS full-screen diff sheet.
+    var diffSheetContext: ReviewDiffContext?
+
+    /// Thread whose composer should take focus (Request Changes).
+    var composerFocusThreadId: String?
+
+    func inspect(_ target: InspectorTarget) {
+        inspectorTarget = target
+        inspectRequestCount += 1
+        isInspectorPresented = true
+    }
+
+    /// `View Diff`: Inspector on macOS, full-screen sheet on iOS.
+    func presentDiff(_ context: ReviewDiffContext) {
+        #if os(macOS)
+        inspect(.review(threadId: context.threadId, messageId: context.messageId))
+        #else
+        diffSheetContext = context
+        #endif
+    }
+
+    func openThread(_ threadId: String, in chatStore: ChatStore, focusComposer: Bool = false) {
+        chatStore.selectThread(threadId)
+        selectedTab = .chats
+        if chatPath != [threadId] {
+            chatPath = [threadId]
+        }
+        if focusComposer {
+            composerFocusThreadId = threadId
+        }
+    }
+
+    func composerFocusBinding(for threadId: String) -> Binding<Bool> {
+        Binding(
+            get: { self.composerFocusThreadId == threadId },
+            set: { isRequested in
+                if isRequested {
+                    self.composerFocusThreadId = threadId
+                } else if self.composerFocusThreadId == threadId {
+                    self.composerFocusThreadId = nil
+                }
+            }
+        )
+    }
+}

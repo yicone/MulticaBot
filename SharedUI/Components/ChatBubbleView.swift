@@ -1,10 +1,7 @@
 import SwiftUI
 import MulticaCore
 
-/// Step 1 cross-platform placeholder view for user prompt and agent text bubbles.
-///
-/// TODO: Step 3 - Add full Markdown code-block rendering, attachment thumbnails,
-/// copy actions, and avatar badges.
+/// User prompt and agent reply bubbles (SPEC.md §2.2).
 public struct ChatBubbleView: View {
     public enum Role: Sendable, Equatable {
         case user(text: String, attachmentCount: Int)
@@ -13,66 +10,264 @@ public struct ChatBubbleView: View {
 
     public let role: Role
     public let createdAt: Date
+    public let avatarSymbol: String
 
-    public init(role: Role, createdAt: Date = Date()) {
+    public init(
+        role: Role,
+        createdAt: Date = Date(),
+        avatarSymbol: String = "sparkles"
+    ) {
         self.role = role
         self.createdAt = createdAt
+        self.avatarSymbol = avatarSymbol
     }
 
     public var body: some View {
         switch role {
         case .user(let text, let attachmentCount):
-            HStack {
-                Spacer(minLength: 40)
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text(text)
-                        .font(.body)
-                        .foregroundStyle(.white)
-                        .textSelection(.enabled)
+            UserPromptBubble(text: text, attachmentCount: attachmentCount, createdAt: createdAt)
+        case .agent(let senderName, let markdown, let isStreaming):
+            AgentReplyBubble(
+                senderName: senderName ?? "Agent",
+                markdown: markdown,
+                isStreaming: isStreaming,
+                createdAt: createdAt,
+                avatarSymbol: avatarSymbol
+            )
+        }
+    }
+}
+
+// MARK: - User
+
+private struct UserPromptBubble: View {
+    let text: String
+    let attachmentCount: Int
+    let createdAt: Date
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            Spacer(minLength: 48)
+
+            VStack(alignment: .trailing, spacing: 3) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !text.isEmpty {
+                        Text(text)
+                            .font(.body)
+                            .textSelection(.enabled)
+                    }
 
                     if attachmentCount > 0 {
-                        Label("\(attachmentCount) attachment(s)", systemImage: "paperclip")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.85))
+                        Label("\(attachmentCount) 个附件", systemImage: "paperclip")
+                            .font(.caption)
+                            .opacity(0.85)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
                 .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 14))
+
+                Text(MessageTimestampFormatter.string(for: createdAt))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Agent
+
+private struct AgentReplyBubble: View {
+    let senderName: String
+    let markdown: String
+    let isStreaming: Bool
+    let createdAt: Date
+    let avatarSymbol: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            AgentAvatarView(symbol: avatarSymbol, size: 26)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(senderName)
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.secondary)
+
+                    if isStreaming {
+                        StreamingBadge()
+                            .transition(.opacity)
+                    }
+
+                    Text(MessageTimestampFormatter.string(for: createdAt))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
+                MarkdownMessageBody(markdown: markdown, isStreaming: isStreaming)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(Color.accentColor.opacity(isStreaming ? 0.45 : 0), lineWidth: 1)
+                    )
             }
 
-        case .agent(let senderName, let markdown, let isStreaming):
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text(senderName ?? "Agent")
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(.secondary)
+            Spacer(minLength: 32)
+        }
+        .animation(.easeInOut(duration: 0.2), value: isStreaming)
+    }
+}
 
-                        if isStreaming {
-                            ProgressView()
-                                .controlSize(.mini)
-                        }
+private struct StreamingBadge: View {
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "ellipsis")
+                .symbolEffect(.variableColor.iterative, options: .repeating)
+            Text("正在输入")
+        }
+        .font(.caption2)
+        .fontWeight(.medium)
+        .foregroundStyle(Color.accentColor)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.accentColor.opacity(0.12), in: Capsule())
+        .accessibilityLabel("Agent 正在输入")
+    }
+}
 
-                        Spacer()
+/// Renders prose with inline Markdown and fenced code blocks as monospaced boxes.
+private struct MarkdownMessageBody: View {
+    let markdown: String
+    let isStreaming: Bool
 
-                        Text(RelativeTimeFormatter.string(from: createdAt))
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-
-                    Text(markdown)
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
+    var body: some View {
+        let segments = MarkdownSegment.parse(markdown)
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
+                let isLast = index == segments.count - 1
+                switch segment {
+                case .prose(let text):
+                    ProseText(source: text, showsCaret: isStreaming && isLast)
+                case .code(let code):
+                    CodeBlockText(code: code)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+            }
 
-                Spacer(minLength: 40)
+            if isStreaming, case .code = segments.last {
+                ProseText(source: "", showsCaret: true)
             }
         }
     }
+}
+
+private struct ProseText: View {
+    let source: String
+    let showsCaret: Bool
+
+    var body: some View {
+        if showsCaret {
+            TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                let isVisible = Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
+                Text(attributed(caretVisible: isVisible))
+                    .font(.body)
+                    .textSelection(.enabled)
+            }
+        } else {
+            Text(InlineMarkdown.attributed(source))
+                .font(.body)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func attributed(caretVisible: Bool) -> AttributedString {
+        var result = InlineMarkdown.attributed(source)
+        var caret = AttributedString(" ▍")
+        caret.foregroundColor = Color.accentColor.opacity(caretVisible ? 1 : 0)
+        result.append(caret)
+        return result
+    }
+}
+
+private struct CodeBlockText: View {
+    let code: String
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            Text(code)
+                .font(.system(.callout, design: .monospaced))
+                .textSelection(.enabled)
+                .padding(8)
+        }
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+enum MarkdownSegment: Equatable {
+    case prose(String)
+    case code(String)
+
+    /// Splits on ``` fences. An unterminated fence (mid-stream) is still treated as code.
+    static func parse(_ markdown: String) -> [MarkdownSegment] {
+        let parts = markdown.components(separatedBy: "```")
+        var segments: [MarkdownSegment] = []
+        for (index, part) in parts.enumerated() {
+            if index.isMultiple(of: 2) {
+                let prose = part.trimmingCharacters(in: .newlines)
+                if !prose.isEmpty {
+                    segments.append(.prose(prose))
+                }
+            } else {
+                segments.append(.code(strippingLanguageTag(from: part)))
+            }
+        }
+        return segments.isEmpty ? [.prose("")] : segments
+    }
+
+    private static func strippingLanguageTag(from block: String) -> String {
+        guard let newline = block.firstIndex(of: "\n") else {
+            return block.trimmingCharacters(in: .newlines)
+        }
+        let firstLine = block[block.startIndex..<newline]
+        let isLanguageTag = !firstLine.contains(" ") && firstLine.count <= 20
+        let body = isLanguageTag ? block[block.index(after: newline)...] : block[...]
+        return String(body).trimmingCharacters(in: .newlines)
+    }
+}
+
+#Preview("ChatBubbleView") {
+    ScrollView {
+        VStack(alignment: .leading, spacing: 12) {
+            ChatBubbleView(
+                role: .user(
+                    text: "Refactor the auth middleware timeout and add retry backoff tests.",
+                    attachmentCount: 1
+                ),
+                createdAt: Date().addingTimeInterval(-240)
+            )
+            ChatBubbleView(
+                role: .agent(
+                    senderName: "Lead Bot",
+                    markdown: "I analyzed `AuthMiddleware.swift` and added **bounded exponential backoff**.\n\n```swift\nlet delay = min(base * pow(2, attempt), cap)\n```\nRunning verification now.",
+                    isStreaming: false
+                ),
+                createdAt: Date().addingTimeInterval(-200)
+            )
+            ChatBubbleView(
+                role: .agent(
+                    senderName: "Codex Worker",
+                    markdown: "On it — analyzing your request",
+                    isStreaming: true
+                ),
+                createdAt: Date(),
+                avatarSymbol: "terminal"
+            )
+        }
+        .padding()
+    }
+    .frame(minWidth: 360, minHeight: 360)
 }

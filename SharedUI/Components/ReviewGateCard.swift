@@ -1,10 +1,11 @@
 import SwiftUI
 import MulticaCore
 
-/// Step 1 cross-platform placeholder for the inline code review approval card.
+/// Inline review gate approval card (SPEC.md §4.2.2).
 ///
-/// TODO: Step 3 - Add optimistic progress indicators, diff sheet presentation on iOS,
-/// and Inspector side-by-side diff binding on macOS.
+/// The card is presentation-only: the host wires `onApprove` to `ChatStore.approveReview`
+/// (optimistic), `onViewDiff` to the iOS diff sheet or the macOS Inspector, and
+/// `onRequestChanges` to the composer prefill. `onInspect` is the card-body tap.
 public struct ReviewGateCard: View {
     public let issueId: String
     public let title: String
@@ -16,6 +17,7 @@ public struct ReviewGateCard: View {
     public var onApprove: () -> Void
     public var onViewDiff: () -> Void
     public var onRequestChanges: () -> Void
+    public var onInspect: (() -> Void)?
 
     public init(
         issueId: String,
@@ -27,7 +29,8 @@ public struct ReviewGateCard: View {
         status: ReviewDecision,
         onApprove: @escaping () -> Void = {},
         onViewDiff: @escaping () -> Void = {},
-        onRequestChanges: @escaping () -> Void = {}
+        onRequestChanges: @escaping () -> Void = {},
+        onInspect: (() -> Void)? = nil
     ) {
         self.issueId = issueId
         self.title = title
@@ -39,26 +42,12 @@ public struct ReviewGateCard: View {
         self.onApprove = onApprove
         self.onViewDiff = onViewDiff
         self.onRequestChanges = onRequestChanges
+        self.onInspect = onInspect
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label(issueId, systemImage: "checkmark.shield")
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(.secondary)
-
-                Spacer()
-
-                Text(status.displayLabel)
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(statusTint.opacity(0.15), in: Capsule())
-                    .foregroundStyle(statusTint)
-            }
+            ReviewGateHeader(issueId: issueId, status: status)
 
             Text(title)
                 .font(.headline)
@@ -67,56 +56,159 @@ public struct ReviewGateCard: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
-            HStack(spacing: 12) {
-                Label("\(filesChanged) files", systemImage: "doc.text")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            ReviewChangeStats(filesChanged: filesChanged, additions: additions, deletions: deletions)
 
-                Text("+\(additions)")
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(.green)
-
-                Text("-\(deletions)")
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(.red)
-            }
-
-            HStack(spacing: 8) {
-                Button("Approve & Merge", action: onApprove)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(status == .approved)
-
-                Button("View Diff", action: onViewDiff)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                Button("Request Changes", action: onRequestChanges)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(status == .approved)
-            }
+            ReviewGateActions(
+                status: status,
+                onApprove: onApprove,
+                onViewDiff: onViewDiff,
+                onRequestChanges: onRequestChanges
+            )
         }
         .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(statusTint.opacity(0.35), lineWidth: 1)
+                .strokeBorder(status.tint.opacity(0.35), lineWidth: 1)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 14))
+        .onTapGesture {
+            onInspect?()
+        }
+        .animation(.snappy(duration: 0.25), value: status)
     }
+}
 
-    private var statusTint: Color {
-        switch status {
-        case .pending:
-            return .orange
-        case .approved:
-            return .green
-        case .changesRequested:
-            return .blue
-        case .rejected:
-            return .red
+private struct ReviewGateHeader: View {
+    let issueId: String
+    let status: ReviewDecision
+
+    var body: some View {
+        HStack {
+            Label(issueId, systemImage: "checkmark.shield")
+                .font(.caption)
+                .fontWeight(.semibold)
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Text(status.localizedLabel)
+                .font(.caption)
+                .fontWeight(.semibold)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(status.tint.opacity(0.15), in: Capsule())
+                .foregroundStyle(status.tint)
         }
     }
+}
+
+private struct ReviewChangeStats: View {
+    let filesChanged: Int
+    let additions: Int
+    let deletions: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label("\(filesChanged) 个文件", systemImage: "doc.text")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            LineCountBadge(text: "+\(additions)", tint: .green)
+            LineCountBadge(text: "-\(deletions)", tint: .red)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("修改 \(filesChanged) 个文件，新增 \(additions) 行，删除 \(deletions) 行")
+    }
+}
+
+struct LineCountBadge: View {
+    let text: String
+    let tint: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .fontWeight(.semibold)
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.15), in: Capsule())
+    }
+}
+
+private struct ReviewGateActions: View {
+    let status: ReviewDecision
+    let onApprove: () -> Void
+    let onViewDiff: () -> Void
+    let onRequestChanges: () -> Void
+
+    /// Approved and rejected gates are final; a changes-requested gate can still be approved.
+    private var isFinal: Bool {
+        status == .approved || status == .rejected
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                approveButton
+                viewDiffButton
+                requestChangesButton
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                approveButton
+                HStack(spacing: 8) {
+                    viewDiffButton
+                    requestChangesButton
+                }
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private var approveButton: some View {
+        Button(action: onApprove) {
+            if status == .approved {
+                Label("Approved & Merged", systemImage: "checkmark.circle.fill")
+            } else {
+                Text("Approve & Merge")
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(status == .approved ? .green : .accentColor)
+        .disabled(isFinal)
+    }
+
+    private var viewDiffButton: some View {
+        Button("View Diff", action: onViewDiff)
+            .buttonStyle(.bordered)
+    }
+
+    private var requestChangesButton: some View {
+        Button("Request Changes", action: onRequestChanges)
+            .buttonStyle(.bordered)
+            .disabled(isFinal)
+    }
+}
+
+#Preview("ReviewGateCard") {
+    ScrollView {
+        VStack(spacing: 12) {
+            ForEach(ReviewDecision.allCases, id: \.self) { status in
+                ReviewGateCard(
+                    issueId: "ISS-1042",
+                    title: "Fix auth middleware timeout & retry backoff",
+                    filesChanged: 3,
+                    additions: 124,
+                    deletions: 38,
+                    summary: "Adds configurable timeout guard, exponential retry backoff, and 6 new concurrency test cases.",
+                    status: status
+                )
+            }
+        }
+        .padding()
+    }
+    .frame(minWidth: 360, minHeight: 520)
 }

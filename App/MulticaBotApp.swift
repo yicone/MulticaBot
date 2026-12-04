@@ -6,30 +6,42 @@ import MulticaCore
 @main
 struct MulticaBotApp: App {
     @State private var coordinator: MulticaSyncCoordinator
+    @State private var workspaceProfiles: [ServerProfile] = []
+    @State private var activeWorkspaceId: UUID?
 
     #if os(macOS)
     @State private var daemonMonitor = LocalDaemonMonitor()
     #endif
 
     init() {
-        let mockService = MockMulticaService(stepDelayNanoseconds: 0)
+        // A visible step delay so streaming replies and run pill updates can be watched in Mock mode.
+        let mockService = MockMulticaService(stepDelayNanoseconds: 700_000_000)
         _coordinator = State(
             initialValue: MulticaSyncCoordinator(
                 mode: .mock,
+                authManager: AuthManager.inMemory(profiles: Self.demoProfiles),
                 mockService: mockService
             )
         )
     }
 
+    /// Demo workspaces for the sidebar switcher. Mock mode serves one dataset, so switching
+    /// only changes the active profile until Live mode is enabled.
+    private static let demoProfiles: [ServerProfile] = [
+        MockMulticaService.sampleServerProfile,
+        ServerProfile.selfHosted(
+            name: "Self-hosted (Demo)",
+            baseURL: URL(string: "https://multica.example.internal") ?? ServerProfile.defaultCloudBaseURL,
+            workspaceId: "ws-demo-selfhosted"
+        ),
+    ]
+
     var body: some Scene {
         #if os(macOS)
+        // No root min-width frame: the Inspector column is added on top of the root's minimum,
+        // so column minimums live in `DesktopSplitShell` instead.
         WindowGroup {
-            MainRootView(
-                chatStore: coordinator.chatStore,
-                agentStore: coordinator.agentStore,
-                runtimeStore: coordinator.runtimeStore
-            )
-            .frame(minWidth: 900, minHeight: 600)
+            rootView
         }
         .defaultSize(width: 1200, height: 800)
 
@@ -45,12 +57,38 @@ struct MulticaBotApp: App {
         .menuBarExtraStyle(.window)
         #else
         WindowGroup {
-            MainRootView(
-                chatStore: coordinator.chatStore,
-                agentStore: coordinator.agentStore,
-                runtimeStore: coordinator.runtimeStore
-            )
+            rootView
         }
         #endif
+    }
+
+    private var rootView: some View {
+        MainRootView(
+            chatStore: coordinator.chatStore,
+            agentStore: coordinator.agentStore,
+            runtimeStore: coordinator.runtimeStore,
+            workspace: WorkspaceSwitcherModel(
+                profiles: workspaceProfiles,
+                activeProfileId: activeWorkspaceId,
+                onSelect: selectWorkspace
+            ),
+            localRuntimeId: coordinator.mode == .mock ? MockMulticaService.sampleRuntimes.first?.id : nil
+        )
+        .task {
+            await refreshWorkspaces()
+        }
+    }
+
+    private func refreshWorkspaces() async {
+        workspaceProfiles = await coordinator.authManager.listProfiles()
+        activeWorkspaceId = await coordinator.authManager.activeProfile()?.id
+    }
+
+    private func selectWorkspace(_ profile: ServerProfile) {
+        Task {
+            // Stays in the current data source mode; Live mode reloads and reconnects.
+            try? await coordinator.switchProfile(profile, switchToLive: false)
+            await refreshWorkspaces()
+        }
     }
 }

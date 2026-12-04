@@ -1,53 +1,452 @@
 import SwiftUI
 
-/// Step 1 cross-platform composer placeholder that stays interactive while agents run
-/// (supporting real-time steering per SPEC.md §4.2).
+public enum ComposerAttachmentSource: String, Sendable, CaseIterable, Identifiable {
+    case photo
+    case file
+    case screenshot
+
+    public var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .photo: return "照片"
+        case .file: return "文件"
+        case .screenshot: return "截图"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .photo: return "photo"
+        case .file: return "doc"
+        case .screenshot: return "camera.viewfinder"
+        }
+    }
+}
+
+/// Multi-line composer that stays enabled while an agent runs, so a message steers the run
+/// (SPEC.md §4.2.3).
 ///
-/// TODO: Step 3 - Add `@Agent` / `@Skill` autocomplete popover, image attachments,
-/// voice dictation trigger, and `⌘+Enter` keyboard shortcut on macOS.
+/// Extension points: `attachmentPicker` returns picked file URLs (a real `PhotosPicker` /
+/// `fileImporter` host), `onVoiceInput` starts dictation. When either is nil the control
+/// shows a placeholder notice instead.
 public struct OmniComposerView: View {
-    @Binding public var text: String
-    public let isAgentRunning: Bool
-    public var onSend: () -> Void
+    public static let runningPlaceholder = "Agent 正在运行中，发送消息可实时插话纠偏..."
+
+    @Binding private var text: String
+    private let isAgentRunning: Bool
+    private let agentName: String?
+    private let mentionCandidates: [MentionSuggestion]
+    @Binding private var focusRequested: Bool
+    private let attachmentPicker: (@MainActor (ComposerAttachmentSource) async -> [URL])?
+    private let onVoiceInput: (() -> Void)?
+    private let onSend: ([URL]) -> Void
+
+    @FocusState private var isFocused: Bool
+    @State private var attachments: [URL] = []
+    @State private var highlightedIndex = 0
+    @State private var dismissedToken: String?
+    @State private var notice: String?
+    @State private var isVoicePlaceholderActive = false
 
     public init(
         text: Binding<String>,
         isAgentRunning: Bool = false,
-        onSend: @escaping () -> Void
+        agentName: String? = nil,
+        mentionCandidates: [MentionSuggestion] = [],
+        focusRequested: Binding<Bool> = .constant(false),
+        attachmentPicker: (@MainActor (ComposerAttachmentSource) async -> [URL])? = nil,
+        onVoiceInput: (() -> Void)? = nil,
+        onSend: @escaping ([URL]) -> Void
     ) {
         self._text = text
         self.isAgentRunning = isAgentRunning
+        self.agentName = agentName
+        self.mentionCandidates = mentionCandidates
+        self._focusRequested = focusRequested
+        self.attachmentPicker = attachmentPicker
+        self.onVoiceInput = onVoiceInput
         self.onSend = onSend
     }
 
     private var placeholder: String {
         isAgentRunning
-            ? "Agent is running — send a message to steer..."
-            : "Message agent or type @ to mention..."
+            ? Self.runningPlaceholder
+            : "给 \(agentName ?? "Agent") 发消息，输入 @ 提及 Agent / Skill..."
     }
 
     private var canSend: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
+    private var activeToken: String? {
+        MentionQuery.activeToken(in: text)
+    }
+
+    private var visibleSuggestions: [MentionSuggestion] {
+        guard let activeToken, activeToken != dismissedToken else { return [] }
+        return MentionQuery.matches(mentionCandidates, token: activeToken)
     }
 
     public var body: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            TextField(placeholder, text: $text, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...5)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+        let suggestions = visibleSuggestions
 
-            Button(action: onSend) {
-                Image(systemName: isAgentRunning ? "arrow.up.circle.fill" : "paperplane.fill")
-                    .font(.title3)
+        VStack(alignment: .leading, spacing: 6) {
+            if !attachments.isEmpty {
+                ComposerAttachmentStrip(attachments: attachments) { url in
+                    attachments.removeAll { $0 == url }
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(!canSend)
-            .accessibilityLabel("Send message")
+
+            if let notice {
+                ComposerNotice(text: notice)
+                    .transition(.opacity)
+            }
+
+            HStack(alignment: .bottom, spacing: 8) {
+                ComposerAccessoryButtons(
+                    isVoiceActive: isVoicePlaceholderActive,
+                    onPickAttachment: pickAttachment,
+                    onVoice: toggleVoice
+                )
+
+                ComposerTextInput(
+                    text: $text,
+                    placeholder: placeholder,
+                    isSteering: isAgentRunning,
+                    isFocused: $isFocused,
+                    onKeyPress: handleKeyPress
+                )
+
+                ComposerSendButton(isSteering: isAgentRunning, isEnabled: canSend, action: send)
+            }
+
+            #if os(macOS)
+            Text("⌘↩ 发送 · ↩ 换行 · @ 提及 Agent / Skill")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            #endif
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+        .overlay(alignment: .topLeading) {
+            // Zero-height anchor on the composer's top edge: the list hangs off its bottom,
+            // so it floats above the composer and over the conversation.
+            Color.clear
+                .frame(height: 0)
+                .overlay(alignment: .bottomLeading) {
+                    if !suggestions.isEmpty {
+                        MentionSuggestionList(
+                            suggestions: suggestions,
+                            highlightedId: suggestions[min(highlightedIndex, suggestions.count - 1)].id,
+                            onSelect: accept
+                        )
+                        .fixedSize()
+                        .padding(.leading, 12)
+                        .padding(.bottom, 4)
+                        .transition(.opacity)
+                    }
+                }
+        }
+        .animation(.easeOut(duration: 0.15), value: suggestions)
+        .animation(.easeOut(duration: 0.15), value: notice)
+        .onChange(of: activeToken) {
+            highlightedIndex = 0
+            if activeToken != dismissedToken {
+                dismissedToken = nil
+            }
+        }
+        .task(id: focusRequested) {
+            guard focusRequested else { return }
+            // Lets a pending draft prefill and any navigation push land before focusing.
+            try? await Task.sleep(for: Self.focusDelay)
+            guard !Task.isCancelled else { return }
+            isFocused = true
+            focusRequested = false
+        }
+        .task(id: notice) {
+            guard notice != nil else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            notice = nil
+            isVoicePlaceholderActive = false
+        }
     }
+
+    #if os(iOS)
+    private static let focusDelay: Duration = .milliseconds(350)
+    #else
+    private static let focusDelay: Duration = .milliseconds(60)
+    #endif
+
+    // MARK: - Actions
+
+    private func send() {
+        guard canSend else { return }
+        let outgoing = attachments
+        attachments = []
+        onSend(outgoing)
+    }
+
+    private func accept(_ suggestion: MentionSuggestion) {
+        text = MentionQuery.completing(text, with: suggestion)
+        isFocused = true
+    }
+
+    private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        let suggestions = visibleSuggestions
+        guard !suggestions.isEmpty else { return .ignored }
+        let current = min(highlightedIndex, suggestions.count - 1)
+
+        switch press.key {
+        case .upArrow:
+            highlightedIndex = (current - 1 + suggestions.count) % suggestions.count
+            return .handled
+        case .downArrow:
+            highlightedIndex = (current + 1) % suggestions.count
+            return .handled
+        case .return, .tab:
+            guard !press.modifiers.contains(.command) else { return .ignored }
+            accept(suggestions[current])
+            return .handled
+        case .escape:
+            dismissedToken = activeToken
+            return .handled
+        default:
+            return .ignored
+        }
+    }
+
+    private func pickAttachment(_ source: ComposerAttachmentSource) {
+        guard let attachmentPicker else {
+            notice = "\(source.title)上传尚未接入（占位交互）"
+            return
+        }
+        Task {
+            let picked = await attachmentPicker(source)
+            attachments.append(contentsOf: picked.filter { !attachments.contains($0) })
+        }
+    }
+
+    private func toggleVoice() {
+        if let onVoiceInput {
+            onVoiceInput()
+            return
+        }
+        isVoicePlaceholderActive.toggle()
+        notice = isVoicePlaceholderActive ? "语音转文字尚未接入（占位交互）" : nil
+    }
+}
+
+// MARK: - Subviews
+
+private struct ComposerTextInput: View {
+    @Binding var text: String
+    let placeholder: String
+    let isSteering: Bool
+    var isFocused: FocusState<Bool>.Binding
+    let onKeyPress: (KeyPress) -> KeyPress.Result
+
+    /// Matches the text container insets `TextEditor` applies on each platform, so the
+    /// hidden sizing text and the placeholder line up with the editable text.
+    #if os(iOS)
+    private static let textInsets = EdgeInsets(top: 8, leading: 5, bottom: 8, trailing: 5)
+    #else
+    private static let textInsets = EdgeInsets(top: 0, leading: 5, bottom: 0, trailing: 5)
+    #endif
+
+    /// A trailing newline has no height of its own in `Text`, so pad it to reserve the line.
+    private var sizingText: String {
+        if text.isEmpty { return " " }
+        return text.hasSuffix("\n") ? text + " " : text
+    }
+
+    private var borderColor: Color {
+        if isSteering { return .orange.opacity(0.55) }
+        return isFocused.wrappedValue ? Color.accentColor.opacity(0.45) : .clear
+    }
+
+    var body: some View {
+        Text(sizingText)
+            .font(.body)
+            .lineLimit(1...8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Self.textInsets)
+            .hidden()
+            .overlay {
+                TextEditor(text: $text)
+                    .font(.body)
+                    .scrollContentBackground(.hidden)
+                    .scrollIndicators(.never)
+                    .focused(isFocused)
+                    .onKeyPress(
+                        keys: [.upArrow, .downArrow, .return, .tab, .escape],
+                        action: onKeyPress
+                    )
+                    .accessibilityLabel("消息输入框")
+                    .accessibilityHint(placeholder)
+            }
+            .overlay(alignment: .topLeading) {
+                if text.isEmpty {
+                    Text(placeholder)
+                        .font(.body)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .padding(Self.textInsets)
+                        .allowsHitTesting(false)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(borderColor, lineWidth: 1)
+            )
+    }
+}
+
+private struct ComposerAccessoryButtons: View {
+    let isVoiceActive: Bool
+    let onPickAttachment: (ComposerAttachmentSource) -> Void
+    let onVoice: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Menu {
+                ForEach(ComposerAttachmentSource.allCases) { source in
+                    Button(source.title, systemImage: source.symbol) {
+                        onPickAttachment(source)
+                    }
+                }
+            } label: {
+                Image(systemName: "paperclip")
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("添加附件")
+            .accessibilityLabel("添加附件")
+
+            Button(action: onVoice) {
+                Image(systemName: isVoiceActive ? "mic.fill" : "mic")
+                    .symbolEffect(.pulse, isActive: isVoiceActive)
+                    .foregroundStyle(isVoiceActive ? Color.red : Color.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("语音输入")
+            .accessibilityLabel("语音输入")
+        }
+        .font(.body)
+        .foregroundStyle(.secondary)
+        .padding(.bottom, 4)
+    }
+}
+
+private struct ComposerSendButton: View {
+    let isSteering: Bool
+    let isEnabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: isSteering ? "arrow.turn.down.right" : "arrow.up")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 28, height: 28)
+                .background(
+                    isEnabled ? (isSteering ? Color.orange : Color.accentColor) : Color.secondary.opacity(0.4),
+                    in: Circle()
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .keyboardShortcut(.return, modifiers: .command)
+        .help(isSteering ? "插话纠偏 (⌘↩)" : "发送 (⌘↩)")
+        .accessibilityLabel(isSteering ? "发送插话" : "发送消息")
+        .padding(.bottom, 4)
+    }
+}
+
+private struct ComposerAttachmentStrip: View {
+    let attachments: [URL]
+    let onRemove: (URL) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(attachments, id: \.self) { url in
+                    HStack(spacing: 4) {
+                        Image(systemName: "paperclip")
+                        Text(url.lastPathComponent)
+                            .lineLimit(1)
+                        Button {
+                            onRemove(url)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除附件")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+            }
+        }
+    }
+}
+
+private struct ComposerNotice: View {
+    let text: String
+
+    var body: some View {
+        Label(text, systemImage: "info.circle")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+}
+
+// MARK: - Previews
+
+private struct ComposerPreviewHost: View {
+    @State var text: String
+    let isAgentRunning: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer()
+            Divider()
+            OmniComposerView(
+                text: $text,
+                isAgentRunning: isAgentRunning,
+                agentName: "Lead Bot",
+                mentionCandidates: [
+                    MentionSuggestion(id: "agent:lead", kind: .agent, handle: "LeadBot", title: "Lead Bot", subtitle: "claude · 待审批", symbol: "sparkles"),
+                    MentionSuggestion(id: "agent:codex", kind: .agent, handle: "CodexWorker", title: "Codex Worker", subtitle: "codex · 运行中", symbol: "terminal"),
+                ] + MentionSuggestion.placeholderSkills,
+                onSend: { _ in text = "" }
+            )
+        }
+        .frame(width: 460, height: 360)
+    }
+}
+
+#Preview("OmniComposerView · idle") {
+    ComposerPreviewHost(text: "", isAgentRunning: false)
+}
+
+#Preview("OmniComposerView · running") {
+    ComposerPreviewHost(text: "", isAgentRunning: true)
+}
+
+#Preview("OmniComposerView · @ suggestions") {
+    ComposerPreviewHost(text: "请 @", isAgentRunning: false)
 }
