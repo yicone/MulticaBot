@@ -1,0 +1,60 @@
+name: MulticaBot
+options:
+  bundleIdPrefix: com.yicone
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+  xcodeVersion: "16.0"
+  developmentLanguage: en
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: 1
+    GENERATE_INFOPLIST_FILE: YES
+    CODE_SIGN_STYLE: Automatic
+    # Local unsigned builds (no Apple Developer team required for Step 1 verify)
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: YES
+
+packages:
+  MulticaCore:
+    path: Packages/MulticaCore
+
+targets:
+  MulticaBot:
+    type: application
+    platform: auto
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - path: App
+      - path: SharedUI
+      - path: Platforms/iOS
+        destinationFilters: [iOS]
+      - path: Platforms/macOS
+        destinationFilters: [macOS]
+    dependencies:
+      - package: MulticaCore
+        product: MulticaCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yicone.MulticaBot
+        PRODUCT_NAME: MulticaBot
+        INFOPLIST_KEY_CFBundleDisplayName: MulticaBot
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        ENABLE_PREVIEWS: YES
+        SWIFT_STRICT_CONCURRENCY: complete
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
+        Release: {}
+    scheme:
+      testTargets: []
+      gatherCoverageData: false

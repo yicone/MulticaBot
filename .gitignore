@@ -34,6 +34,9 @@ Thumbs.db
 *~
 .vscode/
 
+# XcodeGen cache
+.xcodegen/
+
 # Playgrounds
 timeline.xctimeline
 playground.xcworkspace
