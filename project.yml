@@ -75,6 +75,10 @@ targets:
       - path: Platforms/iOS/LiveActivities/WidgetExtension
       - path: Platforms/iOS/LiveActivities/MulticaRunAttributes.swift
       - path: Platforms/iOS/LiveActivities/MulticaRunLiveActivity.swift
+    dependencies:
+      # The status wording of a run (`RunActivityStage`) is shared with the app.
+      - package: MulticaCore
+        product: MulticaCore
     info:
       path: Platforms/iOS/LiveActivities/WidgetExtension/Info.plist
       properties:

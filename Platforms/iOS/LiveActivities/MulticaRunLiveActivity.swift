@@ -1,5 +1,6 @@
 #if os(iOS)
 import ActivityKit
+import MulticaCore
 import SwiftUI
 import WidgetKit
 
@@ -9,8 +10,8 @@ struct MulticaRunLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: MulticaRunAttributes.self) { context in
             MulticaRunLockScreenView(attributes: context.attributes, state: context.state)
-                .activityBackgroundTint(context.state.phase.backgroundTint)
-                .activitySystemActionForegroundColor(context.state.phase == .waitingReview ? .black : .primary)
+                .activityBackgroundTint(context.state.stage.backgroundTint)
+                .activitySystemActionForegroundColor(context.state.stage == .waitingReview ? .black : .primary)
                 .widgetURL(context.attributes.deepLink(for: context.state))
         } dynamicIsland: { context in
             DynamicIsland {
@@ -25,7 +26,7 @@ struct MulticaRunLiveActivity: Widget {
                         Image(systemName: context.attributes.agentSymbol)
                     }
                     .font(.caption)
-                    .foregroundStyle(context.state.phase.tint)
+                    .foregroundStyle(context.state.stage.tint)
                     .padding(.leading, 8)
                 }
 
@@ -50,14 +51,14 @@ struct MulticaRunLiveActivity: Widget {
                 }
             } compactLeading: {
                 Image(systemName: context.attributes.agentSymbol)
-                    .foregroundStyle(context.state.phase.tint)
+                    .foregroundStyle(context.state.stage.tint)
             } compactTrailing: {
                 MulticaRunCompactStatus(state: context.state)
             } minimal: {
-                Image(systemName: context.state.phase.symbol)
-                    .foregroundStyle(context.state.phase.tint)
+                Image(systemName: context.state.stage.symbolName)
+                    .foregroundStyle(context.state.stage.tint)
             }
-            .keylineTint(context.state.phase.tint)
+            .keylineTint(context.state.stage.tint)
             .widgetURL(context.attributes.deepLink(for: context.state))
         }
     }
@@ -71,8 +72,8 @@ struct MulticaRunLockScreenView: View {
 
     /// The waiting-review banner is solid orange. Orange text on an orange tint was close
     /// to unreadable over a light wallpaper, so that state switches to dark text.
-    private var isHighlighted: Bool { state.phase == .waitingReview }
-    private var accent: Color { isHighlighted ? .black : state.phase.tint }
+    private var isHighlighted: Bool { state.stage == .waitingReview }
+    private var accent: Color { isHighlighted ? .black : state.stage.tint }
     private var primary: Color { isHighlighted ? .black : .primary }
     private var secondary: Color { isHighlighted ? .black.opacity(0.65) : .secondary }
 
@@ -100,7 +101,7 @@ struct MulticaRunLockScreenView: View {
                 Spacer(minLength: 8)
 
                 VStack(alignment: .trailing, spacing: 1) {
-                    Text(state.phase.label)
+                    Text(state.stage.label)
                         .font(.caption2)
                         .fontWeight(.semibold)
                         .foregroundStyle(accent)
@@ -119,35 +120,45 @@ struct MulticaRunLockScreenView: View {
 
 // MARK: - Pieces
 
-/// The current command while running, a call to action once a review is waiting.
+/// The current command while running, a call to action once a review is waiting, and
+/// afterwards what was decided.
 struct MulticaRunStepLine: View {
     let state: MulticaRunAttributes.ContentState
-    /// Defaults to the phase tint, which suits the Dynamic Island's black background.
+    /// Defaults to the stage tint, which suits the Dynamic Island's black background.
     var accent: Color?
     var text: Color = .primary
 
-    private var resolvedAccent: Color { accent ?? state.phase.tint }
+    private var resolvedAccent: Color { accent ?? state.stage.tint }
 
     var body: some View {
+        let stage = state.stage
+        let detail = stage.detail(currentStep: state.currentStep, issueId: state.issueId)
+
         HStack(spacing: 6) {
-            Image(systemName: state.phase.symbol)
+            Image(systemName: stage.symbolName)
                 .foregroundStyle(resolvedAccent)
 
-            switch state.phase {
+            switch stage {
             case .running:
-                Text(state.currentStep)
+                Text(detail)
                     .font(.caption.monospaced())
                     .foregroundStyle(text)
                     .lineLimit(1)
             case .waitingReview:
-                Text(state.issueId.map { "\($0) 等待审批，轻点查看 Diff" } ?? "等待审批")
+                Text(detail)
                     .font(.caption)
                     .fontWeight(.semibold)
                     .foregroundStyle(resolvedAccent)
                     .lineLimit(1)
             case .completed:
-                Text(state.currentStep)
+                Text(detail)
                     .font(.caption)
+                    .foregroundStyle(text)
+                    .lineLimit(1)
+            case .approved, .changesRequested, .rejected:
+                Text(detail)
+                    .font(.caption)
+                    .fontWeight(.semibold)
                     .foregroundStyle(text)
                     .lineLimit(1)
             }
@@ -181,60 +192,46 @@ struct MulticaRunElapsedText: View {
     }
 }
 
-/// Dynamic Island compact trailing: a spinner-like timer while running, a status glyph after.
+/// Dynamic Island compact trailing: a spinner-like timer while running, then the stage's
+/// glyph. Each outcome has its own glyph and colour, since there is no room for its label.
 struct MulticaRunCompactStatus: View {
     let state: MulticaRunAttributes.ContentState
 
     var body: some View {
-        switch state.phase {
+        let stage = state.stage
+
+        switch stage {
         case .running:
             MulticaRunElapsedText(state: state)
                 .font(.caption2)
-                .foregroundStyle(state.phase.tint)
+                .foregroundStyle(stage.tint)
                 .frame(maxWidth: 44)
         case .waitingReview:
-            Label("审批", systemImage: state.phase.symbol)
+            Label("审批", systemImage: stage.symbolName)
                 .font(.caption2)
                 .fontWeight(.semibold)
-                .foregroundStyle(state.phase.tint)
-        case .completed:
-            Image(systemName: state.phase.symbol)
-                .foregroundStyle(state.phase.tint)
+                .foregroundStyle(stage.tint)
+        case .completed, .approved, .changesRequested, .rejected:
+            Image(systemName: stage.symbolName)
+                .foregroundStyle(stage.tint)
+                .accessibilityLabel(stage.label)
         }
     }
 }
 
-extension MulticaRunAttributes.ContentState.Phase {
-    var label: String {
-        switch self {
-        case .running: return "执行中"
-        case .waitingReview: return "待审批"
-        case .completed: return "已完成"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .running: return "terminal"
-        case .waitingReview: return "exclamationmark.bubble.fill"
-        case .completed: return "checkmark.circle.fill"
-        }
-    }
-
+extension RunActivityStage {
     var tint: Color {
-        switch self {
-        case .running: return .blue
-        case .waitingReview: return .orange
-        case .completed: return .green
+        switch tone {
+        case .progress: return .blue
+        case .attention: return .orange
+        case .success: return .green
+        case .failure: return .red
         }
     }
 
     /// The banner turns orange when a review is waiting, the highlighted state from the spec.
     var backgroundTint: Color {
-        switch self {
-        case .running, .completed: return Color(.secondarySystemBackground)
-        case .waitingReview: return Color.orange
-        }
+        self == .waitingReview ? Color.orange : Color(.secondarySystemBackground)
     }
 }
 #endif

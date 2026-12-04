@@ -1,12 +1,14 @@
 #if os(iOS)
 import ActivityKit
 import Foundation
+import MulticaCore
 
 /// Live Activity attributes for one Multica agent run, shown on the Lock Screen and in the
 /// Dynamic Island (SPEC.md §5.1).
 ///
 /// Compiled into both the app, which starts and updates the activity, and the Widget
-/// Extension, which renders it, so it depends on nothing but Foundation and ActivityKit.
+/// Extension, which renders it. Beyond Foundation and ActivityKit it uses only the stage
+/// and outcome types from MulticaCore, which hold the status wording.
 public struct MulticaRunAttributes: ActivityAttributes, Sendable {
     public struct ContentState: Codable, Hashable, Sendable {
         public enum Phase: String, Codable, Hashable, Sendable {
@@ -25,19 +27,33 @@ public struct MulticaRunAttributes: ActivityAttributes, Sendable {
         public var elapsedSeconds: Int
         /// The issue under review, once the run has produced one.
         public var issueId: String?
+        /// How the run ended, once `phase` is `completed`. Optional so that the state of an
+        /// activity started by an earlier build still decodes.
+        public var outcome: RunActivityOutcome?
 
         public init(
             phase: Phase,
             currentStep: String,
             startedAt: Date,
             elapsedSeconds: Int,
-            issueId: String? = nil
+            issueId: String? = nil,
+            outcome: RunActivityOutcome? = nil
         ) {
             self.phase = phase
             self.currentStep = currentStep
             self.startedAt = startedAt
             self.elapsedSeconds = elapsedSeconds
             self.issueId = issueId
+            self.outcome = outcome
+        }
+
+        /// What the activity shows: the phase, and for an ended run its outcome.
+        public var stage: RunActivityStage {
+            switch phase {
+            case .running: return .running
+            case .waitingReview: return .waitingReview
+            case .completed: return RunActivityStage(outcome: outcome ?? .completed)
+            }
         }
     }
 

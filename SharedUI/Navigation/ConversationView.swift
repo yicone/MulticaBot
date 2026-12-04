@@ -170,6 +170,15 @@ private struct ConversationErrorBanner: View {
 
 // MARK: - Message flow
 
+/// The scrolling message flow, pinned to its end while the reader is there.
+///
+/// The rows sit in a plain `VStack`, not a `LazyVStack`. With a lazy stack the app could
+/// hang for good when the keyboard came up over a thread that was still streaming: inside
+/// one frame update SwiftUI kept placing the stack's rows again and re-running their
+/// appearance phases, and never returned to the run loop. That loop is in the lazy
+/// stack's own machinery, which places rows from size estimates around a bottom-anchored
+/// offset. A stack whose rows are all built and measured has none of it.
+/// `MessageWindow` bounds how many rows there are.
 private struct MessageListView: View {
     let thread: ChatThread
     let messages: [ChatMessageItem]
@@ -179,13 +188,14 @@ private struct MessageListView: View {
 
     private static let bottomAnchor = "conversation-bottom"
 
-    /// Whether the bottom sentinel is on screen, so new content only pulls the view down
-    /// when the reader is already at the end rather than scrolled up in history.
-    @State private var isNearBottom = true
-    /// When the sentinel last left the screen. A shrinking viewport (keyboard, growing
-    /// composer) can push it off just before the size change is reported.
-    @State private var lostBottomAt: Date?
-    @State private var viewportHeight: CGFloat = 0
+    /// Whether the reader is at the end of the thread, and the viewport's last height.
+    /// Only read from the callbacks below, so writing it never invalidates the body.
+    @State private var follow = BottomFollowState()
+    @State private var window = MessageWindow()
+
+    private var visibleMessages: ArraySlice<ChatMessageItem> {
+        messages[window.visibleRange(of: messages.count)]
+    }
 
     /// Changes when a message is appended or the last one mutates (streaming, log lines).
     private var scrollToken: Int {
@@ -203,8 +213,15 @@ private struct MessageListView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: ChatLayoutMetrics.rowSpacing) {
-                    ForEach(messages) { item in
+                VStack(alignment: .leading, spacing: ChatLayoutMetrics.rowSpacing) {
+                    let earlierCount = window.nextPageCount(of: messages.count)
+                    if earlierCount > 0 {
+                        EarlierMessagesButton(count: earlierCount) {
+                            showEarlier(with: proxy)
+                        }
+                    }
+
+                    ForEach(visibleMessages) { item in
                         ChatMessageRow(
                             item: item,
                             thread: thread,
@@ -218,20 +235,26 @@ private struct MessageListView: View {
                     Color.clear
                         .frame(height: 1)
                         .id(Self.bottomAnchor)
-                        .onAppear { isNearBottom = true }
-                        .onDisappear {
-                            isNearBottom = false
-                            lostBottomAt = .now
+                        .onGeometryChange(for: Bool.self) { sentinel in
+                            let space = NamedCoordinateSpace.scrollView(axis: .vertical)
+                            guard let viewport = sentinel.bounds(of: space) else { return true }
+                            return BottomFollowState.isAtBottom(
+                                contentEndOffset: sentinel.frame(in: space).minY,
+                                viewportHeight: viewport.height
+                            )
+                        } action: { isAtBottom in
+                            follow.bottomVisibilityChanged(isAtBottom)
                         }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
                 .padding(.vertical, 12)
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: scrollToken) {
-                if isNearBottom || lastMessageIsOwnPrompt {
-                    followBottom(with: proxy)
+                if follow.shouldFollowContentChange(lastMessageIsOwnPrompt: lastMessageIsOwnPrompt) {
+                    scrollToBottom(with: proxy)
                 }
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
@@ -239,31 +262,44 @@ private struct MessageListView: View {
             } action: { newHeight in
                 // The keyboard or a taller composer shrank the viewport: keep the latest
                 // message in view instead of letting it slide under the composer.
-                let didShrink = newHeight < viewportHeight - 1
-                viewportHeight = newHeight
-                if didShrink, wasAtBottom {
-                    followBottom(with: proxy)
+                if follow.viewportHeightChanged(to: newHeight) {
+                    scrollToBottom(with: proxy)
                 }
             }
         }
     }
 
-    private var wasAtBottom: Bool {
-        if isNearBottom { return true }
-        guard let lostBottomAt else { return false }
-        return Date.now.timeIntervalSince(lostBottomAt) < 0.6
+    /// One scroll, without animation: every row is measured, so the end is where the
+    /// scroll view says it is and there is nothing to correct afterwards.
+    private func scrollToBottom(with proxy: ScrollViewProxy) {
+        proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
     }
 
-    /// Scrolls now and once more after layout settles: a newly inserted card is measured
-    /// after `onChange` fires, so a single scroll can stop short of the real bottom.
-    private func followBottom(with proxy: ScrollViewProxy) {
-        proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
-        Task {
-            try? await Task.sleep(for: .milliseconds(150))
-            withAnimation(.easeOut(duration: 0.15)) {
-                proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
-            }
+    /// Reveals a page of earlier messages and keeps the reader on the message they were at.
+    private func showEarlier(with proxy: ScrollViewProxy) {
+        let firstVisibleId = visibleMessages.first?.id
+        window.showEarlier()
+        guard let firstVisibleId else { return }
+        // The revealed rows are laid out after this action returns. Scrolling before that
+        // would aim at where the message used to be, which is the top.
+        Task { @MainActor in
+            proxy.scrollTo(firstVisibleId, anchor: .top)
         }
+    }
+}
+
+private struct EarlierMessagesButton: View {
+    let count: Int
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("显示更早的 \(count) 条消息", systemImage: "arrow.up.circle")
+                .font(.caption)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .frame(maxWidth: .infinity)
     }
 }
 

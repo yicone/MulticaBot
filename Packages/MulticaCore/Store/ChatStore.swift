@@ -452,13 +452,7 @@ public final class ChatStore {
             let isCompleted
         ):
             var list = messagesByThread[threadId] ?? []
-            let matchedIndex = list.firstIndex(where: { item in
-                if item.id == messageId { return true }
-                if case .liveRunStatus(let existingRunId, _, _, _, _) = item.content {
-                    return existingRunId == runId
-                }
-                return false
-            })
+            let matchedIndex = Self.runStatusIndex(in: list, messageId: messageId, runId: runId)
 
             if let index = matchedIndex,
                case .liveRunStatus(_, _, _, var existingLogs, _) = list[index].content {
@@ -742,13 +736,7 @@ public final class ChatStore {
             let isCompleted
         ):
             var list = messagesByThread[threadId] ?? []
-            let matchedIndex = list.firstIndex(where: { item in
-                if item.id == messageId { return true }
-                if case .liveRunStatus(let existingRunId, _, _, _, _) = item.content {
-                    return existingRunId == runId
-                }
-                return false
-            })
+            let matchedIndex = Self.runStatusIndex(in: list, messageId: messageId, runId: runId)
 
             if let index = matchedIndex,
                case .liveRunStatus(_, _, _, var existingLogs, _) = list[index].content {
@@ -781,6 +769,21 @@ public final class ChatStore {
         case .agentStatusChanged(let agentId, let status):
             updateParticipantStatus(agentId: agentId, status: status)
         }
+    }
+
+    /// The run pill a status update belongs to: the message it names, or else the latest
+    /// pill of the same run. Only the latest, because a run id can come round again (the
+    /// mock derives it from the prompt) and an earlier run's pill is finished business.
+    nonisolated static func runStatusIndex(in list: [ChatMessageItem], messageId: UUID, runId: String) -> Int? {
+        if let exact = list.firstIndex(where: { $0.id == messageId }) {
+            return exact
+        }
+        return list.lastIndex(where: { item in
+            if case .liveRunStatus(let existingRunId, _, _, _, _) = item.content {
+                return existingRunId == runId
+            }
+            return false
+        })
     }
 
     private func beginStreaming(in threadId: String) {

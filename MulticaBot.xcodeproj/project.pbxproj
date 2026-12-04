@@ -25,6 +25,7 @@
 		527C6D590195709E756A51E5 /* ReviewGateCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25FC2F4772BEE05F76664FED /* ReviewGateCard.swift */; };
 		5A1091BD1284E63A0BCCBA04 /* ConversationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4FCEC21E974A181C70026D5 /* ConversationView.swift */; };
 		5E42B559DBD1103CF52CEE83 /* DetailInspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCD800FC77F19D95562C8C5B /* DetailInspectorView.swift */; platformFilters = (macos, ); };
+		5F7119699BAC65D3947B6AF6 /* MulticaCore in Frameworks */ = {isa = PBXBuildFile; productRef = DD8CD2B2F15F1FA056D3154B /* MulticaCore */; };
 		652A75CDC486F3B0C66C6779 /* StatusPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C59B92CEB5B9771DB30A67F9 /* StatusPresentation.swift */; };
 		6A62B2D41114154CC7D7AB6A /* MacPlatformServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC347786DA2C5F286C55D67 /* MacPlatformServices.swift */; platformFilters = (macos, ); };
 		70515DBDA7540258792832E8 /* TerminalLogView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BEA97D05036B08692D6F782 /* TerminalLogView.swift */; };
@@ -138,6 +139,14 @@
 			buildActionMask = 2147483647;
 			files = (
 				DC53DA4510FB0265356F04F7 /* MulticaCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		7C43001BAF48DF849B3DAC71 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5F7119699BAC65D3947B6AF6 /* MulticaCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -363,6 +372,7 @@
 			buildConfigurationList = DBDAD90EA1DA0BB44D659078 /* Build configuration list for PBXNativeTarget "MulticaBotWidgets" */;
 			buildPhases = (
 				849585F3A7498129F3751D4B /* Sources */,
+				7C43001BAF48DF849B3DAC71 /* Frameworks */,
 			);
 			buildRules = (
 			);
@@ -370,6 +380,7 @@
 			);
 			name = MulticaBotWidgets;
 			packageProductDependencies = (
+				DD8CD2B2F15F1FA056D3154B /* MulticaCore */,
 			);
 			productName = MulticaBotWidgets;
 			productReference = 12020DAB8C5818D8549760BD /* MulticaBotWidgets.appex */;
@@ -763,6 +774,10 @@
 
 /* Begin XCSwiftPackageProductDependency section */
 		360CD2046EC2E2B5EBB2FB0B /* MulticaCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = MulticaCore;
+		};
+		DD8CD2B2F15F1FA056D3154B /* MulticaCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = MulticaCore;
 		};

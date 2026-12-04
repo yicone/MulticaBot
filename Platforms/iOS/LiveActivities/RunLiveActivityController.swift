@@ -209,6 +209,7 @@ final class RunLiveActivityController {
         case .waitingReview: state.phase = .waitingReview
         case .finished: state.phase = .completed
         }
+        state.outcome = snapshot.outcome
 
         let content = Self.content(for: state)
 

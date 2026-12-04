@@ -24,8 +24,25 @@ public struct RunActivitySnapshot: Identifiable, Sendable, Hashable {
     public let elapsedSeconds: Int
     public let phase: Phase
     public let reviewMessageId: UUID?
+    /// The status of this run's review gate, when it has one.
+    public let reviewDecision: ReviewDecision?
 
     public var id: String { "\(threadId)/\(runId)" }
+
+    /// How the run ended: what was decided on its review, or plain completion when it had
+    /// none. Nil while the run is going or its review is still waiting.
+    public var outcome: RunActivityOutcome? {
+        guard phase == .finished else { return nil }
+        return reviewDecision.flatMap(RunActivityOutcome.init(reviewDecision:)) ?? .completed
+    }
+
+    public var stage: RunActivityStage {
+        switch phase {
+        case .running: return .running
+        case .waitingReview: return .waitingReview
+        case .finished: return RunActivityStage(outcome: outcome ?? .completed)
+        }
+    }
 }
 
 /// A review gate that is waiting for a decision.
@@ -215,7 +232,8 @@ public extension ChatStore {
                         currentStep: currentStep,
                         elapsedSeconds: elapsedSeconds,
                         phase: phase,
-                        reviewMessageId: gate?.messageId
+                        reviewMessageId: gate?.messageId,
+                        reviewDecision: gate?.status
                     ),
                     createdAt: item.createdAt
                 )
