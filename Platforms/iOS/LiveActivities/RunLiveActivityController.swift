@@ -2,6 +2,7 @@
 import ActivityKit
 import Foundation
 import Observation
+import UIKit
 import MulticaCore
 
 /// Mirrors runs from `ChatStore` into Live Activities (SPEC.md §5.1): starts one when a run
@@ -9,7 +10,9 @@ import MulticaCore
 /// waiting, and ends it once the review is decided.
 ///
 /// Updates are local, so they flow while the app is running or within its background time.
-/// Updating a suspended app's activity needs ActivityKit push from the server.
+/// Updating a suspended app's activity needs ActivityKit push from the server. iOS only lets
+/// a foreground app start an activity, so a run that begins in the background gets one when
+/// the app next comes forward and the run is still going, or through push-to-start.
 @MainActor
 final class RunLiveActivityController {
     /// `Activity` is not marked `Sendable`, though its async methods run off the main actor
@@ -44,7 +47,13 @@ final class RunLiveActivityController {
     private static let reviewGracePeriod: TimeInterval = 6
     private static let dismissalDelay: TimeInterval = 120
 
+    /// Whether the waiting-review update should alert by itself. The review gate
+    /// notification already alerts for the same event, so the app turns this off while
+    /// those notifications are delivered.
+    var shouldAlertOnReview: @MainActor () async -> Bool = { true }
+
     private let chatStore: ChatStore
+    private var foregroundObserver: (any NSObjectProtocol)?
     private var tracked: [String: Tracked] = [:]
     /// Runs that already existed when observation began. Only runs launched afterwards
     /// start an activity, so history does not flood the Lock Screen.
@@ -68,6 +77,18 @@ final class RunLiveActivityController {
         adoptExistingActivities()
         observe()
         scheduleSync()
+
+        // iOS refuses to start an activity while the app is in the background. A run that
+        // began there gets its activity when the app comes forward, if it is still running.
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.scheduleSync()
+            }
+        }
     }
 
     // MARK: - Observation
@@ -188,11 +209,14 @@ final class RunLiveActivityController {
         case .waitingReview:
             guard state != entry.state else { return }
             // The alert expands the Dynamic Island and lights the Lock Screen once.
-            let alert = entry.state.phase == .waitingReview ? nil : AlertConfiguration(
-                title: "\(snapshot.issueId ?? snapshot.taskTitle) 等待审批",
-                body: "\(snapshot.agentName) 已完成，等待你的 Review",
-                sound: .default
-            )
+            var alert: AlertConfiguration?
+            if entry.state.phase != .waitingReview, await shouldAlertOnReview() {
+                alert = AlertConfiguration(
+                    title: "\(snapshot.issueId ?? snapshot.taskTitle) 等待审批",
+                    body: "\(snapshot.agentName) 已完成，等待你的 Review",
+                    sound: .default
+                )
+            }
             await entry.activity.update(content, alert: alert)
             tracked[snapshot.id] = Tracked(activity: entry.activity, state: state)
 

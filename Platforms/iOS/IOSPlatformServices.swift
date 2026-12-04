@@ -19,6 +19,13 @@ final class IOSPlatformServices {
 
         notifications.activate()
         notifications.startObservingReviews()
+
+        // One event, one alert: the gate notification carries the actions, so the Live
+        // Activity only alerts by itself when that notification would not be shown.
+        let notifications = notifications
+        liveActivities.shouldAlertOnReview = {
+            await !notifications.deliversAlerts()
+        }
         liveActivities.start()
 
         let dispatcher = taskDispatcher

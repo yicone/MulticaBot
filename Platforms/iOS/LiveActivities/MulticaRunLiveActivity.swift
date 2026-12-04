@@ -10,10 +10,13 @@ struct MulticaRunLiveActivity: Widget {
         ActivityConfiguration(for: MulticaRunAttributes.self) { context in
             MulticaRunLockScreenView(attributes: context.attributes, state: context.state)
                 .activityBackgroundTint(context.state.phase.backgroundTint)
-                .activitySystemActionForegroundColor(.primary)
+                .activitySystemActionForegroundColor(context.state.phase == .waitingReview ? .black : .primary)
                 .widgetURL(context.attributes.deepLink(for: context.state))
         } dynamicIsland: { context in
             DynamicIsland {
+                // The title sits in the bottom region: a centre region squeezes the leading
+                // one until the agent name is cut to an ellipsis. The side regions run into
+                // the island's rounded corners, hence the horizontal padding.
                 DynamicIslandExpandedRegion(.leading) {
                     Label {
                         Text(context.attributes.agentName)
@@ -23,6 +26,7 @@ struct MulticaRunLiveActivity: Widget {
                     }
                     .font(.caption)
                     .foregroundStyle(context.state.phase.tint)
+                    .padding(.leading, 8)
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
@@ -30,17 +34,19 @@ struct MulticaRunLiveActivity: Widget {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: 64, alignment: .trailing)
-                }
-
-                DynamicIslandExpandedRegion(.center) {
-                    Text(context.attributes.taskTitle)
-                        .font(.subheadline)
-                        .fontWeight(.semibold)
-                        .lineLimit(1)
+                        .padding(.trailing, 8)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
-                    MulticaRunStepLine(state: context.state)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(context.attributes.taskTitle)
+                            .font(.subheadline)
+                            .fontWeight(.semibold)
+                            .lineLimit(1)
+                        MulticaRunStepLine(state: context.state)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
                 }
             } compactLeading: {
                 Image(systemName: context.attributes.agentSymbol)
@@ -63,23 +69,31 @@ struct MulticaRunLockScreenView: View {
     let attributes: MulticaRunAttributes
     let state: MulticaRunAttributes.ContentState
 
+    /// The waiting-review banner is solid orange. Orange text on an orange tint was close
+    /// to unreadable over a light wallpaper, so that state switches to dark text.
+    private var isHighlighted: Bool { state.phase == .waitingReview }
+    private var accent: Color { isHighlighted ? .black : state.phase.tint }
+    private var primary: Color { isHighlighted ? .black : .primary }
+    private var secondary: Color { isHighlighted ? .black.opacity(0.65) : .secondary }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: attributes.agentSymbol)
                     .font(.subheadline)
-                    .foregroundStyle(state.phase.tint)
+                    .foregroundStyle(accent)
                     .frame(width: 28, height: 28)
-                    .background(state.phase.tint.opacity(0.18), in: Circle())
+                    .background(accent.opacity(0.18), in: Circle())
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(attributes.taskTitle)
                         .font(.subheadline)
                         .fontWeight(.semibold)
+                        .foregroundStyle(primary)
                         .lineLimit(1)
                     Text(attributes.agentName)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondary)
                         .lineLimit(1)
                 }
 
@@ -89,15 +103,15 @@ struct MulticaRunLockScreenView: View {
                     Text(state.phase.label)
                         .font(.caption2)
                         .fontWeight(.semibold)
-                        .foregroundStyle(state.phase.tint)
+                        .foregroundStyle(accent)
                     MulticaRunElapsedText(state: state)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(secondary)
                         .frame(maxWidth: 72, alignment: .trailing)
                 }
             }
 
-            MulticaRunStepLine(state: state)
+            MulticaRunStepLine(state: state, accent: accent, text: primary)
         }
         .padding(14)
     }
@@ -108,26 +122,33 @@ struct MulticaRunLockScreenView: View {
 /// The current command while running, a call to action once a review is waiting.
 struct MulticaRunStepLine: View {
     let state: MulticaRunAttributes.ContentState
+    /// Defaults to the phase tint, which suits the Dynamic Island's black background.
+    var accent: Color?
+    var text: Color = .primary
+
+    private var resolvedAccent: Color { accent ?? state.phase.tint }
 
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: state.phase.symbol)
-                .foregroundStyle(state.phase.tint)
+                .foregroundStyle(resolvedAccent)
 
             switch state.phase {
             case .running:
                 Text(state.currentStep)
                     .font(.caption.monospaced())
+                    .foregroundStyle(text)
                     .lineLimit(1)
             case .waitingReview:
                 Text(state.issueId.map { "\($0) 等待审批，轻点查看 Diff" } ?? "等待审批")
                     .font(.caption)
                     .fontWeight(.semibold)
-                    .foregroundStyle(state.phase.tint)
+                    .foregroundStyle(resolvedAccent)
                     .lineLimit(1)
             case .completed:
                 Text(state.currentStep)
                     .font(.caption)
+                    .foregroundStyle(text)
                     .lineLimit(1)
             }
 
@@ -212,7 +233,7 @@ extension MulticaRunAttributes.ContentState.Phase {
     var backgroundTint: Color {
         switch self {
         case .running, .completed: return Color(.secondarySystemBackground)
-        case .waitingReview: return Color.orange.opacity(0.28)
+        case .waitingReview: return Color.orange
         }
     }
 }

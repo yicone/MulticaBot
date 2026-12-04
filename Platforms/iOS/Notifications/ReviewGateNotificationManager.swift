@@ -128,6 +128,7 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
 
         guard let announced = announcedIssueKeys else {
             announcedIssueKeys = pendingKeys
+            withdrawStaleNotifications(keeping: pendingKeys)
             return
         }
 
@@ -141,6 +142,30 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
             center.removePendingNotificationRequests(withIdentifiers: Array(resolved))
         }
         announcedIssueKeys = pendingKeys
+    }
+
+    /// Notifications outlive the process. One left by an earlier launch for a gate that is
+    /// no longer pending would offer actions on a decision that was already made.
+    private func withdrawStaleNotifications(keeping pendingKeys: Set<String>) {
+        Task {
+            let stale = await center.deliveredNotifications()
+                .filter { $0.request.content.categoryIdentifier == ReviewGateNotificationIdentifier.category }
+                .map(\.request.identifier)
+                .filter { !$0.hasPrefix(Self.failureIdentifierPrefix) && !pendingKeys.contains($0) }
+            guard !stale.isEmpty else { return }
+            center.removeDeliveredNotifications(withIdentifiers: stale)
+        }
+    }
+
+    /// Whether a posted gate notification reaches the user as an alert.
+    public func deliversAlerts() async -> Bool {
+        let settings = await center.notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            return settings.alertSetting == .enabled
+        default:
+            return false
+        }
     }
 
     private func post(_ review: PendingReviewSummary) {
@@ -160,6 +185,8 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
         )
         center.add(request)
     }
+
+    private static let failureIdentifierPrefix = "review-gate-failure-"
 
     private static func requestIdentifier(issueId: String) -> String {
         "review-gate-\(issueId)"
@@ -212,7 +239,7 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
 
         center.add(
             UNNotificationRequest(
-                identifier: "review-gate-failure-\(payload.issueId)",
+                identifier: Self.failureIdentifierPrefix + payload.issueId,
                 content: content,
                 trigger: nil
             )
