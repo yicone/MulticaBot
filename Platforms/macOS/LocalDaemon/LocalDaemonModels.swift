@@ -1,5 +1,6 @@
 #if os(macOS)
 import Foundation
+import MulticaCore
 
 public enum LocalDaemonStatus: String, Sendable, Equatable {
     case running
@@ -55,7 +56,25 @@ public struct LocalDaemonSnapshot: Sendable, Equatable {
     public var instances: [LocalDaemonInstance]
     /// A `multica` CLI found on this Mac, used for control when no daemon is running.
     public var cliPath: String?
+    /// Diagnostics for CLI availability and `~/.multica` config directory state.
+    public var diagnostics: LocalDaemonDiagnostics
     public var checkedAt: Date
+
+    public init(
+        instances: [LocalDaemonInstance],
+        cliPath: String?,
+        diagnostics: LocalDaemonDiagnostics? = nil,
+        checkedAt: Date
+    ) {
+        self.instances = instances
+        self.cliPath = cliPath
+        self.diagnostics = diagnostics ?? LocalDaemonDiagnostics(
+            configDirectoryPath: LocalDaemonEnvironment.system().homeDirectory.path,
+            configDirectoryExists: !instances.isEmpty,
+            cliPath: cliPath
+        )
+        self.checkedAt = checkedAt
+    }
 
     public var status: LocalDaemonStatus {
         if instances.contains(where: \.isRunning) {
@@ -67,6 +86,14 @@ public struct LocalDaemonSnapshot: Sendable, Equatable {
     /// The profile that status and control refer to.
     public var primary: LocalDaemonInstance? {
         instances.first
+    }
+
+    public var setupIssue: LocalDaemonSetupIssue? {
+        diagnostics.setupIssue
+    }
+
+    public var guidance: LocalDaemonGuidance? {
+        diagnostics.guidance
     }
 }
 
@@ -112,9 +139,9 @@ public struct LocalDaemonCommandResult: Sendable, Equatable {
 /// Where daemon state and the CLI are looked up. The environment overrides exist so the
 /// probe and control path can be pointed at a stub instead of the real daemon.
 public struct LocalDaemonEnvironment: Sendable, Equatable {
-    public static let homeOverrideKey = "MULTICABOT_DAEMON_HOME"
-    public static let cliOverrideKey = "MULTICABOT_MULTICA_CLI"
-    public static let controlOverrideKey = "MULTICABOT_DAEMON_CONTROL"
+    public static let homeOverrideKey = LocalDaemonEnvironmentPaths.homeOverrideKey
+    public static let cliOverrideKey = LocalDaemonEnvironmentPaths.cliOverrideKey
+    public static let controlOverrideKey = LocalDaemonEnvironmentPaths.controlOverrideKey
 
     /// `~/.multica`: the default profile's state, with other profiles under `profiles/`.
     public var homeDirectory: URL
@@ -125,36 +152,25 @@ public struct LocalDaemonEnvironment: Sendable, Equatable {
         self.cliCandidates = cliCandidates
     }
 
+    public var paths: LocalDaemonEnvironmentPaths {
+        LocalDaemonEnvironmentPaths(homeDirectory: homeDirectory, cliCandidates: cliCandidates)
+    }
+
     public static func system(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         userHome: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> LocalDaemonEnvironment {
-        let home = environment[homeOverrideKey].map { URL(fileURLWithPath: $0) }
-            ?? userHome.appendingPathComponent(".multica")
-
-        if let override = environment[cliOverrideKey], !override.isEmpty {
-            return LocalDaemonEnvironment(homeDirectory: home, cliCandidates: [override])
-        }
-
-        var candidates = [
-            userHome.appendingPathComponent(".local/bin/multica").path,
-            "/opt/homebrew/bin/multica",
-            "/usr/local/bin/multica",
-            "/Applications/Multica.app/Contents/Resources/app.asar.unpacked/resources/bin/multica",
-        ]
-        for directory in (environment["PATH"] ?? "").split(separator: ":") {
-            let candidate = "\(directory)/multica"
-            if !candidates.contains(candidate) {
-                candidates.append(candidate)
-            }
-        }
-        return LocalDaemonEnvironment(homeDirectory: home, cliCandidates: candidates)
+        let resolved = LocalDaemonEnvironmentPaths.resolve(environment: environment, userHome: userHome)
+        return LocalDaemonEnvironment(
+            homeDirectory: resolved.homeDirectory,
+            cliCandidates: resolved.cliCandidates
+        )
     }
 
     /// Whether the environment asks Mock mode to run commands for real. Only honoured
     /// together with a CLI override, so it can exercise a stub but never the installed CLI.
     public static func forcesExecution(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        environment[controlOverrideKey] == "execute" && environment[cliOverrideKey]?.isEmpty == false
+        LocalDaemonEnvironmentPaths.forcesExecution(environment: environment)
     }
 }
 #endif

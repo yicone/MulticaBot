@@ -39,6 +39,7 @@ final class RunLiveActivityController {
     private struct Tracked {
         let activity: ActivityHandle
         var state: MulticaRunAttributes.ContentState
+        var relevanceScore: Double
         /// When a completed run with no review gate yet stops waiting for one.
         var reviewGraceDeadline: Date?
     }
@@ -127,11 +128,26 @@ final class RunLiveActivityController {
         await syncTask?.value
     }
 
-    /// Activities outlive the process; pick up the ones a previous launch started.
+    /// Activities outlive the process; pick up active ones from a previous launch, and keep
+    /// already-ended ones in `lingering` so they cannot mask a new concurrent run.
     private func adoptExistingActivities() {
         for activity in Activity<MulticaRunAttributes>.activities {
-            let key = Self.key(runId: activity.attributes.runId, threadId: activity.attributes.threadId)
-            tracked[key] = Tracked(activity: ActivityHandle(activity: activity), state: activity.content.state)
+            let handle = ActivityHandle(activity: activity)
+            switch activity.activityState {
+            case .active, .stale, .pending:
+                let key = Self.key(runId: activity.attributes.runId, threadId: activity.attributes.threadId)
+                tracked[key] = Tracked(
+                    activity: handle,
+                    state: activity.content.state,
+                    relevanceScore: activity.content.relevanceScore
+                )
+            case .ended:
+                lingering.append(handle)
+            case .dismissed:
+                break
+            @unknown default:
+                break
+            }
         }
     }
 
@@ -144,10 +160,12 @@ final class RunLiveActivityController {
         let snapshots = chatStore.runActivitySnapshots
 
         let snapshotsByKey = Dictionary(snapshots.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let relevanceScores = RunLiveActivityPolicy.relevanceScores(for: snapshots)
 
         if baselineRunIds == nil {
             baselineRunIds = Set(snapshots.map(\.id))
         }
+        let baseline = baselineRunIds ?? []
 
         // Activities whose run is gone, for example after the data source was reset.
         for (key, entry) in tracked where snapshotsByKey[key] == nil {
@@ -156,10 +174,15 @@ final class RunLiveActivityController {
         }
 
         for snapshot in snapshots {
+            let relevance = relevanceScores[snapshot.id] ?? RunLiveActivityPolicy.relevanceScore(for: snapshot.stage)
             if let entry = tracked[snapshot.id] {
-                await update(entry, with: snapshot)
-            } else if snapshot.phase == .running, baselineRunIds?.contains(snapshot.id) == false {
-                startActivity(for: snapshot)
+                await update(entry, with: snapshot, relevanceScore: relevance)
+            } else if RunLiveActivityPolicy.shouldStartActivity(
+                for: snapshot,
+                baselineKeys: baseline,
+                trackedKeys: Set(tracked.keys)
+            ) {
+                startActivity(for: snapshot, relevanceScore: relevance)
                 if tracked[snapshot.id] != nil {
                     await dismissLingering()
                 }
@@ -169,7 +192,7 @@ final class RunLiveActivityController {
         updateBackgroundTask()
     }
 
-    private func startActivity(for snapshot: RunActivitySnapshot) {
+    private func startActivity(for snapshot: RunActivitySnapshot, relevanceScore: Double) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
         let attributes = MulticaRunAttributes(
@@ -179,27 +202,38 @@ final class RunLiveActivityController {
             agentName: snapshot.agentName,
             agentSymbol: snapshot.agentSymbol
         )
+        let initialPhase: MulticaRunAttributes.ContentState.Phase
+        switch snapshot.phase {
+        case .running: initialPhase = .running
+        case .waitingReview: initialPhase = .waitingReview
+        case .finished: initialPhase = .completed
+        }
         let state = MulticaRunAttributes.ContentState(
-            phase: .running,
+            phase: initialPhase,
             currentStep: snapshot.currentStep,
             startedAt: Date().addingTimeInterval(-TimeInterval(snapshot.elapsedSeconds)),
             elapsedSeconds: snapshot.elapsedSeconds,
-            issueId: snapshot.issueId
+            issueId: snapshot.issueId,
+            outcome: snapshot.outcome
         )
 
         do {
             let activity = try Activity.request(
                 attributes: attributes,
-                content: Self.content(for: state),
+                content: Self.content(for: state, relevanceScore: relevanceScore),
                 pushType: nil
             )
-            tracked[snapshot.id] = Tracked(activity: ActivityHandle(activity: activity), state: state)
+            tracked[snapshot.id] = Tracked(
+                activity: ActivityHandle(activity: activity),
+                state: state,
+                relevanceScore: relevanceScore
+            )
         } catch {
             // Denied in Settings, or the system's limit on concurrent activities was hit.
         }
     }
 
-    private func update(_ entry: Tracked, with snapshot: RunActivitySnapshot) async {
+    private func update(_ entry: Tracked, with snapshot: RunActivitySnapshot, relevanceScore: Double) async {
         var state = entry.state
         state.currentStep = snapshot.currentStep
         state.elapsedSeconds = snapshot.elapsedSeconds
@@ -211,16 +245,21 @@ final class RunLiveActivityController {
         }
         state.outcome = snapshot.outcome
 
-        let content = Self.content(for: state)
+        let content = Self.content(for: state, relevanceScore: relevanceScore)
+        let relevanceChanged = entry.relevanceScore != relevanceScore
 
         switch state.phase {
         case .running:
-            guard state != entry.state else { return }
+            guard state != entry.state || relevanceChanged else { return }
             await entry.activity.update(content)
-            tracked[snapshot.id] = Tracked(activity: entry.activity, state: state)
+            tracked[snapshot.id] = Tracked(
+                activity: entry.activity,
+                state: state,
+                relevanceScore: relevanceScore
+            )
 
         case .waitingReview:
-            guard state != entry.state else { return }
+            guard state != entry.state || relevanceChanged else { return }
             // The alert expands the Dynamic Island and lights the Lock Screen once.
             var alert: AlertConfiguration?
             if entry.state.phase != .waitingReview, await shouldAlertOnReview() {
@@ -231,7 +270,11 @@ final class RunLiveActivityController {
                 )
             }
             await entry.activity.update(content, alert: alert)
-            tracked[snapshot.id] = Tracked(activity: entry.activity, state: state)
+            tracked[snapshot.id] = Tracked(
+                activity: entry.activity,
+                state: state,
+                relevanceScore: relevanceScore
+            )
 
         case .completed:
             if entry.state.phase == .waitingReview {
@@ -247,6 +290,7 @@ final class RunLiveActivityController {
                 tracked[snapshot.id] = Tracked(
                     activity: entry.activity,
                     state: state,
+                    relevanceScore: relevanceScore,
                     reviewGraceDeadline: Date().addingTimeInterval(Self.reviewGracePeriod)
                 )
                 Task { [weak self] in
@@ -267,11 +311,15 @@ final class RunLiveActivityController {
         content: ActivityContent<MulticaRunAttributes.ContentState>
     ) async {
         tracked[key] = nil
-        if tracked.isEmpty {
-            let dismissal = ActivityUIDismissalPolicy.after(Date().addingTimeInterval(Self.dismissalDelay))
+        switch RunLiveActivityPolicy.dismissalStrategy(
+            remainingActiveCount: tracked.count,
+            defaultDelay: Self.dismissalDelay
+        ) {
+        case .afterDelay(let delay):
+            let dismissal = ActivityUIDismissalPolicy.after(Date().addingTimeInterval(delay))
             await entry.activity.end(content, dismissalPolicy: dismissal)
             lingering.append(entry.activity)
-        } else {
+        case .immediate:
             await entry.activity.end(content, dismissalPolicy: .immediate)
         }
     }
@@ -303,15 +351,10 @@ final class RunLiveActivityController {
     /// When several runs have an activity, the system gives the Dynamic Island to the most
     /// relevant one: a run waiting for a decision comes before one that is still running.
     private static func content(
-        for state: MulticaRunAttributes.ContentState
+        for state: MulticaRunAttributes.ContentState,
+        relevanceScore: Double
     ) -> ActivityContent<MulticaRunAttributes.ContentState> {
-        let relevance: Double
-        switch state.phase {
-        case .waitingReview: relevance = 100
-        case .running: relevance = 50
-        case .completed: relevance = 0
-        }
-        return ActivityContent(state: state, staleDate: nil, relevanceScore: relevance)
+        ActivityContent(state: state, staleDate: nil, relevanceScore: relevanceScore)
     }
 
     private static func key(runId: String, threadId: String) -> String {

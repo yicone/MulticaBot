@@ -76,7 +76,6 @@ public struct ReviewGateCard: View {
         .onTapGesture {
             onInspect?()
         }
-        .animation(.snappy(duration: 0.25), value: status)
     }
 }
 

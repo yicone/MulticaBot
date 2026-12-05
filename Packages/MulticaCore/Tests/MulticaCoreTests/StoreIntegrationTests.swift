@@ -178,12 +178,153 @@ final class StoreIntegrationTests: XCTestCase {
         XCTAssertNotNil(steerAck)
 
         let updatedRun = messages.first {
-            if case .liveRunStatus(let id, _, _, let logs, _) = $0.content {
-                return id == "run-904" && logs.contains(where: { $0.contains("[steer] Injected user guidance: Skip slow seed script") })
+            if case .liveRunStatus(let id, _, _, let logs, let isCompleted) = $0.content {
+                return id == "run-904"
+                    && isCompleted
+                    && logs.contains(where: { $0.contains("[steer] Injected user guidance: Skip slow seed script") })
             }
             return false
         }
-        XCTAssertNotNil(updatedRun)
+        XCTAssertNotNil(updatedRun, "Steered standalone mock run should inject guidance and settle to completed")
+        XCTAssertEqual(
+            chatStore.threads.first(where: { $0.id == "thread-codex" })?.primaryAgent?.status,
+            .idle
+        )
+    }
+
+    @MainActor
+    func testMidRunAndEarlySteerContinueCleanlyToCompletionWithoutStuckPill() async throws {
+        let mockService = MockMulticaService(stepDelayNanoseconds: 25_000_000)
+        let chatStore = ChatStore(service: mockService)
+        await chatStore.loadInitialData()
+
+        // 1. Mid-run steer: wait until the new run pill appears, then steer it.
+        let runTask = Task {
+            await chatStore.sendPrompt("Implement retry metrics", in: "thread-lead")
+        }
+
+        var activeRunId: String?
+        for _ in 0..<80 {
+            if let current = chatStore.activeRunId(for: "thread-lead") {
+                activeRunId = current
+                break
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let midRunId = try XCTUnwrap(activeRunId, "Expected simulated run pill to appear")
+
+        let steerTask = Task {
+            await chatStore.sendPrompt("Add histogram buckets too", in: "thread-lead")
+        }
+
+        await runTask.value
+        await steerTask.value
+
+        let midRunPill = chatStore.messages(for: "thread-lead").last { item in
+            if case .liveRunStatus(let id, _, _, _, _) = item.content { return id == midRunId }
+            return false
+        }
+        guard case .liveRunStatus(_, _, _, let midLogs, let midCompleted) = midRunPill?.content else {
+            return XCTFail("Expected steered run pill")
+        }
+        XCTAssertTrue(midCompleted, "Steered run pill must settle to completed instead of spinning forever")
+        XCTAssertTrue(midLogs.contains(where: { $0.contains("Add histogram buckets too") }))
+
+        // 2. Early steer: steer immediately while text is still streaming (before pill exists).
+        let earlyRunTask = Task {
+            await chatStore.sendPrompt("Harden webhook signature check", in: "thread-lead")
+        }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let earlySteerTask = Task {
+            await chatStore.sendPrompt("Reject replay timestamps over 5m", in: "thread-lead")
+        }
+
+        await earlyRunTask.value
+        await earlySteerTask.value
+
+        let leadPills: [(runId: String, logs: [String], isCompleted: Bool)] = chatStore.messages(for: "thread-lead").compactMap { item in
+            guard case .liveRunStatus(let id, _, _, let logs, let done) = item.content else { return nil }
+            return (id, logs, done)
+        }
+        XCTAssertFalse(leadPills.contains(where: { $0.runId == "run-904" }), "Early steer must never spawn a bogus run-904 pill")
+        XCTAssertTrue(leadPills.allSatisfy(\.isCompleted), "Every finished pill must be completed")
+        XCTAssertTrue(leadPills.last?.logs.contains(where: { $0.contains("Reject replay timestamps over 5m") }) ?? false)
+    }
+
+    @MainActor
+    func testLateSteerOrOutOfOrderSSEUpdateNeverReopensCompletedRunPill() async throws {
+        let chatStore = ChatStore(service: MockMulticaService(stepDelayNanoseconds: 0))
+        await chatStore.loadInitialData()
+
+        let pillId = UUID()
+        chatStore.applySSEEvent(
+            .runStatusUpdated(
+                threadId: "thread-lead",
+                messageId: pillId,
+                senderAgentId: "agent-lead",
+                senderName: "Lead Bot",
+                runId: "run-live-late",
+                currentStep: "Running tests",
+                elapsedSeconds: 12,
+                logLine: "[exec] swift test",
+                isCompleted: false
+            )
+        )
+        chatStore.applySSEEvent(
+            .runStatusUpdated(
+                threadId: "thread-lead",
+                messageId: pillId,
+                senderAgentId: "agent-lead",
+                senderName: "Lead Bot",
+                runId: "run-live-late",
+                currentStep: "All tests passed",
+                elapsedSeconds: 30,
+                logLine: "[ok] 12/12 passed",
+                isCompleted: true
+            )
+        )
+        // Late steer update arrives after completion with isCompleted == false and smaller elapsedSeconds.
+        chatStore.applySSEEvent(
+            .runStatusUpdated(
+                threadId: "thread-lead",
+                messageId: UUID(),
+                senderAgentId: "agent-lead",
+                senderName: "Lead Bot",
+                runId: "run-live-late",
+                currentStep: "Steered run: check edge cases",
+                elapsedSeconds: 22,
+                logLine: "[steer] Injected user guidance: check edge cases",
+                isCompleted: false
+            )
+        )
+
+        let pill = try XCTUnwrap(chatStore.messages(for: "thread-lead").first(where: { $0.id == pillId }))
+        guard case .liveRunStatus(_, let step, let elapsed, let logs, let isCompleted) = pill.content else {
+            return XCTFail("Expected liveRunStatus pill")
+        }
+        XCTAssertTrue(isCompleted, "Late in-progress steer update must not revert a completed pill back to running")
+        XCTAssertEqual(step, "All tests passed")
+        XCTAssertEqual(elapsed, 30, "Elapsed time must remain monotonic")
+        XCTAssertTrue(logs.contains("[steer] Injected user guidance: check edge cases"))
+    }
+
+    @MainActor
+    func testTwoConcurrentActiveRunsStayIsolatedWithDistinctIdsAndPriorities() async throws {
+        let chatStore = ChatStore(service: MockMulticaService(stepDelayNanoseconds: 15_000_000))
+        await chatStore.loadInitialData()
+
+        let prompt = "Audit rate limiter burst window"
+        async let leadRun: Void = chatStore.sendPrompt(prompt, in: "thread-lead")
+        async let squadRun: Void = chatStore.sendPrompt(prompt, in: "thread-squad")
+        _ = await (leadRun, squadRun)
+
+        let matching = chatStore.runActivitySnapshots.filter { $0.taskTitle == prompt }
+        XCTAssertEqual(matching.count, 2)
+        XCTAssertEqual(Set(matching.map(\.runId)).count, 2)
+        XCTAssertEqual(Set(matching.map(\.issueId)).count, 2)
+        XCTAssertEqual(Set(matching.map(\.id)).count, 2)
+        XCTAssertEqual(Set(matching.map(\.threadId)), ["thread-lead", "thread-squad"])
+        XCTAssertTrue(matching.allSatisfy { $0.phase == .waitingReview })
     }
 
     @MainActor

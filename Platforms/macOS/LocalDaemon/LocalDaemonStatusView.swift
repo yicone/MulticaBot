@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import SwiftUI
 import MulticaCore
 
@@ -15,23 +16,24 @@ struct LocalDaemonStatusView: View {
     let monitor: LocalDaemonMonitor
     var style: Style = .footer
 
+    @Environment(\.openSettings) private var openSettings
     @State private var pendingConfirmation: LocalDaemonAction?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(monitor.status.tint)
+                    .fill(statusIndicatorTint)
                     .frame(width: 8, height: 8)
 
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("本机 Daemon · \(monitor.status.localizedLabel)")
+                    Text("本机 Daemon · \(statusTitle)")
                         .font(.caption)
                         .fontWeight(.medium)
                     Text(detail)
                         .font(.caption2)
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(monitor.setupIssue != nil && monitor.status != .running ? Color.orange : Color.secondary)
                         .lineLimit(1)
                 }
                 .accessibilityElement(children: .combine)
@@ -44,6 +46,10 @@ struct LocalDaemonStatusView: View {
                 }
 
                 controlMenu
+            }
+
+            if style == .footer, let guidance = monitor.guidance {
+                footerGuidanceRow(guidance)
             }
 
             if style == .card {
@@ -82,8 +88,13 @@ struct LocalDaemonStatusView: View {
                 }
             }
 
-            if monitor.status == .notInstalled {
-                Text("未找到 multica 命令行工具")
+            if let guidance = monitor.guidance {
+                Text(guidance.title)
+                Button {
+                    openDaemonSettings()
+                } label: {
+                    Label("查看配置指引…", systemImage: "wrench.and.screwdriver")
+                }
             }
 
             Divider()
@@ -94,21 +105,33 @@ struct LocalDaemonStatusView: View {
                 Label("刷新状态", systemImage: "arrow.clockwise")
             }
 
+            Button {
+                openDaemonSettings()
+            } label: {
+                Label("本机 Daemon 设置…", systemImage: "gearshape")
+            }
+
             if monitor.isDryRunControl {
                 Divider()
                 Text("Mock 模式: 控制命令仅演练，不会执行")
             }
         } label: {
-            Image(systemName: "power")
+            Image(systemName: monitor.setupIssue != nil && monitor.status != .running ? "exclamationmark.triangle" : "power")
                 .font(.caption)
+                .foregroundStyle(monitor.setupIssue != nil && monitor.status != .running ? Color.orange : Color.primary)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(monitor.runningAction != nil)
-        .help("Daemon 控制")
+        .help(monitor.guidance?.title ?? "Daemon 控制")
         .accessibilityLabel("Daemon 控制")
         .accessibilityIdentifier("local-daemon-control")
+    }
+
+    private func openDaemonSettings() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        openSettings()
     }
 
     private func request(_ action: LocalDaemonAction) {
@@ -130,6 +153,20 @@ struct LocalDaemonStatusView: View {
     }
 
     // MARK: - Text
+
+    private var statusIndicatorTint: Color {
+        if monitor.setupIssue != nil && monitor.status != .running {
+            return .orange
+        }
+        return monitor.status.tint
+    }
+
+    private var statusTitle: String {
+        if monitor.status == .stopped, monitor.setupIssue == .missingConfigDirectory {
+            return "未初始化"
+        }
+        return monitor.status.localizedLabel
+    }
 
     private var detail: String {
         guard let snapshot = monitor.snapshot else { return "正在检测…" }
@@ -155,15 +192,38 @@ struct LocalDaemonStatusView: View {
             }
             return parts.joined(separator: " · ")
         case .stopped:
+            if let guidance = snapshot.guidance {
+                return guidance.footerSummary
+            }
             if let instance = snapshot.primary, let lastActivity = instance.lastActivity {
                 return "上次活动 \(RelativeTimeFormatter.string(from: lastActivity))"
             }
             return "已安装，未运行"
         case .notInstalled:
-            return "此 Mac 未安装 multica"
+            return snapshot.guidance?.footerSummary ?? "此 Mac 未安装 multica"
         case .unknown:
             return "正在检测…"
         }
+    }
+
+    private func footerGuidanceRow(_ guidance: LocalDaemonGuidance) -> some View {
+        HStack(spacing: 6) {
+            Text(guidance.suggestedCommand)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            Button("配置指引") {
+                openDaemonSettings()
+            }
+            .buttonStyle(.link)
+            .font(.caption2)
+            .accessibilityIdentifier("local-daemon-open-settings")
+        }
+        .padding(.leading, 16)
     }
 
     @ViewBuilder
@@ -183,6 +243,34 @@ struct LocalDaemonStatusView: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .truncationMode(.middle)
+        }
+
+        if let guidance = monitor.guidance {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(guidance.explanation)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+
+                HStack(spacing: 6) {
+                    Text(guidance.suggestedCommand)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 4)
+
+                    Button("打开设置") {
+                        openDaemonSettings()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                }
+            }
+            .padding(8)
+            .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+            .accessibilityIdentifier("local-daemon-guidance-card")
         }
 
         if let report = monitor.lastReport {

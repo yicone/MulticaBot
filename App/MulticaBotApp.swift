@@ -76,6 +76,13 @@ struct MulticaBotApp: App {
             MulticaMenuBarLabel(chatStore: coordinator.chatStore)
         }
         .menuBarExtraStyle(.window)
+
+        Settings {
+            MacSettingsView(
+                daemonMonitor: platform.daemonMonitor,
+                mode: coordinator.mode
+            )
+        }
         #else
         WindowGroup {
             rootView

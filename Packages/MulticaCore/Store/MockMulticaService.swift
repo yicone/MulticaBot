@@ -10,8 +10,8 @@ import Foundation
 public struct MockMulticaService: MulticaServiceProtocol, Sendable {
     public let stepDelayNanoseconds: UInt64
 
-    /// Titles of issues created by simulated runs, so their diffs can quote the request.
-    private let issueTitles = MockIssueTitleRegistry()
+    /// Tracks generated run/issue IDs, issue titles, and active simulated runs for steering.
+    private let simulationState = MockSimulationState()
 
     public init(stepDelayNanoseconds: UInt64 = 180_000_000) {
         self.stepDelayNanoseconds = stepDelayNanoseconds
@@ -277,12 +277,14 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         let replyMessageId = UUID()
         let runMessageId = UUID()
         let reviewMessageId = UUID()
-        let deterministicSeed = trimmedPrompt.utf8.reduce(0) { ($0 &* 31 &+ Int($1)) & 0x7FFF }
-        let runId = "run-sim-\((deterministicSeed % 900) + 100)"
-        let issueId = "ISS-\((deterministicSeed % 8000) + 1100)"
         let reviewTitle = trimmedPrompt.isEmpty ? "Proposed Changes" : trimmedPrompt
+        let state = simulationState
+        let (runId, issueId) = await state.allocateRun(
+            threadId: threadId,
+            title: reviewTitle,
+            runMessageId: runMessageId
+        )
         let diffStats = MockDiffLibrary.stats(forIssueId: issueId, title: reviewTitle)
-        await issueTitles.register(title: reviewTitle, for: issueId)
 
         return AsyncStream { continuation in
             let task = Task {
@@ -304,6 +306,7 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
 
                 await pause()
                 guard !Task.isCancelled else {
+                    await state.cancelRun(runId: runId)
                     continuation.finish()
                     return
                 }
@@ -319,6 +322,7 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
 
                 await pause()
                 guard !Task.isCancelled else {
+                    await state.cancelRun(runId: runId)
                     continuation.finish()
                     return
                 }
@@ -333,33 +337,39 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
 
                 await pause()
                 guard !Task.isCancelled else {
+                    await state.cancelRun(runId: runId)
                     continuation.finish()
                     return
                 }
 
+                let initialStep = "Inspecting workspace & git status"
                 let initialRun = ChatMessageItem.liveRunStatus(
                     id: runMessageId,
                     senderAgentId: agentId,
                     senderName: agentName,
                     runId: runId,
-                    currentStep: "Inspecting workspace & git status",
+                    currentStep: initialStep,
                     elapsedSeconds: 4,
                     logs: ["[info] Attached to runtime \(primaryAgent.runtimeId)"],
                     isCompleted: false
                 )
+                await state.markPillCreated(runId: runId, step: initialStep, elapsedSeconds: 4)
                 continuation.yield(.upsertMessage(initialRun))
 
                 await pause()
                 guard !Task.isCancelled else {
+                    await state.cancelRun(runId: runId)
                     continuation.finish()
                     return
                 }
 
+                let secondStep = "Applying patch & running swift test"
+                await state.updateProgress(runId: runId, step: secondStep, elapsedSeconds: 19)
                 continuation.yield(
                     .updateRunStatus(
                         messageId: runMessageId,
                         runId: runId,
-                        currentStep: "Applying patch & running swift test",
+                        currentStep: secondStep,
                         elapsedSeconds: 19,
                         appendLog: "[exec] swift test --parallel",
                         isCompleted: false
@@ -368,16 +378,62 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
 
                 await pause()
                 guard !Task.isCancelled else {
+                    await state.cancelRun(runId: runId)
                     continuation.finish()
                     return
                 }
 
+                // If steering messages arrived before or during execution, fold them into a
+                // follow-up verification step before completing the run.
+                let pendingSteers = await state.drainPendingSteers(for: runId)
+                var completionElapsed = 36
+                if let latestSteer = pendingSteers.last {
+                    let steerStep = "Applying steered guidance & re-verifying"
+                    let steerElapsed = await state.advanceElapsed(for: runId, minimum: 29)
+                    for steer in pendingSteers where !steer.alreadyLogged {
+                        continuation.yield(
+                            .updateRunStatus(
+                                messageId: runMessageId,
+                                runId: runId,
+                                currentStep: "Steered run: \(steer.prompt)",
+                                elapsedSeconds: steerElapsed,
+                                appendLog: "[steer] Injected user guidance: \(steer.prompt)",
+                                isCompleted: false
+                            )
+                        )
+                    }
+                    await state.updateProgress(runId: runId, step: steerStep, elapsedSeconds: steerElapsed + 2)
+                    continuation.yield(
+                        .updateRunStatus(
+                            messageId: runMessageId,
+                            runId: runId,
+                            currentStep: steerStep,
+                            elapsedSeconds: steerElapsed + 2,
+                            appendLog: "[exec] Re-running verification with guidance: \(latestSteer.prompt)",
+                            isCompleted: false
+                        )
+                    )
+                    await pause()
+                    guard !Task.isCancelled else {
+                        await state.cancelRun(runId: runId)
+                        continuation.finish()
+                        return
+                    }
+                    completionElapsed = max(completionElapsed, steerElapsed + 8)
+                }
+
+                let completedStep = "All 14 verification checks passed"
+                let finalElapsed = await state.markCompleted(
+                    runId: runId,
+                    step: completedStep,
+                    elapsedSeconds: completionElapsed
+                )
                 continuation.yield(
                     .updateRunStatus(
                         messageId: runMessageId,
                         runId: runId,
-                        currentStep: "All 14 verification checks passed",
-                        elapsedSeconds: 36,
+                        currentStep: completedStep,
+                        elapsedSeconds: finalElapsed,
                         appendLog: "[ok] Test Suite 'MulticaCoreTests' \u{1B}[32mpassed\u{1B}[0m (14/14).",
                         isCompleted: true
                     )
@@ -427,9 +483,18 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
 
         let agentId = primaryAgent.id
         let agentName = primaryAgent.name
-        let resolvedRunId = runId ?? "run-904"
+        let state = simulationState
+        let activeSimulatedRunId = await state.activeRunId(for: threadId)
+        let resolvedRunId: String? = runId ?? activeSimulatedRunId ?? (threadId == "thread-codex" ? "run-904" : nil)
         let ackMessageId = UUID()
-        let runMessageId = UUID()
+        let fallbackRunMessageId = UUID()
+
+        let initialDisposition: MockSimulationState.SteerDisposition?
+        if let resolvedRunId {
+            initialDisposition = await state.registerSteer(trimmedPrompt, for: resolvedRunId)
+        } else {
+            initialDisposition = nil
+        }
 
         return AsyncStream { continuation in
             let task = Task {
@@ -439,14 +504,25 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
                 }
 
                 let attachmentSuffix = attachmentCount > 0 ? " (\(attachmentCount) attachment(s))" : ""
+                let ackMarkdown: String
+                if let resolvedRunId {
+                    ackMarkdown = "Steer received for `\(resolvedRunId)`\(attachmentSuffix): applying **\"\(trimmedPrompt)\"** to the active run."
+                } else {
+                    ackMarkdown = "Guidance noted\(attachmentSuffix): **\"\(trimmedPrompt)\"**."
+                }
                 let ack = ChatMessageItem.agentText(
                     id: ackMessageId,
                     senderAgentId: agentId,
                     senderName: agentName,
-                    markdown: "Steer received for `\(resolvedRunId)`\(attachmentSuffix): applying **\"\(trimmedPrompt)\"** to the active run.",
+                    markdown: ackMarkdown,
                     isStreaming: false
                 )
                 continuation.yield(.upsertMessage(ack))
+
+                guard let resolvedRunId else {
+                    continuation.finish()
+                    return
+                }
 
                 await pause()
                 guard !Task.isCancelled else {
@@ -454,16 +530,75 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
                     return
                 }
 
-                continuation.yield(
-                    .updateRunStatus(
-                        messageId: runMessageId,
-                        runId: resolvedRunId,
-                        currentStep: "Steered run: \(trimmedPrompt)",
-                        elapsedSeconds: 28,
-                        appendLog: "[steer] Injected user guidance: \(trimmedPrompt)",
-                        isCompleted: false
+                let disposition: MockSimulationState.SteerDisposition
+                if case .standalone = initialDisposition {
+                    disposition = .standalone
+                } else {
+                    disposition = await state.postPauseSteerDisposition(for: resolvedRunId, prompt: trimmedPrompt)
+                }
+
+                switch disposition {
+                case .activeWithPill(let messageId, let nextElapsed):
+                    continuation.yield(
+                        .updateRunStatus(
+                            messageId: messageId,
+                            runId: resolvedRunId,
+                            currentStep: "Steered run: \(trimmedPrompt)",
+                            elapsedSeconds: nextElapsed,
+                            appendLog: "[steer] Injected user guidance: \(trimmedPrompt)",
+                            isCompleted: false
+                        )
                     )
-                )
+
+                case .queuedBeforePill:
+                    // `sendMessage` has not created the pill yet and will apply the queued
+                    // steer once its pill starts; do not spawn a duplicate or orphan pill.
+                    break
+
+                case .alreadyCompleted(let messageId, let completedStep, let completedElapsed):
+                    // Late steer arrived after completion: record the note without reopening the spinner.
+                    continuation.yield(
+                        .updateRunStatus(
+                            messageId: messageId,
+                            runId: resolvedRunId,
+                            currentStep: completedStep,
+                            elapsedSeconds: completedElapsed,
+                            appendLog: "[steer] Noted late guidance after completion: \(trimmedPrompt)",
+                            isCompleted: true
+                        )
+                    )
+
+                case .standalone:
+                    continuation.yield(
+                        .updateRunStatus(
+                            messageId: fallbackRunMessageId,
+                            runId: resolvedRunId,
+                            currentStep: "Steered run: \(trimmedPrompt)",
+                            elapsedSeconds: 28,
+                            appendLog: "[steer] Injected user guidance: \(trimmedPrompt)",
+                            isCompleted: false
+                        )
+                    )
+
+                    await pause()
+                    guard !Task.isCancelled else {
+                        continuation.finish()
+                        return
+                    }
+
+                    continuation.yield(
+                        .updateRunStatus(
+                            messageId: fallbackRunMessageId,
+                            runId: resolvedRunId,
+                            currentStep: "Steered verification completed",
+                            elapsedSeconds: 34,
+                            appendLog: "[ok] Applied guidance and finished checks.",
+                            isCompleted: true
+                        )
+                    )
+                    continuation.yield(.agentStatusChanged(agentId: agentId, status: .idle))
+                }
+
                 continuation.finish()
             }
 
@@ -496,7 +631,7 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         if stepDelayNanoseconds > 0 {
             try? await Task.sleep(nanoseconds: stepDelayNanoseconds / 2)
         }
-        let title = await issueTitles.title(for: issueId)
+        let title = await simulationState.title(for: issueId)
         return MockDiffLibrary.unifiedDiff(forIssueId: issueId, title: title)
     }
 
@@ -509,14 +644,160 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
     }
 }
 
-private actor MockIssueTitleRegistry {
-    private var titles: [String: String] = [:]
+private actor MockSimulationState {
+    struct PendingSteer: Sendable {
+        let prompt: String
+        var alreadyLogged: Bool
+    }
 
-    func register(title: String, for issueId: String) {
+    struct ActiveRun {
+        let runId: String
+        let threadId: String
+        let runMessageId: UUID
+        var pillCreated: Bool = false
+        var isCompleted: Bool = false
+        var currentStep: String = ""
+        var elapsedSeconds: Int = 0
+        var pendingSteers: [PendingSteer] = []
+    }
+
+    enum SteerDisposition: Sendable {
+        case activeWithPill(messageId: UUID, nextElapsed: Int)
+        case queuedBeforePill
+        case alreadyCompleted(messageId: UUID, step: String, elapsedSeconds: Int)
+        case standalone
+    }
+
+    private let sessionTag: String
+    private var nextRunSequence: Int = 0
+    private var nextIssueNumber: Int
+    private var titles: [String: String] = [:]
+    private var runsById: [String: ActiveRun] = [:]
+    private var latestActiveRunIdByThread: [String: String] = [:]
+
+    init() {
+        self.sessionTag = String(UUID().uuidString.prefix(6)).lowercased()
+        self.nextIssueNumber = Int.random(in: 2000...8999)
+    }
+
+    func allocateRun(threadId: String, title: String, runMessageId: UUID) -> (runId: String, issueId: String) {
+        nextRunSequence += 1
+        nextIssueNumber += 1
+        let runId = "run-sim-\(sessionTag)-\(nextRunSequence)"
+        let issueId = "ISS-\(nextIssueNumber)"
         titles[issueId] = title
+        runsById[runId] = ActiveRun(
+            runId: runId,
+            threadId: threadId,
+            runMessageId: runMessageId
+        )
+        latestActiveRunIdByThread[threadId] = runId
+        return (runId, issueId)
     }
 
     func title(for issueId: String) -> String? {
         titles[issueId]
+    }
+
+    func activeRunId(for threadId: String) -> String? {
+        guard let runId = latestActiveRunIdByThread[threadId],
+              let run = runsById[runId],
+              !run.isCompleted else {
+            return nil
+        }
+        return runId
+    }
+
+    func markPillCreated(runId: String, step: String, elapsedSeconds: Int) {
+        guard var run = runsById[runId] else { return }
+        run.pillCreated = true
+        run.currentStep = step
+        run.elapsedSeconds = max(run.elapsedSeconds, elapsedSeconds)
+        runsById[runId] = run
+    }
+
+    func updateProgress(runId: String, step: String, elapsedSeconds: Int) {
+        guard var run = runsById[runId] else { return }
+        run.currentStep = step
+        run.elapsedSeconds = max(run.elapsedSeconds, elapsedSeconds)
+        runsById[runId] = run
+    }
+
+    func advanceElapsed(for runId: String, minimum: Int) -> Int {
+        guard var run = runsById[runId] else { return minimum }
+        let next = max(run.elapsedSeconds + 2, minimum)
+        run.elapsedSeconds = next
+        runsById[runId] = run
+        return next
+    }
+
+    func drainPendingSteers(for runId: String) -> [PendingSteer] {
+        guard var run = runsById[runId], !run.pendingSteers.isEmpty else { return [] }
+        let steers = run.pendingSteers
+        run.pendingSteers = []
+        runsById[runId] = run
+        return steers
+    }
+
+    func markCompleted(runId: String, step: String, elapsedSeconds: Int) -> Int {
+        guard var run = runsById[runId] else { return elapsedSeconds }
+        run.isCompleted = true
+        run.currentStep = step
+        run.elapsedSeconds = max(run.elapsedSeconds, elapsedSeconds)
+        runsById[runId] = run
+        if latestActiveRunIdByThread[run.threadId] == runId {
+            latestActiveRunIdByThread.removeValue(forKey: run.threadId)
+        }
+        return run.elapsedSeconds
+    }
+
+    func cancelRun(runId: String) {
+        if let run = runsById[runId], latestActiveRunIdByThread[run.threadId] == runId {
+            latestActiveRunIdByThread.removeValue(forKey: run.threadId)
+        }
+        runsById.removeValue(forKey: runId)
+    }
+
+    func registerSteer(_ prompt: String, for runId: String) -> SteerDisposition {
+        guard var run = runsById[runId] else {
+            return .standalone
+        }
+        if run.isCompleted {
+            return .alreadyCompleted(
+                messageId: run.runMessageId,
+                step: run.currentStep,
+                elapsedSeconds: run.elapsedSeconds
+            )
+        }
+        run.pendingSteers.append(PendingSteer(prompt: prompt, alreadyLogged: false))
+        runsById[runId] = run
+        if run.pillCreated {
+            return .activeWithPill(messageId: run.runMessageId, nextElapsed: run.elapsedSeconds + 4)
+        }
+        return .queuedBeforePill
+    }
+
+    func postPauseSteerDisposition(for runId: String, prompt: String) -> SteerDisposition {
+        guard var run = runsById[runId] else {
+            return .standalone
+        }
+        if run.isCompleted {
+            return .alreadyCompleted(
+                messageId: run.runMessageId,
+                step: run.currentStep,
+                elapsedSeconds: run.elapsedSeconds
+            )
+        }
+        if run.pillCreated {
+            let nextElapsed = run.elapsedSeconds + 4
+            run.elapsedSeconds = nextElapsed
+            run.currentStep = "Steered run: \(prompt)"
+            if let index = run.pendingSteers.lastIndex(where: { $0.prompt == prompt && !$0.alreadyLogged }) {
+                run.pendingSteers[index].alreadyLogged = true
+            }
+            runsById[runId] = run
+            return .activeWithPill(messageId: run.runMessageId, nextElapsed: nextElapsed)
+        }
+        return .queuedBeforePill
     }
 }

@@ -14,6 +14,9 @@ public struct LiveRunPillView: View {
     public var onInspect: (() -> Void)?
 
     @State private var isExpanded: Bool
+    @State private var isVisibleInViewport = true
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         runId: String,
@@ -33,6 +36,15 @@ public struct LiveRunPillView: View {
         self._isExpanded = State(initialValue: initiallyExpanded)
     }
 
+    private var shouldAnimate: Bool {
+        ViewportVisibility.shouldAnimate(
+            isActive: !isCompleted,
+            isVisibleInViewport: isVisibleInViewport,
+            isSceneActive: scenePhase == .active,
+            reduceMotion: reduceMotion
+        )
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: toggle) {
@@ -40,7 +52,8 @@ public struct LiveRunPillView: View {
                     currentStep: currentStep,
                     elapsedSeconds: elapsedSeconds,
                     isCompleted: isCompleted,
-                    isExpanded: isExpanded
+                    isExpanded: isExpanded,
+                    isAnimating: shouldAnimate
                 )
             }
             .buttonStyle(.plain)
@@ -51,6 +64,7 @@ public struct LiveRunPillView: View {
                     runId: runId,
                     logs: logs,
                     isCompleted: isCompleted,
+                    isAnimationActive: shouldAnimate,
                     onInspect: onInspect
                 )
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -62,11 +76,13 @@ public struct LiveRunPillView: View {
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(Color.accentColor.opacity(isCompleted ? 0 : 0.3), lineWidth: 1)
         )
-        .animation(.snappy(duration: 0.28), value: isExpanded)
+        .trackScrollViewportVisibility(when: !isCompleted, isVisible: $isVisibleInViewport)
     }
 
     private func toggle() {
-        isExpanded.toggle()
+        withAnimation(.snappy(duration: 0.28)) {
+            isExpanded.toggle()
+        }
         if isExpanded {
             onInspect?()
         }
@@ -80,10 +96,11 @@ private struct RunPillStatusLine: View {
     let elapsedSeconds: Int
     let isCompleted: Bool
     let isExpanded: Bool
+    let isAnimating: Bool
 
     var body: some View {
         HStack(spacing: 8) {
-            RunStateGlyph(isCompleted: isCompleted)
+            RunStateGlyph(isCompleted: isCompleted, isAnimating: isAnimating)
 
             Text(isCompleted ? "已完成: \(currentStep)" : "正在执行: \(currentStep)")
                 .font(.callout)
@@ -134,14 +151,17 @@ private struct ExpandAffordance: View {
 
 private struct RunStateGlyph: View {
     let isCompleted: Bool
+    let isAnimating: Bool
 
     var body: some View {
         if isCompleted {
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                let seconds = context.date.timeIntervalSinceReferenceDate
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isAnimating)) { context in
+                let degrees = isAnimating
+                    ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) / 1.6 * 360
+                    : 0
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .foregroundStyle(
                         AngularGradient(
@@ -149,7 +169,7 @@ private struct RunStateGlyph: View {
                             center: .center
                         )
                     )
-                    .rotationEffect(.degrees(seconds.truncatingRemainder(dividingBy: 1.6) / 1.6 * 360))
+                    .rotationEffect(.degrees(degrees))
             }
             .accessibilityLabel("运行中")
         }
@@ -162,6 +182,7 @@ private struct RunLogPanel: View {
     let runId: String
     let logs: [String]
     let isCompleted: Bool
+    let isAnimationActive: Bool
     let onInspect: (() -> Void)?
 
     /// Short logs are shown whole; longer ones scroll inside a box of this height.
@@ -185,8 +206,13 @@ private struct RunLogPanel: View {
                 }
             }
 
-            TerminalLogView(lines: logs, isLive: !isCompleted, fitsContentUpTo: Self.maxLogHeight)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+            TerminalLogView(
+                lines: logs,
+                isLive: !isCompleted,
+                isAnimationActive: isAnimationActive,
+                fitsContentUpTo: Self.maxLogHeight
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 8))
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 10)

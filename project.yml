@@ -39,6 +39,8 @@ targets:
           - "LiveActivities/WidgetExtension/**"
       - path: Platforms/macOS
         destinationFilters: [macOS]
+        excludes:
+          - "**/*.entitlements"
     dependencies:
       - package: MulticaCore
         product: MulticaCore
@@ -57,6 +59,10 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         ENABLE_PREVIEWS: YES
         SWIFT_STRICT_CONCURRENCY: complete
+        # macOS App Sandbox is explicitly disabled so Live mode can read `~/.multica`
+        # and run/manage the local `multica` CLI & daemon.
+        "ENABLE_APP_SANDBOX[sdk=macosx*]": NO
+        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": Platforms/macOS/MulticaBot.macOS.entitlements
       configs:
         Debug:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG

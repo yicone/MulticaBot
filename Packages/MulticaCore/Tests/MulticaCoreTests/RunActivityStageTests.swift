@@ -166,24 +166,133 @@ final class RunActivityStageTests: XCTestCase {
         XCTAssertEqual(ended.stage.detail(currentStep: ended.currentStep, issueId: ended.issueId), "Build succeeded")
     }
 
-    // MARK: - Repeated runs
+    // MARK: - Minimal & compact presentation metadata
+
+    func testCompactLabelAndMinimalAccessibilityLabels() {
+        XCTAssertEqual(RunActivityStage.waitingReview.compactLabel, "审批")
+        XCTAssertNil(RunActivityStage.running.compactLabel)
+        XCTAssertNil(RunActivityStage.completed.compactLabel)
+        XCTAssertNil(RunActivityStage.approved.compactLabel)
+        XCTAssertNil(RunActivityStage.changesRequested.compactLabel)
+        XCTAssertNil(RunActivityStage.rejected.compactLabel)
+
+        for stage in RunActivityStage.allCases {
+            XCTAssertFalse(stage.symbolName.isEmpty)
+            XCTAssertEqual(
+                stage.minimalAccessibilityLabel(agentName: "Lead Bot"),
+                "Lead Bot，\(stage.label)"
+            )
+            XCTAssertEqual(
+                stage.minimalAccessibilityLabel(agentName: "   "),
+                stage.label
+            )
+        }
+    }
+
+    func testElapsedStringFormatting() {
+        XCTAssertEqual(RunActivityStage.elapsedString(seconds: -5), "0:00")
+        XCTAssertEqual(RunActivityStage.elapsedString(seconds: 0), "0:00")
+        XCTAssertEqual(RunActivityStage.elapsedString(seconds: 38), "0:38")
+        XCTAssertEqual(RunActivityStage.elapsedString(seconds: 125), "2:05")
+        XCTAssertEqual(RunActivityStage.elapsedString(seconds: 3661), "1:01:01")
+    }
+
+    // MARK: - Concurrent run priority & policy
+
+    func testWaitingReviewAlwaysOutranksRunningAndEndedRuns() {
+        let lowestWaiting = RunLiveActivityPolicy.relevanceScore(for: .waitingReview, priorityRank: 0)
+        let highestRunning = RunLiveActivityPolicy.relevanceScore(for: .running, priorityRank: 1_000)
+        let lowestRunning = RunLiveActivityPolicy.relevanceScore(for: .running, priorityRank: 0)
+
+        XCTAssertGreaterThan(lowestWaiting, highestRunning)
+        XCTAssertGreaterThan(lowestRunning, RunLiveActivityPolicy.relevanceScore(for: .completed, priorityRank: 1_000))
+        XCTAssertEqual(RunLiveActivityPolicy.relevanceScore(for: .approved, priorityRank: 10), 0)
+        XCTAssertEqual(RunLiveActivityPolicy.relevanceScore(for: .rejected, priorityRank: 10), 0)
+    }
+
+    func testConcurrentRunsPolicyPreservesWaitingReviewPriorityAndIsolation() {
+        let runningRun = makeSnapshot(
+            runId: "run-concurrent-b",
+            threadId: "thread-codex",
+            phase: .running
+        )
+        let waitingRun = makeSnapshot(
+            runId: "run-concurrent-a",
+            threadId: "thread-lead",
+            issueId: "ISS-3001",
+            phase: .waitingReview,
+            reviewDecision: .pending
+        )
+        // Newest-first order: runningRun arrived after waitingRun, yet waitingRun MUST stay higher priority.
+        let scores = RunLiveActivityPolicy.relevanceScores(for: [runningRun, waitingRun])
+        XCTAssertGreaterThan(
+            scores[waitingRun.id] ?? -1,
+            scores[runningRun.id] ?? 999
+        )
+
+        // Two runs both waiting for review get distinct keys and deterministic recency priority.
+        let newerWaiting = makeSnapshot(
+            runId: "run-concurrent-c",
+            threadId: "thread-squad",
+            issueId: "ISS-3002",
+            phase: .waitingReview,
+            reviewDecision: .pending
+        )
+        let twoWaitingScores = RunLiveActivityPolicy.relevanceScores(for: [newerWaiting, waitingRun])
+        XCTAssertGreaterThan(twoWaitingScores[newerWaiting.id] ?? 0, twoWaitingScores[waitingRun.id] ?? 0)
+        XCTAssertGreaterThanOrEqual(twoWaitingScores[waitingRun.id] ?? 0, RunLiveActivityPolicy.waitingReviewBaseScore)
+    }
+
+    func testStartEligibilityAndConcurrentDismissalPolicy() {
+        let baselineRun = makeSnapshot(runId: "run-seed", threadId: "thread-lead", phase: .waitingReview, reviewDecision: .pending)
+        let newRunning = makeSnapshot(runId: "run-new-1", threadId: "thread-lead", phase: .running)
+        let newWaiting = makeSnapshot(runId: "run-new-2", threadId: "thread-codex", issueId: "ISS-4001", phase: .waitingReview, reviewDecision: .pending)
+        let finishedRun = makeSnapshot(runId: "run-done", threadId: "thread-lead", phase: .finished)
+
+        let baseline: Set<String> = [baselineRun.id]
+        XCTAssertFalse(RunLiveActivityPolicy.shouldStartActivity(for: baselineRun, baselineKeys: baseline, trackedKeys: []))
+        XCTAssertTrue(RunLiveActivityPolicy.shouldStartActivity(for: newRunning, baselineKeys: baseline, trackedKeys: []))
+        XCTAssertTrue(RunLiveActivityPolicy.shouldStartActivity(for: newWaiting, baselineKeys: baseline, trackedKeys: []))
+        XCTAssertFalse(RunLiveActivityPolicy.shouldStartActivity(for: newRunning, baselineKeys: baseline, trackedKeys: [newRunning.id]))
+        XCTAssertFalse(RunLiveActivityPolicy.shouldStartActivity(for: finishedRun, baselineKeys: baseline, trackedKeys: []))
+
+        // Alone -> linger briefly; with another run still active -> dismiss immediately so it cannot hide the other run.
+        XCTAssertEqual(RunLiveActivityPolicy.dismissalStrategy(remainingActiveCount: 0, defaultDelay: 120), .afterDelay(120))
+        XCTAssertEqual(RunLiveActivityPolicy.dismissalStrategy(remainingActiveCount: 1, defaultDelay: 120), .immediate)
+        XCTAssertEqual(RunLiveActivityPolicy.dismissalStrategy(remainingActiveCount: 2, defaultDelay: 120), .immediate)
+    }
+
+    // MARK: - Repeated runs & Run ID isolation
 
     @MainActor
-    func testRepeatedRunOfTheSamePromptCompletesItsOwnPill() async throws {
-        // The mock derives the run id from the prompt, so the second run reuses the first
-        // one's id. Its updates must still land on its own pill.
+    func testRepeatedRunOfTheSamePromptProducesDistinctRunAndIssueIds() async throws {
         let chatStore = ChatStore(service: MockMulticaService(stepDelayNanoseconds: 0))
         await chatStore.loadInitialData()
         await chatStore.sendPrompt("Tidy the changelog", in: "thread-lead")
         await chatStore.sendPrompt("Tidy the changelog", in: "thread-lead")
 
+        let simulatedRuns = chatStore.runActivitySnapshots.filter { $0.taskTitle == "Tidy the changelog" }
+        XCTAssertEqual(simulatedRuns.count, 2)
+        XCTAssertEqual(Set(simulatedRuns.map(\.runId)).count, 2, "Identical prompts must produce distinct run IDs")
+        XCTAssertEqual(Set(simulatedRuns.map(\.id)).count, 2, "Identical prompts must produce distinct Live Activity keys")
+        let issueIds = simulatedRuns.compactMap(\.issueId)
+        XCTAssertEqual(issueIds.count, 2)
+        XCTAssertEqual(Set(issueIds).count, 2, "Identical prompts must produce distinct issue IDs")
+
         let pills: [(runId: String, isCompleted: Bool)] = chatStore.messages(for: "thread-lead").compactMap { item in
             guard case .liveRunStatus(let runId, _, _, _, let isCompleted) = item.content else { return nil }
             return (runId, isCompleted)
         }
-        let repeated = pills.filter { $0.runId == pills.last?.runId }
-        XCTAssertEqual(repeated.count, 2)
-        XCTAssertTrue(repeated.allSatisfy(\.isCompleted), "No pill of a finished run may be left running")
+        XCTAssertTrue(pills.allSatisfy(\.isCompleted), "No pill of a finished run may be left running")
+
+        // Resolving the first review must not affect the second run's review gate.
+        let accepted = await chatStore.resolveReview(issueId: issueIds[0], in: "thread-lead", decision: .approved)
+        XCTAssertTrue(accepted)
+
+        let updatedFirst = try XCTUnwrap(chatStore.runActivitySnapshots.first { $0.issueId == issueIds[0] })
+        let updatedSecond = try XCTUnwrap(chatStore.runActivitySnapshots.first { $0.issueId == issueIds[1] })
+        XCTAssertEqual(updatedFirst.stage, .approved)
+        XCTAssertEqual(updatedSecond.stage, .waitingReview)
     }
 
     func testRunStatusIndexPrefersTheNamedMessageThenTheLatestPillOfTheRun() {
@@ -203,6 +312,30 @@ final class RunActivityStageTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    private func makeSnapshot(
+        runId: String,
+        threadId: String,
+        issueId: String? = nil,
+        phase: RunActivitySnapshot.Phase,
+        reviewDecision: ReviewDecision? = nil
+    ) -> RunActivitySnapshot {
+        RunActivitySnapshot(
+            runId: runId,
+            threadId: threadId,
+            runMessageId: UUID(),
+            threadTitle: "Thread",
+            agentName: "Lead Bot",
+            agentSymbol: "sparkles",
+            issueId: issueId,
+            taskTitle: "Task \(runId)",
+            currentStep: "swift test",
+            elapsedSeconds: 15,
+            phase: phase,
+            reviewMessageId: issueId == nil ? nil : UUID(),
+            reviewDecision: reviewDecision
+        )
+    }
 
     @MainActor
     private func storeWithRunWaitingForReview(title: String) async throws -> (ChatStore, RunActivitySnapshot) {

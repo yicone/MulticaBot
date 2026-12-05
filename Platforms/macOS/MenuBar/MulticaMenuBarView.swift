@@ -30,6 +30,7 @@ struct MulticaMenuBarView: View {
     let daemonMonitor: LocalDaemonMonitor
 
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         VStack(spacing: 0) {
@@ -172,6 +173,14 @@ struct MulticaMenuBarView: View {
                 Text("⌘⇧M 快速派单")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+
+                Button("设置") {
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                    openSettings()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .accessibilityIdentifier("menubar-open-settings")
 
                 Button("退出") {
                     NSApplication.shared.terminate(nil)

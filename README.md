@@ -69,12 +69,12 @@ The app starts in Mock mode, so everything below can be tried without a backend.
 - **Watching a mock run**: the mock run takes a few seconds. Launch with `MULTICABOT_MOCK_STEP_DELAY_MS` (for example `5000`) to stretch each step so the Live Activity and the menu bar can be followed.
 - **Notifications**: local review notifications need no capability. Remote ones need the Push Notifications capability (`aps-environment`) and a payload with `"category": "REVIEW_GATE_CATEGORY"` plus `issue_id` and `thread_id` next to `aps`. Add the Time Sensitive Notifications capability if they should break through Focus.
 - **App Intents**: no capability. The Action Button binding is made by the user in Settings on a device that has one.
-- **macOS App Sandbox**: leave it off, or the daemon integration stops working: a sandboxed app cannot read `~/.multica`, cannot inspect other processes, and cannot launch the `multica` CLI. Detection also makes a loopback HTTP request, which under the sandbox would need `com.apple.security.network.client`.
+- **macOS App Sandbox**: explicitly disabled (`ENABLE_APP_SANDBOX[sdk=macosx*] = NO` and `Platforms/macOS/MulticaBot.macOS.entitlements` with `com.apple.security.app-sandbox = false`) so Live mode can read `~/.multica`, inspect other processes, and run `multica daemon` commands. When `multica` CLI or `~/.multica` is missing, both the sidebar footer and the macOS Settings window (`⌘,`) surface actionable setup guidance.
 - **Daemon control in Mock mode** is a dry run that only reports the command. Real `multica daemon start|restart|stop` runs in Live mode.
 
 ### Conversation layout
 
-`ConversationView` lays its rows out in a plain `VStack`, not a `LazyVStack`: a lazy stack anchored to the bottom could spin the main thread when the keyboard came up over a thread that was still streaming. Because every shown row is built, a thread opens on its latest 200 messages (`MessageWindow`) and reveals earlier ones a page at a time. Keep it that way unless the lazy stack is retested against that case.
+`ConversationView` lays its rows out in a plain `VStack`, not a `LazyVStack`: a lazy stack anchored to the bottom could spin the main thread when the keyboard came up over a thread that was still streaming. Because every shown row is built, a thread opens on its latest 200 messages (`MessageWindow`) and reveals earlier ones a page at a time, while running pills and streaming indicators track scroll-viewport visibility and pause their animations when off-screen or inactive so off-screen rows consume zero idle CPU. Keep it that way unless the lazy stack is retested against that case.
 
 ## Docs
 

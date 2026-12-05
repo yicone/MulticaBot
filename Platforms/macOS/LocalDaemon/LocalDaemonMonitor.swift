@@ -1,5 +1,6 @@
 #if os(macOS)
 import Foundation
+import MulticaCore
 import Observation
 
 /// Monitors and controls the local `multica` daemon on this Mac (SPEC.md §5.2).
@@ -59,8 +60,21 @@ public final class LocalDaemonMonitor {
         controller.isDryRun
     }
 
+    public var setupIssue: LocalDaemonSetupIssue? {
+        snapshot?.setupIssue
+    }
+
+    public var guidance: LocalDaemonGuidance? {
+        snapshot?.guidance
+    }
+
+    public var canControlDaemon: Bool {
+        (snapshot?.cliPath ?? snapshot?.primary?.executablePath) != nil
+    }
+
     /// Actions that make sense for the current status.
     public var availableActions: [LocalDaemonAction] {
+        guard canControlDaemon else { return [] }
         switch status {
         case .running:
             return [.restart, .stop]

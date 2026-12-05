@@ -66,7 +66,6 @@ public struct BlockerAlertCard: View {
             RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(tint.opacity(0.35), lineWidth: 1)
         )
-        .animation(.snappy(duration: 0.25), value: selectedOption)
     }
 }
 

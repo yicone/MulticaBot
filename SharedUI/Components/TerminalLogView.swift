@@ -5,12 +5,16 @@ import SwiftUI
 struct TerminalLogView: View {
     let lines: [String]
     var isLive: Bool = false
+    /// Allows an enclosing scroll container to pause the blinking cursor when scrolled off-screen.
+    var isAnimationActive: Bool = true
     var emptyText: String = "暂无日志输出"
     /// When set, the box hugs its content up to this height and scrolls beyond it.
     /// Leave `nil` to fill the space the parent offers (Inspector).
     var fitsContentUpTo: CGFloat?
 
     @State private var contentHeight: CGFloat = 0
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let bottomAnchor = "terminal-log-bottom"
 
@@ -19,47 +23,61 @@ struct TerminalLogView: View {
         fitsContentUpTo.map { min($0, max(contentHeight, 36)) }
     }
 
+    private var shouldBlinkCursor: Bool {
+        isLive && isAnimationActive && scenePhase == .active && !reduceMotion
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    if lines.isEmpty {
-                        Text(emptyText)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.5))
-                    }
-
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                        TerminalLogLine(text: line)
-                    }
-
-                    if isLive {
-                        TerminalCursor()
-                    }
-
-                    Color.clear
-                        .frame(height: 1)
-                        .id(Self.bottomAnchor)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.height
-                } action: { height in
-                    contentHeight = height
-                }
+                logContent
             }
             .frame(height: fittedHeight)
             .onAppear {
                 proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
             }
             .onChange(of: lines.count) {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
-                }
+                proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
             }
         }
         .background(Color.black.opacity(0.86))
+    }
+
+    @ViewBuilder
+    private var logContent: some View {
+        let stack = LazyVStack(alignment: .leading, spacing: 2) {
+            if lines.isEmpty {
+                Text(emptyText)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+
+            ForEach(lines.indices, id: \.self) { index in
+                TerminalLogLine(text: lines[index])
+            }
+
+            if isLive {
+                TerminalCursor(isBlinking: shouldBlinkCursor)
+            }
+
+            Color.clear
+                .frame(height: 1)
+                .id(Self.bottomAnchor)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        if fitsContentUpTo != nil {
+            stack.onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                if abs(contentHeight - height) > 0.5 {
+                    contentHeight = height
+                }
+            }
+        } else {
+            stack
+        }
     }
 }
 
@@ -84,9 +102,11 @@ private struct TerminalLogLine: View {
 }
 
 private struct TerminalCursor: View {
+    let isBlinking: Bool
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.5)) { context in
-            let isVisible = Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
+        TimelineView(.animation(minimumInterval: 0.5, paused: !isBlinking)) { context in
+            let isVisible = !isBlinking || Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
             Text("▍")
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.green.opacity(isVisible ? 0.9 : 0))

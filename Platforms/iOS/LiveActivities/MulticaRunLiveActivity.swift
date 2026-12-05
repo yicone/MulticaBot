@@ -31,11 +31,21 @@ struct MulticaRunLiveActivity: Widget {
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
-                    MulticaRunElapsedText(state: context.state)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: 64, alignment: .trailing)
-                        .padding(.trailing, 8)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if context.state.stage == .waitingReview {
+                            Text(context.state.stage.label)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(context.state.stage.tint)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        MulticaRunElapsedText(state: context.state)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.trailing, 8)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
@@ -51,12 +61,15 @@ struct MulticaRunLiveActivity: Widget {
                 }
             } compactLeading: {
                 Image(systemName: context.attributes.agentSymbol)
+                    .font(.caption2.weight(.semibold))
+                    .scaledToFit()
+                    .frame(maxWidth: 16, maxHeight: 16)
                     .foregroundStyle(context.state.stage.tint)
+                    .accessibilityLabel(context.attributes.agentName)
             } compactTrailing: {
                 MulticaRunCompactStatus(state: context.state)
             } minimal: {
-                Image(systemName: context.state.stage.symbolName)
-                    .foregroundStyle(context.state.stage.tint)
+                MulticaRunMinimalStatus(attributes: context.attributes, state: context.state)
             }
             .keylineTint(context.state.stage.tint)
             .widgetURL(context.attributes.deepLink(for: context.state))
@@ -105,11 +118,15 @@ struct MulticaRunLockScreenView: View {
                         .font(.caption2)
                         .fontWeight(.semibold)
                         .foregroundStyle(accent)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     MulticaRunElapsedText(state: state)
                         .font(.caption)
                         .foregroundStyle(secondary)
-                        .frame(maxWidth: 72, alignment: .trailing)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+                .layoutPriority(1)
             }
 
             MulticaRunStepLine(state: state, accent: accent, text: primary)
@@ -150,6 +167,7 @@ struct MulticaRunStepLine: View {
                     .fontWeight(.semibold)
                     .foregroundStyle(resolvedAccent)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             case .completed:
                 Text(detail)
                     .font(.caption)
@@ -161,6 +179,7 @@ struct MulticaRunStepLine: View {
                     .fontWeight(.semibold)
                     .foregroundStyle(text)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
 
             Spacer(minLength: 0)
@@ -185,15 +204,12 @@ struct MulticaRunElapsedText: View {
     }
 
     static func formatted(seconds: Int) -> String {
-        let clamped = max(0, seconds)
-        return clamped < 3600
-            ? String(format: "%d:%02d", clamped / 60, clamped % 60)
-            : String(format: "%d:%02d:%02d", clamped / 3600, (clamped % 3600) / 60, clamped % 60)
+        RunActivityStage.elapsedString(seconds: seconds)
     }
 }
 
-/// Dynamic Island compact trailing: a spinner-like timer while running, then the stage's
-/// glyph. Each outcome has its own glyph and colour, since there is no room for its label.
+/// Dynamic Island compact trailing: a spinner-like timer while running, a non-truncating
+/// high-attention badge when a review is waiting, or the outcome glyph once finished.
 struct MulticaRunCompactStatus: View {
     let state: MulticaRunAttributes.ContentState
 
@@ -205,17 +221,48 @@ struct MulticaRunCompactStatus: View {
             MulticaRunElapsedText(state: state)
                 .font(.caption2)
                 .foregroundStyle(stage.tint)
-                .frame(maxWidth: 44)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(maxWidth: 44, alignment: .trailing)
         case .waitingReview:
-            Label("审批", systemImage: stage.symbolName)
-                .font(.caption2)
-                .fontWeight(.semibold)
-                .foregroundStyle(stage.tint)
+            HStack(spacing: 2) {
+                Image(systemName: stage.symbolName)
+                    .font(.caption2.weight(.semibold))
+                Text(stage.compactLabel ?? stage.label)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(stage.tint)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(stage.label)
         case .completed, .approved, .changesRequested, .rejected:
             Image(systemName: stage.symbolName)
+                .font(.caption2.weight(.semibold))
+                .scaledToFit()
+                .frame(maxWidth: 16, maxHeight: 16)
                 .foregroundStyle(stage.tint)
                 .accessibilityLabel(stage.label)
         }
+    }
+}
+
+/// Dynamic Island `minimal` circular badge shown alongside another active Live Activity
+/// (including a second concurrent Multica run). Keeps the stage glyph centered, bounded,
+/// and accessible without text truncation.
+struct MulticaRunMinimalStatus: View {
+    let attributes: MulticaRunAttributes
+    let state: MulticaRunAttributes.ContentState
+
+    var body: some View {
+        let stage = state.stage
+        Image(systemName: stage.symbolName)
+            .font(.system(size: 13, weight: .semibold))
+            .scaledToFit()
+            .padding(2)
+            .foregroundStyle(stage.tint)
+            .accessibilityLabel(stage.minimalAccessibilityLabel(agentName: attributes.agentName))
     }
 }
 

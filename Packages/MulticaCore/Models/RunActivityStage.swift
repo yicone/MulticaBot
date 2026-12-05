@@ -71,6 +71,30 @@ public enum RunActivityStage: String, Sendable, Hashable, CaseIterable {
         }
     }
 
+    /// Ultra-compact status text for the Dynamic Island compact trailing slot, where only
+    /// high-attention stages carry text next to their glyph.
+    public var compactLabel: String? {
+        switch self {
+        case .waitingReview: return "审批"
+        case .running, .completed, .approved, .changesRequested, .rejected: return nil
+        }
+    }
+
+    /// Descriptive accessibility label for icon-only Dynamic Island `minimal` presentations.
+    public func minimalAccessibilityLabel(agentName: String) -> String {
+        let trimmed = agentName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return label }
+        return "\(trimmed)，\(label)"
+    }
+
+    /// Compact elapsed duration string (`m:ss` or `h:mm:ss`) shared by Dynamic Island and Lock Screen.
+    public static func elapsedString(seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        return clamped < 3600
+            ? String(format: "%d:%02d", clamped / 60, clamped % 60)
+            : String(format: "%d:%02d:%02d", clamped / 3600, (clamped % 3600) / 60, clamped % 60)
+    }
+
     /// SF Symbol name. Each stage has its own, so the icon-only presentations (Dynamic
     /// Island compact and minimal) tell the outcomes apart without text.
     public var symbolName: String {
@@ -110,5 +134,82 @@ public enum RunActivityStage: String, Sendable, Hashable, CaseIterable {
         case .rejected:
             return "\(subject)已拒绝，未合并"
         }
+    }
+}
+
+/// Priority, eligibility, and dismissal rules for concurrent iOS Live Activities.
+/// Kept in `MulticaCore` so concurrent-run behaviour is verified by `swift test`.
+public enum RunLiveActivityPolicy {
+    public enum DismissalStrategy: Sendable, Equatable {
+        case immediate
+        case afterDelay(TimeInterval)
+    }
+
+    /// Base relevance score bands. Each active band reserves `[base, base + 49]` so a
+    /// `waitingReview` run strictly outranks any `running` run, which strictly outranks
+    /// any ended run, regardless of tie-breaking order.
+    public static let waitingReviewBaseScore: Double = 100
+    public static let runningBaseScore: Double = 50
+    public static let endedBaseScore: Double = 0
+    public static let maxTierBonus: Int = 49
+
+    public static func relevanceScore(for stage: RunActivityStage, priorityRank: Int = 0) -> Double {
+        let bonus = Double(min(max(0, priorityRank), maxTierBonus))
+        switch stage {
+        case .waitingReview:
+            return waitingReviewBaseScore + bonus
+        case .running:
+            return runningBaseScore + bonus
+        case .completed, .approved, .changesRequested, .rejected:
+            return endedBaseScore
+        }
+    }
+
+    /// Computes deterministic per-run relevance scores for a list of snapshots ordered
+    /// newest-first (as returned by `ChatStore.runActivitySnapshots`).
+    ///
+    /// - Any `.waitingReview` snapshot scores in `[100, 149]`, strictly above every
+    ///   `.running` snapshot (`[50, 99]`), so a secondary running task never steals focus
+    ///   from a review gate awaiting user action.
+    /// - Within the same stage, newer snapshots receive a slightly higher rank so ordering
+    ///   between two concurrent runs in the same stage is deterministic.
+    public static func relevanceScores(for snapshots: [RunActivitySnapshot]) -> [String: Double] {
+        var scores: [String: Double] = [:]
+        let total = snapshots.count
+        for (index, snapshot) in snapshots.enumerated() {
+            // Earlier index = newer snapshot = higher rank within its stage tier.
+            let recencyRank = max(0, total - 1 - index)
+            scores[snapshot.id] = relevanceScore(for: snapshot.stage, priorityRank: recencyRank)
+        }
+        return scores
+    }
+
+    /// Whether a snapshot should start a new Live Activity.
+    /// Both `.running` and newly-arrived `.waitingReview` runs qualify (protecting runs
+    /// that reached review while the app was briefly backgrounded), while pre-existing
+    /// baseline runs and already-tracked runs are skipped.
+    public static func shouldStartActivity(
+        for snapshot: RunActivitySnapshot,
+        baselineKeys: Set<String>,
+        trackedKeys: Set<String>
+    ) -> Bool {
+        guard !baselineKeys.contains(snapshot.id), !trackedKeys.contains(snapshot.id) else {
+            return false
+        }
+        switch snapshot.phase {
+        case .running, .waitingReview:
+            return true
+        case .finished:
+            return false
+        }
+    }
+
+    /// When another active or waiting-review activity remains tracked, dismiss the finished
+    /// activity immediately so it cannot stack on top of and obscure the remaining run.
+    public static func dismissalStrategy(
+        remainingActiveCount: Int,
+        defaultDelay: TimeInterval = 120
+    ) -> DismissalStrategy {
+        remainingActiveCount == 0 ? .afterDelay(defaultDelay) : .immediate
     }
 }

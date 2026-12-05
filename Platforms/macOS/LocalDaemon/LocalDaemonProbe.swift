@@ -1,6 +1,7 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import MulticaCore
 
 public protocol LocalDaemonProbing: Sendable {
     /// Reads the current daemon state. Never changes anything on the machine.
@@ -21,9 +22,12 @@ public struct SystemLocalDaemonProbe: LocalDaemonProbing {
     }
 
     public func probe() async -> LocalDaemonSnapshot {
+        let diagnostics = LocalDaemonDiagnostics.probe(paths: environment.paths)
         var instances: [LocalDaemonInstance] = []
-        for (profile, directory) in stateDirectories() {
-            instances.append(await instance(profile: profile, directory: directory))
+        if diagnostics.configDirectoryExists {
+            for (profile, directory) in stateDirectories() {
+                instances.append(await instance(profile: profile, directory: directory))
+            }
         }
 
         instances.sort { lhs, rhs in
@@ -35,7 +39,8 @@ public struct SystemLocalDaemonProbe: LocalDaemonProbing {
 
         return LocalDaemonSnapshot(
             instances: instances,
-            cliPath: environment.cliCandidates.first { FileManager.default.isExecutableFile(atPath: $0) },
+            cliPath: diagnostics.cliPath,
+            diagnostics: diagnostics,
             checkedAt: Date()
         )
     }

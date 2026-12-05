@@ -86,6 +86,19 @@ private struct AgentReplyBubble: View {
     let createdAt: Date
     let avatarSymbol: String
 
+    @State private var isVisibleInViewport = true
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var shouldAnimate: Bool {
+        ViewportVisibility.shouldAnimate(
+            isActive: isStreaming,
+            isVisibleInViewport: isVisibleInViewport,
+            isSceneActive: scenePhase == .active,
+            reduceMotion: reduceMotion
+        )
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
             AgentAvatarView(symbol: avatarSymbol, size: 26)
@@ -98,8 +111,7 @@ private struct AgentReplyBubble: View {
                         .foregroundStyle(.secondary)
 
                     if isStreaming {
-                        StreamingBadge()
-                            .transition(.opacity)
+                        StreamingBadge(isAnimating: shouldAnimate)
                     }
 
                     Text(MessageTimestampFormatter.string(for: createdAt))
@@ -107,27 +119,33 @@ private struct AgentReplyBubble: View {
                         .foregroundStyle(.tertiary)
                 }
 
-                MarkdownMessageBody(markdown: markdown, isStreaming: isStreaming)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14)
-                            .strokeBorder(Color.accentColor.opacity(isStreaming ? 0.45 : 0), lineWidth: 1)
-                    )
+                MarkdownMessageBody(
+                    markdown: markdown,
+                    isStreaming: isStreaming,
+                    isAnimatingCaret: shouldAnimate
+                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(Color.accentColor.opacity(isStreaming ? 0.45 : 0), lineWidth: 1)
+                )
             }
 
             Spacer(minLength: 32)
         }
-        .animation(.easeInOut(duration: 0.2), value: isStreaming)
+        .trackScrollViewportVisibility(when: isStreaming, isVisible: $isVisibleInViewport)
     }
 }
 
 private struct StreamingBadge: View {
+    let isAnimating: Bool
+
     var body: some View {
         HStack(spacing: 3) {
             Image(systemName: "ellipsis")
-                .symbolEffect(.variableColor.iterative, options: .repeating)
+                .symbolEffect(.variableColor.iterative, options: .repeating, isActive: isAnimating)
             Text("正在输入")
         }
         .font(.caption2)
@@ -144,6 +162,7 @@ private struct StreamingBadge: View {
 private struct MarkdownMessageBody: View {
     let markdown: String
     let isStreaming: Bool
+    let isAnimatingCaret: Bool
 
     var body: some View {
         let segments = MarkdownSegment.parse(markdown)
@@ -152,14 +171,14 @@ private struct MarkdownMessageBody: View {
                 let isLast = index == segments.count - 1
                 switch segment {
                 case .prose(let text):
-                    ProseText(source: text, showsCaret: isStreaming && isLast)
+                    ProseText(source: text, showsCaret: isStreaming && isLast, isAnimatingCaret: isAnimatingCaret)
                 case .code(let code):
                     CodeBlockText(code: code)
                 }
             }
 
             if isStreaming, case .code = segments.last {
-                ProseText(source: "", showsCaret: true)
+                ProseText(source: "", showsCaret: true, isAnimatingCaret: isAnimatingCaret)
             }
         }
     }
@@ -168,11 +187,12 @@ private struct MarkdownMessageBody: View {
 private struct ProseText: View {
     let source: String
     let showsCaret: Bool
+    let isAnimatingCaret: Bool
 
     var body: some View {
         if showsCaret {
-            TimelineView(.periodic(from: .now, by: 0.5)) { context in
-                let isVisible = Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
+            TimelineView(.animation(minimumInterval: 0.5, paused: !isAnimatingCaret)) { context in
+                let isVisible = !isAnimatingCaret || Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
                 Text(attributed(caretVisible: isVisible))
                     .font(.body)
                     .textSelection(.enabled)

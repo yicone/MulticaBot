@@ -83,10 +83,18 @@ public final class ChatStore {
     }
 
     public func isThreadRunning(_ threadId: String) -> Bool {
-        if activeStreamingThreadIds.contains(threadId) {
+        if activeStreamingThreadIds.contains(threadId) || activeRunId(for: threadId) != nil {
             return true
         }
-        return threads.first(where: { $0.id == threadId })?.hasRunningAgent ?? false
+        guard let thread = threads.first(where: { $0.id == threadId }) else {
+            return false
+        }
+        // A Squad shares participants with their 1:1 threads; only runs/streams belonging to
+        // this thread itself should route new prompts into steering.
+        if thread.isGroup {
+            return false
+        }
+        return thread.hasRunningAgent
     }
 
     public func activeRunId(for threadId: String) -> String? {
@@ -451,38 +459,17 @@ public final class ChatStore {
             let logLine,
             let isCompleted
         ):
-            var list = messagesByThread[threadId] ?? []
-            let matchedIndex = Self.runStatusIndex(in: list, messageId: messageId, runId: runId)
-
-            if let index = matchedIndex,
-               case .liveRunStatus(_, _, _, var existingLogs, _) = list[index].content {
-                if let logLine, !logLine.isEmpty {
-                    existingLogs.append(logLine)
-                }
-                list[index].content = .liveRunStatus(
-                    runId: runId,
-                    currentStep: currentStep,
-                    elapsedSeconds: elapsedSeconds,
-                    logs: existingLogs,
-                    isCompleted: isCompleted
-                )
-            } else {
-                let logs = logLine.flatMap { $0.isEmpty ? nil : [$0] } ?? []
-                list.append(
-                    ChatMessageItem.liveRunStatus(
-                        id: messageId,
-                        senderAgentId: senderAgentId,
-                        senderName: senderName ?? resolveAgentName(senderAgentId, in: threadId),
-                        runId: runId,
-                        currentStep: currentStep,
-                        elapsedSeconds: elapsedSeconds,
-                        logs: logs,
-                        isCompleted: isCompleted
-                    )
-                )
-            }
-            messagesByThread[threadId] = list
-            touchThreadActivity(threadId)
+            applyRunStatusUpdate(
+                threadId: threadId,
+                messageId: messageId,
+                senderAgentId: senderAgentId,
+                senderName: senderName,
+                runId: runId,
+                currentStep: currentStep,
+                elapsedSeconds: elapsedSeconds,
+                logLine: logLine,
+                isCompleted: isCompleted
+            )
 
         case .reviewGateOpened(
             let threadId,
@@ -700,7 +687,21 @@ public final class ChatStore {
         case .upsertMessage(let message):
             var list = messagesByThread[threadId] ?? []
             if let index = list.firstIndex(where: { $0.id == message.id }) {
-                list[index] = message
+                if case .liveRunStatus(let existingRunId, let existingStep, let existingElapsed, var existingLogs, true) = list[index].content,
+                   case .liveRunStatus(_, _, let incomingElapsed, let incomingLogs, false) = message.content {
+                    for line in incomingLogs where !existingLogs.contains(line) {
+                        existingLogs.append(line)
+                    }
+                    list[index].content = .liveRunStatus(
+                        runId: existingRunId,
+                        currentStep: existingStep,
+                        elapsedSeconds: max(existingElapsed, incomingElapsed),
+                        logs: existingLogs,
+                        isCompleted: true
+                    )
+                } else {
+                    list[index] = message
+                }
             } else {
                 list.append(message)
             }
@@ -735,40 +736,78 @@ public final class ChatStore {
             let appendLog,
             let isCompleted
         ):
-            var list = messagesByThread[threadId] ?? []
-            let matchedIndex = Self.runStatusIndex(in: list, messageId: messageId, runId: runId)
-
-            if let index = matchedIndex,
-               case .liveRunStatus(_, _, _, var existingLogs, _) = list[index].content {
-                if let appendLog {
-                    existingLogs.append(appendLog)
-                }
-                list[index].content = .liveRunStatus(
-                    runId: runId,
-                    currentStep: currentStep,
-                    elapsedSeconds: elapsedSeconds,
-                    logs: existingLogs,
-                    isCompleted: isCompleted
-                )
-            } else {
-                let logs = appendLog.map { [$0] } ?? []
-                list.append(
-                    ChatMessageItem.liveRunStatus(
-                        id: messageId,
-                        runId: runId,
-                        currentStep: currentStep,
-                        elapsedSeconds: elapsedSeconds,
-                        logs: logs,
-                        isCompleted: isCompleted
-                    )
-                )
-            }
-            messagesByThread[threadId] = list
-            touchThreadActivity(threadId)
+            applyRunStatusUpdate(
+                threadId: threadId,
+                messageId: messageId,
+                senderAgentId: nil,
+                senderName: nil,
+                runId: runId,
+                currentStep: currentStep,
+                elapsedSeconds: elapsedSeconds,
+                logLine: appendLog,
+                isCompleted: isCompleted
+            )
 
         case .agentStatusChanged(let agentId, let status):
             updateParticipantStatus(agentId: agentId, status: status)
         }
+    }
+
+    private func applyRunStatusUpdate(
+        threadId: String,
+        messageId: UUID,
+        senderAgentId: String?,
+        senderName: String?,
+        runId: String,
+        currentStep: String,
+        elapsedSeconds: Int,
+        logLine: String?,
+        isCompleted: Bool
+    ) {
+        var list = messagesByThread[threadId] ?? []
+        let matchedIndex = Self.runStatusIndex(in: list, messageId: messageId, runId: runId)
+
+        if let index = matchedIndex,
+           case .liveRunStatus(
+               _,
+               let existingStep,
+               let existingElapsed,
+               var existingLogs,
+               let existingIsCompleted
+           ) = list[index].content {
+            if let logLine, !logLine.isEmpty {
+                existingLogs.append(logLine)
+            }
+            // Monotonic completion guard: once a run pill settles to completed, late or
+            // out-of-order in-progress updates (such as a late steer ack) keep the pill
+            // completed instead of reopening the spinner forever.
+            let mergedIsCompleted = existingIsCompleted || isCompleted
+            let mergedStep = (existingIsCompleted && !isCompleted) ? existingStep : currentStep
+            let mergedElapsed = max(existingElapsed, elapsedSeconds)
+            list[index].content = .liveRunStatus(
+                runId: runId,
+                currentStep: mergedStep,
+                elapsedSeconds: mergedElapsed,
+                logs: existingLogs,
+                isCompleted: mergedIsCompleted
+            )
+        } else {
+            let logs = logLine.flatMap { $0.isEmpty ? nil : [$0] } ?? []
+            list.append(
+                ChatMessageItem.liveRunStatus(
+                    id: messageId,
+                    senderAgentId: senderAgentId,
+                    senderName: senderName ?? resolveAgentName(senderAgentId, in: threadId),
+                    runId: runId,
+                    currentStep: currentStep,
+                    elapsedSeconds: elapsedSeconds,
+                    logs: logs,
+                    isCompleted: isCompleted
+                )
+            )
+        }
+        messagesByThread[threadId] = list
+        touchThreadActivity(threadId)
     }
 
     /// The run pill a status update belongs to: the message it names, or else the latest
