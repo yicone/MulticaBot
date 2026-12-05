@@ -984,6 +984,10 @@ private struct ChatMessagePostResponse: Decodable, Sendable {
     let message: WireChatMessageDTO?
     let task: WireAgentTaskDTO?
     let taskId: String?
+    let messageId: String?
+    let messageTaskId: String?
+    let messageCreatedAt: Date?
+    let createdAt: Date?
 }
 
 private struct IssueCommentPostBody: Encodable, Sendable {
@@ -1583,11 +1587,23 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             return SendMessageResponse(threadId: threadId)
         }
         if let wrapped = try? decodeObject(ChatMessagePostResponse.self, from: data),
-           (wrapped.message != nil || wrapped.task != nil || wrapped.taskId != nil) {
+           (wrapped.message != nil || wrapped.task != nil || wrapped.taskId != nil || wrapped.messageId != nil) {
+            let resolvedMessage: ChatMessageItem?
+            if let dto = wrapped.message {
+                resolvedMessage = dto.toDomain()
+            } else if let messageId = wrapped.messageId, !messageId.isEmpty {
+                resolvedMessage = ChatMessageItem.userPrompt(
+                    id: MulticaIdentifierNormalizer.uuid(from: messageId),
+                    createdAt: wrapped.messageCreatedAt ?? wrapped.createdAt ?? Date(),
+                    text: content
+                )
+            } else {
+                resolvedMessage = nil
+            }
             return SendMessageResponse(
                 threadId: threadId,
-                message: wrapped.message?.toDomain(),
-                runId: wrapped.task?.id ?? wrapped.taskId,
+                message: resolvedMessage,
+                runId: wrapped.task?.id ?? wrapped.taskId ?? wrapped.messageTaskId,
                 issueId: nil,
                 agentId: wrapped.task?.agentId ?? wrapped.message?.agentId
             )

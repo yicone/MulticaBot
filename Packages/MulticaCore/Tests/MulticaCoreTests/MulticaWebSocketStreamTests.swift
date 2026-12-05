@@ -244,4 +244,122 @@ final class MulticaWebSocketStreamTests: XCTestCase {
             return false
         })
     }
+
+    func testLiveDirectChatStreamingContextRoutingChatDoneContentQuickActionsAndBenignFrames() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-live", workspaceSlug: "sample-org")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_synthetic_ws")
+
+        let conn = ScriptedWebSocketConnection(steps: [
+            .message(.text(#"{"type":"auth_ack"}"#)),
+            .message(.text(#"{"type":"subscriber:added","payload":{}}"#)),
+            .message(.text(#"{"type":"chat:message","payload":{"chat_session_id":"sess-live","message_id":"msg-user-1","role":"user","content":"Reply OK","created_at":"2026-12-05T15:00:00Z","task_id":"task-live-1"}}"#)),
+            .message(.text(#"{"type":"task:queued","payload":{"task_id":"task-live-1","chat_session_id":"sess-live","issue_id":"","agent_id":"ag-live","status":"queued"}}"#)),
+            // Real Multica `task:message` omits `chat_session_id` and `issue_id`!
+            .message(.text(#"{"type":"task:message","payload":{"task_id":"task-live-1","seq":1,"type":"text","content":"OK","created_at":"2026-12-05T15:00:02Z"}}"#)),
+            .message(.text(#"{"type":"task:usage","payload":{"task_id":"task-live-1"}}"#)),
+            .message(.text(#"{"type":"activity:created","payload":{"issue_id":"iss-1"}}"#)),
+            .message(.text(#"{"type":"agent:status","payload":{"agent":{"id":"ag-live","status":"idle"}}}"#)),
+            // Real Multica `chat:done` carries final assistant `content` and `message_id`.
+            .message(.text(#"{"type":"chat:done","payload":{"chat_session_id":"sess-live","task_id":"task-live-1","message_id":"msg-asst-1","content":"OK","created_at":"2026-12-05T15:00:03Z"}}"#)),
+            // Real Multica `chat:quick_actions` uses `quick_actions` array key.
+            .message(.text(#"{"type":"chat:quick_actions","payload":{"chat_session_id":"sess-live","message_id":"msg-asst-1","task_id":"task-live-1","quick_actions":[{"label":"Continue","prompt":"Continue","primary":true},{"label":"Summary","prompt":"Summarize","primary":false}]}}"#)),
+            .holdOpen,
+        ])
+
+        let transport = MockWebSocketTransport(connections: [conn])
+        let apiClient = MulticaAPIClient(authManager: auth)
+        let stream = MulticaWebSocketStream(
+            apiClient: apiClient,
+            transport: transport,
+            reconnectPolicy: SSEReconnectPolicy(initialDelay: 0.01, maxRetries: 0, jitterFactor: 0),
+            keepaliveIntervalSeconds: 0,
+            sleep: { _ in }
+        )
+
+        let consumer = Task<[MulticaSSEEvent], Error> {
+            var collected: [MulticaSSEEvent] = []
+            for try await event in stream.events(for: profile) {
+                collected.append(event)
+                if case .quickActionsUpdated = event {
+                    break
+                }
+            }
+            return collected
+        }
+        let received = try await consumer.value
+
+        // 1. User message ID comes from `message_id` (not random UUID)
+        let expectedUserId = MulticaIdentifierNormalizer.uuid(from: "msg-user-1")
+        XCTAssertTrue(received.contains {
+            if case .messageUpserted(let tid, let msg) = $0,
+               case .userPrompt(let text, _) = msg.content {
+                return tid == "chat:sess-live" && msg.id == expectedUserId && text == "Reply OK"
+            }
+            return false
+        })
+
+        // 2. `task:message` without `chat_session_id` is routed via tracked `task_id` context
+        XCTAssertTrue(received.contains {
+            if case .agentTextDelta(let tid, _, let agentId, _, let delta, true) = $0 {
+                return tid == "chat:sess-live" && agentId == "ag-live" && delta == "OK"
+            }
+            return false
+        })
+
+        // 3. `chat:done` upserts final assistant message using `message_id` and `content`
+        let expectedAssistantId = MulticaIdentifierNormalizer.uuid(from: "msg-asst-1")
+        XCTAssertTrue(received.contains {
+            if case .messageUpserted(let tid, let msg) = $0,
+               case .agentText(let md, false) = msg.content {
+                return tid == "chat:sess-live" && msg.id == expectedAssistantId && md == "OK"
+            }
+            return false
+        })
+
+        // 4. `chat:quick_actions` parses `quick_actions` key
+        XCTAssertTrue(received.contains {
+            if case .quickActionsUpdated(let tid, let actions) = $0 {
+                return tid == "chat:sess-live" && actions.count == 2 && actions[0].label == "Continue" && actions[0].primary
+            }
+            return false
+        })
+
+        // 5. Nested `agent:status` decodes directly and benign frames produce zero `.unknown`
+        XCTAssertTrue(received.contains(.agentStatusUpdated(agentId: "ag-live", status: .idle, threadId: nil)))
+        XCTAssertFalse(received.contains { if case .unknown = $0 { return true }; return false })
+    }
+
+    func testKeepaliveLoopSendsJSONPingFramesSafelyWithoutCrashing() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-ka", workspaceSlug: "acme")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_ka")
+
+        let conn = ScriptedWebSocketConnection(steps: [
+            .message(.text(#"{"type":"auth_ack"}"#)),
+            .holdOpen,
+        ])
+        let transport = MockWebSocketTransport(connections: [conn])
+        let apiClient = MulticaAPIClient(authManager: auth)
+        let stream = MulticaWebSocketStream(
+            apiClient: apiClient,
+            transport: transport,
+            reconnectPolicy: SSEReconnectPolicy(initialDelay: 0.01, maxRetries: 0, jitterFactor: 0),
+            keepaliveIntervalSeconds: 0.02
+        )
+
+        let task = Task {
+            for try await _ in stream.events(for: profile) {}
+        }
+        try await Task.sleep(nanoseconds: 90_000_000)
+        task.cancel()
+        _ = await task.result
+
+        let sent = await conn.recordedSentMessages()
+        let pingCount = sent.filter { msg in
+            if case .text(let t) = msg { return t == #"{"type":"ping"}"# }
+            return false
+        }.count
+        XCTAssertGreaterThanOrEqual(pingCount, 2)
+    }
 }

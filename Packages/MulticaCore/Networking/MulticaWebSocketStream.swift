@@ -100,9 +100,39 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         return .other
     }
 
+    public struct TaskStreamContext: Sendable, Equatable {
+        public let threadId: String
+        public let agentId: String?
+
+        public init(threadId: String, agentId: String? = nil) {
+            self.threadId = threadId
+            self.agentId = agentId
+        }
+    }
+
+    /// Extracts `(taskId, TaskStreamContext)` from lifecycle or chat frames so subsequent
+    /// `task:message` frames (which carry `task_id` without `chat_session_id`/`issue_id`)
+    /// can be routed to the exact thread.
+    public static func extractTaskContext(from text: String) -> (taskId: String, context: TaskStreamContext)? {
+        let rawData = Data(text.utf8)
+        guard let envelope = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+              let payload = envelope["payload"] as? [String: Any],
+              let taskId = stringValue(payload["task_id"]),
+              let threadId = resolveThreadId(from: payload) else {
+            return nil
+        }
+        let actorId = envelope["actor_id"] as? String
+        let actorType = envelope["actor_type"] as? String
+        let agentId = stringValue(payload["agent_id"]) ?? (actorType == "agent" ? actorId : nil)
+        return (taskId, TaskStreamContext(threadId: threadId, agentId: agentId))
+    }
+
     /// Decodes a real Multica WebSocket envelope `{"type":"domain:action","payload":{...}}`
     /// into one or more `MulticaSSEEvent` items for store consumption.
-    public static func decodeEvents(from text: String) -> [MulticaSSEEvent] {
+    public static func decodeEvents(
+        from text: String,
+        taskContext: [String: TaskStreamContext] = [:]
+    ) -> [MulticaSSEEvent] {
         let rawData = Data(text.utf8)
         guard let envelope = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
             return [.unknown(event: "invalid_json", data: text, id: nil)]
@@ -124,8 +154,11 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         case "pong", "ping", "auth_ack", "subscribe_ack", "unsubscribe_ack":
             return [.heartbeat]
 
+        case "task:usage", "activity:created", "subscriber:added", "subscriber:removed":
+            return []
+
         case "task:message":
-            return decodeTaskMessage(payload: payload, actorId: actorId)
+            return decodeTaskMessage(payload: payload, actorId: actorId, taskContext: taskContext)
 
         case "task:queued", "task:coalesced", "task:dispatch", "task:running",
              "task:waiting_local_directory", "task:progress",
@@ -141,8 +174,27 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             }
             let threadId = ChatThread.directChatThreadId(sessionId: sessionId)
             let taskId = stringValue(payload["task_id"])
-            var events: [MulticaSSEEvent] = [.chatTurnFinished(threadId: threadId, taskId: taskId)]
-            if let agentId = stringValue(payload["agent_id"]) ?? (actorType == "agent" ? actorId : nil) {
+            let resolvedAgentId = stringValue(payload["agent_id"])
+                ?? taskId.flatMap { taskContext[$0]?.agentId }
+                ?? (actorType == "agent" ? actorId : nil)
+            var events: [MulticaSSEEvent] = []
+            if let finalContent = stringValue(payload["content"]) {
+                let msgIdRaw = stringValue(payload["message_id"] ?? payload["id"])
+                    ?? taskId.map { "chat-done-\($0)" }
+                    ?? UUID().uuidString
+                let createdAt = stringValue(payload["created_at"]).flatMap(MulticaJSONCoding.parseISO8601) ?? Date()
+                let assistantMessage = ChatMessageItem.agentText(
+                    id: MulticaIdentifierNormalizer.uuid(from: msgIdRaw),
+                    createdAt: createdAt,
+                    senderAgentId: resolvedAgentId,
+                    senderName: stringValue(payload["sender_name"]),
+                    markdown: finalContent,
+                    isStreaming: false
+                )
+                events.append(.messageUpserted(threadId: threadId, message: assistantMessage))
+            }
+            events.append(.chatTurnFinished(threadId: threadId, taskId: taskId))
+            if let agentId = resolvedAgentId {
                 events.append(.agentStatusUpdated(agentId: agentId, status: .idle, threadId: threadId))
             }
             return events
@@ -167,8 +219,9 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             return [.syncRefreshRequested(reason: eventType)]
 
         case "agent:status":
-            if let agentId = stringValue(payload["agent_id"] ?? payload["id"]),
-               let statusRaw = stringValue(payload["status"]) {
+            let agentDict = (payload["agent"] as? [String: Any]) ?? payload
+            if let agentId = stringValue(agentDict["agent_id"] ?? agentDict["id"] ?? payload["agent_id"] ?? payload["id"]),
+               let statusRaw = stringValue(agentDict["status"] ?? payload["status"]) {
                 return [
                     .agentStatusUpdated(
                         agentId: agentId,
@@ -219,15 +272,20 @@ public enum MulticaWebSocketEventDecoder: Sendable {
 
     // MARK: - Event-Specific Decoders
 
-    private static func decodeTaskMessage(payload: [String: Any], actorId: String?) -> [MulticaSSEEvent] {
-        guard let threadId = resolveThreadId(from: payload) else {
+    private static func decodeTaskMessage(
+        payload: [String: Any],
+        actorId: String?,
+        taskContext: [String: TaskStreamContext] = [:]
+    ) -> [MulticaSSEEvent] {
+        let taskId = stringValue(payload["task_id"]) ?? "task-unknown"
+        let mappedContext = taskContext[taskId]
+        guard let threadId = resolveThreadId(from: payload) ?? mappedContext?.threadId else {
             return []
         }
-        let taskId = stringValue(payload["task_id"]) ?? "task-unknown"
         let messageType = (stringValue(payload["type"]) ?? "text").lowercased()
         let content = stringValue(payload["content"]) ?? ""
         let tool = stringValue(payload["tool"])
-        let senderAgentId = stringValue(payload["agent_id"]) ?? actorId
+        let senderAgentId = stringValue(payload["agent_id"]) ?? mappedContext?.agentId ?? actorId
 
         switch messageType {
         case "text":
@@ -418,7 +476,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             return []
         }
         let threadId = ChatThread.directChatThreadId(sessionId: sessionId)
-        let rawId = stringValue(messageDict["id"]) ?? UUID().uuidString
+        let rawId = stringValue(messageDict["id"] ?? messageDict["message_id"] ?? payload["message_id"]) ?? UUID().uuidString
         let role = (stringValue(messageDict["role"]) ?? "assistant").lowercased()
         let content = stringValue(messageDict["content"]) ?? ""
         let createdAt = stringValue(messageDict["created_at"]).flatMap(MulticaJSONCoding.parseISO8601) ?? Date()
@@ -449,7 +507,9 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         guard let sessionId = stringValue(payload["session_id"] ?? payload["chat_session_id"]) else {
             return []
         }
-        let rawActions = (payload["actions"] as? [[String: Any]]) ?? []
+        let rawActions = (payload["quick_actions"] as? [[String: Any]])
+            ?? (payload["actions"] as? [[String: Any]])
+            ?? []
         let actions: [ChatQuickAction] = rawActions.compactMap { dict in
             guard let label = stringValue(dict["label"]),
                   let prompt = stringValue(dict["prompt"]),
@@ -683,7 +743,7 @@ public final class MulticaWebSocketStream: SSEEventStreaming, Sendable {
 
     private let transport: any WebSocketTransporting
     private let requestBuilder: RequestAndTokenBuilder
-    private let sleep: SleepClosure
+    private let sleep: SleepClosure?
 
     public init(
         apiClient: MulticaAPIClient,
@@ -697,7 +757,7 @@ public final class MulticaWebSocketStream: SSEEventStreaming, Sendable {
         ),
         authTimeoutSeconds: TimeInterval = 10.0,
         keepaliveIntervalSeconds: TimeInterval = 45.0,
-        sleep: @escaping SleepClosure = { try await Task.sleep(nanoseconds: $0) }
+        sleep: SleepClosure? = nil
     ) {
         self.transport = transport
         self.reconnectPolicy = reconnectPolicy
@@ -722,7 +782,7 @@ public final class MulticaWebSocketStream: SSEEventStreaming, Sendable {
         ),
         authTimeoutSeconds: TimeInterval = 10.0,
         keepaliveIntervalSeconds: TimeInterval = 45.0,
-        sleep: @escaping SleepClosure = { try await Task.sleep(nanoseconds: $0) }
+        sleep: SleepClosure? = nil
     ) {
         let client = MulticaAPIClient(authManager: authManager, configuration: configuration)
         self.transport = transport
@@ -747,7 +807,7 @@ public final class MulticaWebSocketStream: SSEEventStreaming, Sendable {
         ),
         authTimeoutSeconds: TimeInterval = 10.0,
         keepaliveIntervalSeconds: TimeInterval = 45.0,
-        sleep: @escaping SleepClosure = { try await Task.sleep(nanoseconds: $0) }
+        sleep: SleepClosure? = nil
     ) {
         self.requestBuilder = requestBuilder
         self.transport = transport
@@ -832,24 +892,30 @@ public final class MulticaWebSocketStream: SSEEventStreaming, Sendable {
                         if fatalError == nil && disconnectReason == nil {
                             if keepaliveInterval > 0 {
                                 keepaliveTask = Task {
-                                    let nanos = UInt64(keepaliveInterval * 1_000_000_000)
-                                    while !Task.isCancelled {
-                                        do {
-                                            try await sleep(nanos)
-                                        } catch {
-                                            break
-                                        }
-                                        if Task.isCancelled { break }
-                                        try? await socket.send(.text(#"{"type":"ping"}"#))
-                                    }
+                                    await Self.runKeepaliveLoop(
+                                        socket: socket,
+                                        intervalSeconds: keepaliveInterval,
+                                        sleep: sleep
+                                    )
                                 }
                             }
 
+                            var taskContextById: [String: MulticaWebSocketEventDecoder.TaskStreamContext] = [:]
                             while !Task.isCancelled {
                                 let incoming = try await socket.receive()
                                 let text = Self.extractText(from: incoming)
                                 guard !text.isEmpty else { continue }
-                                let decoded = MulticaWebSocketEventDecoder.decodeEvents(from: text)
+                                if let extracted = MulticaWebSocketEventDecoder.extractTaskContext(from: text) {
+                                    taskContextById[extracted.taskId] = extracted.context
+                                    if taskContextById.count > 256 {
+                                        taskContextById.removeAll(keepingCapacity: true)
+                                        taskContextById[extracted.taskId] = extracted.context
+                                    }
+                                }
+                                let decoded = MulticaWebSocketEventDecoder.decodeEvents(
+                                    from: text,
+                                    taskContext: taskContextById
+                                )
                                 for event in decoded {
                                     continuation.yield(event)
                                 }
@@ -898,7 +964,11 @@ public final class MulticaWebSocketStream: SSEEventStreaming, Sendable {
                     if delay > 0 {
                         let nanos = UInt64(delay * 1_000_000_000)
                         do {
-                            try await sleep(nanos)
+                            if let sleep {
+                                try await sleep(nanos)
+                            } else {
+                                try await Task.sleep(nanoseconds: nanos)
+                            }
                         } catch {
                             continuation.finish()
                             return
@@ -935,6 +1005,31 @@ public final class MulticaWebSocketStream: SSEEventStreaming, Sendable {
         switch message {
         case .text(let s): return s
         case .data(let d): return String(decoding: d, as: UTF8.self)
+        }
+    }
+
+    private static func runKeepaliveLoop(
+        socket: any WebSocketConnecting,
+        intervalSeconds: TimeInterval,
+        sleep: SleepClosure?
+    ) async {
+        let nanos = UInt64(intervalSeconds * 1_000_000_000)
+        while !Task.isCancelled {
+            do {
+                if let sleep {
+                    try await sleep(nanos)
+                } else {
+                    try await Task.sleep(nanoseconds: nanos)
+                }
+            } catch {
+                return
+            }
+            if Task.isCancelled { return }
+            do {
+                try await socket.send(.text(#"{"type":"ping"}"#))
+            } catch {
+                return
+            }
         }
     }
 

@@ -887,5 +887,25 @@ final class MulticaAPIClientTests: XCTestCase {
         } else {
             XCTFail("Expected pullRequestUpdated event")
         }
+
+        // 6. POST /api/chat/sessions/{id}/messages flat response shape (`message_id`, `task_id`, `message_created_at`)
+        await transport.setHandler { request in
+            let url = request.url!
+            let json = """
+            {
+              "message_id": "msg-flat-1",
+              "task_id": "task-flat-1",
+              "message_task_id": "task-flat-1",
+              "queued": true,
+              "supports_queue": true,
+              "created_at": "2026-12-05T15:10:00Z",
+              "message_created_at": "2026-12-05T15:10:00Z"
+            }
+            """
+            return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 201))
+        }
+        let posted = try await client.postMessage(text: "Reply OK", in: "chat:sess-live")
+        XCTAssertEqual(posted.runId, "task-flat-1")
+        XCTAssertEqual(posted.message?.id, MulticaIdentifierNormalizer.uuid(from: "msg-flat-1"))
     }
 }
