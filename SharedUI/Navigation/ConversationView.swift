@@ -37,29 +37,47 @@ struct ConversationView: View {
     }
 
     var body: some View {
+        let messages = chatStore.messages(for: thread.id)
+        let isLoadingMessages = chatStore.isLoadingMessages(for: thread.id)
+        let pendingChangeRequest = chatStore.pendingChangeRequest(for: thread.id)
+
         VStack(spacing: 0) {
             ConversationStatusHeader(
                 thread: thread,
                 isRunning: isRunning,
-                hasPendingReview: chatStore.hasPendingReview(in: thread.id)
+                hasPendingReview: chatStore.hasPendingReview(in: thread.id),
+                isSyncingMessages: isLoadingMessages && !messages.isEmpty
             )
 
             Divider()
 
-            MessageListView(
-                thread: thread,
-                messages: chatStore.messages(for: thread.id),
-                chatStore: chatStore,
-                agentStore: agentStore,
-                router: router
-            )
+            ZStack {
+                if isLoadingMessages && messages.isEmpty {
+                    ConversationLoadingView()
+                } else {
+                    MessageListView(
+                        thread: thread,
+                        messages: messages,
+                        chatStore: chatStore,
+                        agentStore: agentStore,
+                        router: router
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if let errorMessage = chatStore.lastErrorMessage {
                 ConversationErrorBanner(message: errorMessage)
             }
 
+            if let pendingChangeRequest {
+                RequestChangesDraftBanner(request: pendingChangeRequest) {
+                    chatStore.cancelRequestChanges(in: thread.id, clearDraft: true)
+                }
+            }
+
             let quickActions = chatStore.quickActions(for: thread.id)
-            if !quickActions.isEmpty {
+            if !quickActions.isEmpty && pendingChangeRequest == nil {
                 QuickActionsBar(actions: quickActions) { action in
                     Task {
                         await chatStore.sendPrompt(action.prompt, in: thread.id)
@@ -75,6 +93,10 @@ struct ConversationView: View {
                     set: { chatStore.setComposerDraft($0, for: thread.id) }
                 ),
                 isAgentRunning: isRunning,
+                isChangeRequestMode: pendingChangeRequest != nil,
+                customPlaceholder: pendingChangeRequest != nil
+                    ? "输入具体修改意见，发送后将提交 Request Changes 并将 Issue 退回 In Progress..."
+                    : nil,
                 agentName: thread.title,
                 mentionCandidates: mentionCandidates,
                 focusRequested: router.composerFocusBinding(for: thread.id),
@@ -82,8 +104,16 @@ struct ConversationView: View {
             ) { attachments in
                 let draft = chatStore.composerDraft(for: thread.id)
                 Task {
-                    // `sendPrompt` steers the active run when the thread is running.
-                    await chatStore.sendPrompt(draft, attachments: attachments, in: thread.id)
+                    if chatStore.pendingChangeRequest(for: thread.id) != nil {
+                        _ = await chatStore.submitPendingChangeRequest(
+                            feedback: draft,
+                            attachments: attachments,
+                            in: thread.id
+                        )
+                    } else {
+                        // `sendPrompt` steers the active run when the thread is running.
+                        await chatStore.sendPrompt(draft, attachments: attachments, in: thread.id)
+                    }
                 }
             }
         }
@@ -91,9 +121,10 @@ struct ConversationView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .onAppear {
-            // Marks the visible thread read, including the one auto-selected at load.
+        .task(id: thread.id) {
+            // Marks the visible thread read and refreshes messages without flashing cached content.
             chatStore.selectThread(thread.id)
+            await chatStore.loadMessages(for: thread.id)
         }
         .toolbar {
             if chatStore.mode == .mock {
@@ -118,6 +149,7 @@ private struct ConversationStatusHeader: View {
     let thread: ChatThread
     let isRunning: Bool
     let hasPendingReview: Bool
+    let isSyncingMessages: Bool
 
     private var status: AgentStatus {
         if isRunning { return .running }
@@ -150,7 +182,20 @@ private struct ConversationStatusHeader: View {
 
             Spacer(minLength: 8)
 
-            if let issueId = thread.activeIssueId {
+            if isSyncingMessages {
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("同步中")
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+                .transition(.opacity)
+            }
+
+            if let issueId = thread.issueIdentifier ?? thread.activeIssueId {
                 Label(issueId, systemImage: "number")
                     .foregroundStyle(.secondary)
                     .fixedSize()
@@ -159,6 +204,81 @@ private struct ConversationStatusHeader: View {
         .font(.caption)
         .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
         .padding(.vertical, 6)
+    }
+}
+
+private struct ConversationLoadingView: View {
+    var body: some View {
+        VStack(spacing: 16) {
+            Spacer()
+
+            VStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.regular)
+                Text("正在加载对话记录…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Spacer(minLength: 80)
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color.accentColor.opacity(0.14))
+                        .frame(width: 190, height: 34)
+                }
+                HStack(alignment: .top, spacing: 8) {
+                    Circle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: 24, height: 24)
+                    VStack(alignment: .leading, spacing: 6) {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.primary.opacity(0.08))
+                            .frame(width: 240, height: 12)
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.primary.opacity(0.06))
+                            .frame(width: 180, height: 12)
+                    }
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 36)
+            .redacted(reason: .placeholder)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct RequestChangesDraftBanner: View {
+    let request: PendingChangeRequest
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.uturn.backward.circle.fill")
+                .foregroundStyle(.orange)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("正在提交 Request Changes 意见")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                Text(request.title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Button("取消", action: onCancel)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+        }
+        .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.09))
     }
 }
 
@@ -403,12 +523,18 @@ struct ChatMessageRow: View {
                 issueId: issueId,
                 prompt: prompt,
                 options: options,
-                selectedOption: selectedOption
-            ) { option in
-                Task {
-                    await chatStore.selectBlockerOption(option, messageId: item.id, in: thread.id)
+                selectedOption: selectedOption,
+                onSelectOption: { option in
+                    Task {
+                        await chatStore.selectBlockerOption(option, messageId: item.id, in: thread.id)
+                    }
+                },
+                onReplyAndResume: { reply in
+                    Task {
+                        _ = await chatStore.replyAndResumeBlocker(reply, messageId: item.id, in: thread.id)
+                    }
                 }
-            }
+            )
         }
     }
 
@@ -440,12 +566,10 @@ struct ChatMessageRow: View {
         router.presentDiff(context)
     }
 
-    /// `ChatStore.requestChanges` prefills `@Agent 修改意见: ` and marks the gate; the shell
-    /// then opens the thread and focuses its composer.
+    /// Enters explicit `Request Changes` composer draft mode without auto-sending a default
+    /// message, then opens the thread and focuses its composer.
     private func requestChanges() {
-        Task {
-            await chatStore.requestChanges(messageId: item.id, in: thread.id)
-        }
+        chatStore.beginRequestChanges(messageId: item.id, in: thread.id)
         router.openThread(thread.id, in: chatStore, focusComposer: true)
     }
 }

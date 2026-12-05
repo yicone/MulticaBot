@@ -35,6 +35,8 @@ public struct OmniComposerView: View {
 
     @Binding private var text: String
     private let isAgentRunning: Bool
+    private let isChangeRequestMode: Bool
+    private let customPlaceholder: String?
     private let agentName: String?
     private let mentionCandidates: [MentionSuggestion]
     @Binding private var focusRequested: Bool
@@ -52,6 +54,8 @@ public struct OmniComposerView: View {
     public init(
         text: Binding<String>,
         isAgentRunning: Bool = false,
+        isChangeRequestMode: Bool = false,
+        customPlaceholder: String? = nil,
         agentName: String? = nil,
         mentionCandidates: [MentionSuggestion] = [],
         focusRequested: Binding<Bool> = .constant(false),
@@ -61,6 +65,8 @@ public struct OmniComposerView: View {
     ) {
         self._text = text
         self.isAgentRunning = isAgentRunning
+        self.isChangeRequestMode = isChangeRequestMode
+        self.customPlaceholder = customPlaceholder
         self.agentName = agentName
         self.mentionCandidates = mentionCandidates
         self._focusRequested = focusRequested
@@ -70,13 +76,19 @@ public struct OmniComposerView: View {
     }
 
     private var placeholder: String {
-        isAgentRunning
+        if let customPlaceholder, !customPlaceholder.isEmpty {
+            return customPlaceholder
+        }
+        return isAgentRunning
             ? Self.runningPlaceholder
             : "给 \(agentName ?? "Agent") 发消息，输入 @ 提及 Agent / Skill..."
     }
 
     private var canSend: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        if isChangeRequestMode {
+            return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
     private var activeToken: String? {
@@ -113,12 +125,17 @@ public struct OmniComposerView: View {
                 ComposerTextInput(
                     text: $text,
                     placeholder: placeholder,
-                    isSteering: isAgentRunning,
+                    isHighlighted: isAgentRunning || isChangeRequestMode,
                     isFocused: $isFocused,
                     onKeyPress: handleKeyPress
                 )
 
-                ComposerSendButton(isSteering: isAgentRunning, isEnabled: canSend, action: send)
+                ComposerSendButton(
+                    isSteering: isAgentRunning && !isChangeRequestMode,
+                    isChangeRequestMode: isChangeRequestMode,
+                    isEnabled: canSend,
+                    action: send
+                )
             }
 
             #if os(macOS)
@@ -243,7 +260,7 @@ public struct OmniComposerView: View {
 private struct ComposerTextInput: View {
     @Binding var text: String
     let placeholder: String
-    let isSteering: Bool
+    let isHighlighted: Bool
     var isFocused: FocusState<Bool>.Binding
     let onKeyPress: (KeyPress) -> KeyPress.Result
 
@@ -262,7 +279,7 @@ private struct ComposerTextInput: View {
     }
 
     private var borderColor: Color {
-        if isSteering { return .orange.opacity(0.55) }
+        if isHighlighted { return .orange.opacity(0.60) }
         return isFocused.wrappedValue ? Color.accentColor.opacity(0.45) : .clear
     }
 
@@ -349,17 +366,37 @@ private struct ComposerAccessoryButtons: View {
 
 private struct ComposerSendButton: View {
     let isSteering: Bool
+    let isChangeRequestMode: Bool
     let isEnabled: Bool
     let action: () -> Void
 
+    private var iconName: String {
+        if isChangeRequestMode { return "arrow.uturn.backward" }
+        return isSteering ? "arrow.turn.down.right" : "arrow.up"
+    }
+
+    private var activeTint: Color {
+        (isSteering || isChangeRequestMode) ? Color.orange : Color.accentColor
+    }
+
+    private var helpText: String {
+        if isChangeRequestMode { return "提交修改意见 (⌘↩)" }
+        return isSteering ? "插话纠偏 (⌘↩)" : "发送 (⌘↩)"
+    }
+
+    private var accessibilityText: String {
+        if isChangeRequestMode { return "提交 Request Changes 意见" }
+        return isSteering ? "发送插话" : "发送消息"
+    }
+
     var body: some View {
         Button(action: action) {
-            Image(systemName: isSteering ? "arrow.turn.down.right" : "arrow.up")
+            Image(systemName: iconName)
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 28, height: 28)
                 .background(
-                    isEnabled ? (isSteering ? Color.orange : Color.accentColor) : Color.secondary.opacity(0.4),
+                    isEnabled ? activeTint : Color.secondary.opacity(0.4),
                     in: Circle()
                 )
                 .contentShape(Circle())
@@ -367,8 +404,8 @@ private struct ComposerSendButton: View {
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .keyboardShortcut(.return, modifiers: .command)
-        .help(isSteering ? "插话纠偏 (⌘↩)" : "发送 (⌘↩)")
-        .accessibilityLabel(isSteering ? "发送插话" : "发送消息")
+        .help(helpText)
+        .accessibilityLabel(accessibilityText)
         .padding(.bottom, 4)
     }
 }

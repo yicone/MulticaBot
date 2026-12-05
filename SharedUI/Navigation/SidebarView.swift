@@ -1,21 +1,76 @@
 import SwiftUI
 import MulticaCore
 
-/// Splits threads into the pinned Lead Agent thread, 1:1 Direct Chats, Active/In-Review Issues,
-/// and Squad group chats.
+/// Quick filter tabs at the top of the sidebar so active/in-review Issues are always
+/// reachable even when there are dozens of Direct Chats.
+enum SidebarThreadFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case issues
+    case chats
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .issues: return "Issue"
+        case .chats: return "对话"
+        }
+    }
+}
+
+/// Splits threads into the pinned Lead Agent thread, Active/In-Review/Blocked Issues,
+/// 1:1 Direct Chats, and Squad group chats, with optional text search filtering.
 struct ThreadGroups {
     let lead: ChatThread?
-    let agents: [ChatThread]
     let issues: [ChatThread]
+    let agents: [ChatThread]
     let squads: [ChatThread]
 
-    init(threads: [ChatThread]) {
-        let lead = threads.leadThread
+    var totalCount: Int {
+        (lead == nil ? 0 : 1) + issues.count + agents.count + squads.count
+    }
+
+    var chatCount: Int {
+        (lead == nil ? 0 : 1) + agents.count + squads.count
+    }
+
+    init(
+        threads: [ChatThread],
+        searchText: String = "",
+        isAttentionIssue: (ChatThread) -> Bool = { $0.unreadCount > 0 }
+    ) {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered: [ChatThread]
+        if query.isEmpty {
+            filtered = threads
+        } else {
+            filtered = threads.filter { thread in
+                thread.title.localizedCaseInsensitiveContains(query)
+                    || (thread.issueIdentifier?.localizedCaseInsensitiveContains(query) ?? false)
+                    || (thread.activeIssueId?.localizedCaseInsensitiveContains(query) ?? false)
+                    || thread.participants.contains { agent in
+                        agent.name.localizedCaseInsensitiveContains(query)
+                            || agent.role.localizedCaseInsensitiveContains(query)
+                    }
+            }
+        }
+
+        let lead = query.isEmpty ? filtered.leadThread : nil
 
         self.lead = lead
-        self.agents = threads.filter { !$0.isGroup && $0.kind != .issue && $0.id != lead?.id }
-        self.issues = threads.filter { $0.kind == .issue }
-        self.squads = threads.filter(\.isGroup)
+        self.issues = filtered
+            .filter { $0.kind == .issue }
+            .sorted { lhs, rhs in
+                let lhsAttention = isAttentionIssue(lhs)
+                let rhsAttention = isAttentionIssue(rhs)
+                if lhsAttention != rhsAttention {
+                    return lhsAttention
+                }
+                return lhs.lastActivityAt > rhs.lastActivityAt
+            }
+        self.agents = filtered.filter { !$0.isGroup && $0.kind != .issue && $0.id != lead?.id }
+        self.squads = filtered.filter(\.isGroup)
     }
 }
 
@@ -42,12 +97,19 @@ public struct WorkspaceSwitcherModel {
 }
 
 /// Sidebar for the macOS split shell and regular-width iOS (SPEC.md §4.1):
-/// workspace switcher, pinned Lead Agent, agent threads, Squad chats, local runtime footer.
+/// fixed top Workspace switcher + quick filter + search, cleanly clipped scrolling thread list
+/// with Issues prioritized above Direct Chats, and fixed bottom local daemon/runtime footer.
 struct SidebarView: View {
     let chatStore: ChatStore
     let runtimeStore: RuntimeStore
     let workspace: WorkspaceSwitcherModel
     let localRuntimeId: String?
+
+    @State private var filter: SidebarThreadFilter = .all
+    @State private var searchText: String = ""
+    @State private var isIssuesExpanded: Bool = true
+    @State private var isAgentsExpanded: Bool = true
+    @State private var isSquadsExpanded: Bool = true
 
     private var selection: Binding<String?> {
         Binding(
@@ -60,51 +122,58 @@ struct SidebarView: View {
         )
     }
 
+    private func needsAttention(_ thread: ChatThread) -> Bool {
+        chatStore.hasPendingReview(in: thread.id) || chatStore.hasOpenBlocker(in: thread.id)
+    }
+
     var body: some View {
-        let groups = ThreadGroups(threads: chatStore.threads)
+        let allGroups = ThreadGroups(threads: chatStore.threads, isAttentionIssue: needsAttention)
+        let visibleGroups = ThreadGroups(
+            threads: chatStore.threads,
+            searchText: searchText,
+            isAttentionIssue: needsAttention
+        )
+        let attentionIssueCount = allGroups.issues.filter(needsAttention).count
+        let showFullLoading = chatStore.isSwitchingWorkspace
+            || (chatStore.isLoadingThreads && chatStore.threads.isEmpty)
 
-        List(selection: selection) {
-            if let lead = groups.lead {
-                Section("总调度") {
-                    row(for: lead, isPinned: true)
-                        .tag(lead.id)
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                WorkspaceSwitcherView(
+                    workspace: workspace,
+                    mode: chatStore.mode,
+                    isSyncing: chatStore.isSwitchingWorkspace || chatStore.isLoadingThreads
+                )
+
+                SidebarFilterBar(
+                    selection: $filter,
+                    totalCount: allGroups.totalCount,
+                    issueCount: allGroups.issues.count,
+                    attentionIssueCount: attentionIssueCount,
+                    chatCount: allGroups.chatCount
+                )
+
+                SidebarSearchField(text: $searchText)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
+            .background(.bar)
+
+            Divider()
+
+            ZStack {
+                if showFullLoading {
+                    SidebarLoadingStateView(
+                        message: chatStore.isSwitchingWorkspace ? "正在切换 Workspace…" : "正在加载会话列表…"
+                    )
+                } else {
+                    sidebarList(groups: visibleGroups, attentionIssueCount: attentionIssueCount)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
 
-            if !groups.agents.isEmpty {
-                Section("Agent 会话") {
-                    ForEach(groups.agents) { thread in
-                        row(for: thread)
-                            .tag(thread.id)
-                    }
-                }
-            }
-
-            if !groups.issues.isEmpty {
-                Section("Issue 任务") {
-                    ForEach(groups.issues) { thread in
-                        row(for: thread)
-                            .tag(thread.id)
-                    }
-                }
-            }
-
-            if !groups.squads.isEmpty {
-                Section("Squad 群聊") {
-                    ForEach(groups.squads) { thread in
-                        row(for: thread)
-                            .tag(thread.id)
-                    }
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            WorkspaceSwitcherView(workspace: workspace, mode: chatStore.mode)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
             #if os(macOS)
             LocalDaemonSidebarFooter(runtimeStore: runtimeStore)
             #else
@@ -113,8 +182,324 @@ struct SidebarView: View {
         }
     }
 
+    @ViewBuilder
+    private func sidebarList(groups: ThreadGroups, attentionIssueCount: Int) -> some View {
+        let isEmptyFiltered: Bool = {
+            switch filter {
+            case .all:
+                return groups.totalCount == 0
+            case .issues:
+                return groups.issues.isEmpty
+            case .chats:
+                return groups.chatCount == 0
+            }
+        }()
+
+        List(selection: selection) {
+            if filter != .issues, let lead = groups.lead {
+                Section("总调度") {
+                    row(for: lead, isPinned: true)
+                        .tag(lead.id)
+                }
+            }
+
+            if filter != .chats, !groups.issues.isEmpty {
+                Section {
+                    if filter == .issues || isIssuesExpanded {
+                        ForEach(groups.issues) { thread in
+                            row(for: thread)
+                                .tag(thread.id)
+                        }
+                    }
+                } header: {
+                    CollapsibleSidebarSectionHeader(
+                        title: "Issue 任务",
+                        count: groups.issues.count,
+                        attentionCount: attentionIssueCount,
+                        isCollapsible: filter == .all,
+                        isExpanded: $isIssuesExpanded
+                    )
+                }
+            }
+
+            if filter != .issues, !groups.agents.isEmpty {
+                Section {
+                    if filter == .chats || isAgentsExpanded {
+                        ForEach(groups.agents) { thread in
+                            row(for: thread)
+                                .tag(thread.id)
+                        }
+                    }
+                } header: {
+                    CollapsibleSidebarSectionHeader(
+                        title: "Agent 会话",
+                        count: groups.agents.count,
+                        attentionCount: 0,
+                        isCollapsible: filter == .all,
+                        isExpanded: $isAgentsExpanded
+                    )
+                }
+            }
+
+            if filter != .issues, !groups.squads.isEmpty {
+                Section {
+                    if filter == .chats || isSquadsExpanded {
+                        ForEach(groups.squads) { thread in
+                            row(for: thread)
+                                .tag(thread.id)
+                        }
+                    }
+                } header: {
+                    CollapsibleSidebarSectionHeader(
+                        title: "Squad 群聊",
+                        count: groups.squads.count,
+                        attentionCount: 0,
+                        isCollapsible: filter == .all,
+                        isExpanded: $isSquadsExpanded
+                    )
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .overlay {
+            if isEmptyFiltered {
+                SidebarEmptyFilterState(
+                    filter: filter,
+                    hasSearchText: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ) {
+                    searchText = ""
+                    filter = .all
+                }
+            }
+        }
+    }
+
     private func row(for thread: ChatThread, isPinned: Bool = false) -> ThreadRowView {
         ThreadRowView(thread: thread, chatStore: chatStore, isPinned: isPinned)
+    }
+}
+
+// MARK: - Filter bar, Search & Section headers
+
+struct SidebarFilterBar: View {
+    @Binding var selection: SidebarThreadFilter
+    let totalCount: Int
+    let issueCount: Int
+    let attentionIssueCount: Int
+    let chatCount: Int
+
+    var body: some View {
+        HStack(spacing: 4) {
+            pill(.all, count: totalCount, highlightBadge: false)
+            pill(.issues, count: issueCount, highlightBadge: attentionIssueCount > 0)
+            pill(.chats, count: chatCount, highlightBadge: false)
+        }
+        .padding(3)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func pill(_ tab: SidebarThreadFilter, count: Int, highlightBadge: Bool) -> some View {
+        let isSelected = selection == tab
+
+        return Button {
+            withAnimation(.snappy(duration: 0.18)) {
+                selection = tab
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(tab.title)
+                    .font(.caption)
+                    .fontWeight(isSelected ? .semibold : .medium)
+                    .lineLimit(1)
+
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.caption2.weight(.semibold))
+                        .monospacedDigit()
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .foregroundStyle(
+                            isSelected
+                                ? Color.white
+                                : (highlightBadge ? Color.orange : Color.secondary)
+                        )
+                        .background(
+                            isSelected
+                                ? Color.white.opacity(0.24)
+                                : (highlightBadge ? Color.orange.opacity(0.16) : Color.primary.opacity(0.08)),
+                            in: Capsule()
+                        )
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .foregroundStyle(isSelected ? Color.white : Color.primary)
+            .background(
+                isSelected ? Color.accentColor : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(tab.title)，\(count) 项")
+    }
+}
+
+struct SidebarSearchField: View {
+    @Binding var text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            TextField("搜索会话、Issue 或 Agent…", text: $text)
+                .textFieldStyle(.plain)
+                .font(.caption)
+
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+    }
+}
+
+struct CollapsibleSidebarSectionHeader: View {
+    let title: String
+    let count: Int
+    let attentionCount: Int
+    let isCollapsible: Bool
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if isCollapsible {
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    headerContent
+                }
+                .buttonStyle(.plain)
+            } else {
+                headerContent
+            }
+        }
+    }
+
+    private var headerContent: some View {
+        HStack(spacing: 5) {
+            if isCollapsible {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 10)
+            }
+
+            Text(title)
+
+            Text("\(count)")
+                .font(.caption2)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+
+            if attentionCount > 0 {
+                Text("\(attentionCount) 待处理")
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+            }
+
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+struct SidebarLoadingStateView: View {
+    let message: String
+
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.top, 16)
+
+            VStack(spacing: 10) {
+                ForEach(0..<5, id: \.self) { index in
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(Color.primary.opacity(0.08))
+                            .frame(width: 28, height: 28)
+                        VStack(alignment: .leading, spacing: 5) {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color.primary.opacity(0.09))
+                                .frame(width: index.isMultiple(of: 2) ? 120 : 96, height: 10)
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color.primary.opacity(0.05))
+                                .frame(width: 150, height: 8)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                }
+            }
+            .redacted(reason: .placeholder)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct SidebarEmptyFilterState: View {
+    let filter: SidebarThreadFilter
+    let hasSearchText: Bool
+    let onReset: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: hasSearchText ? "magnifyingglass" : (filter == .issues ? "doc.text.magnifyingglass" : "bubble.left.and.bubble.right"))
+                .font(.title3)
+                .foregroundStyle(.secondary)
+
+            Text(
+                hasSearchText
+                    ? "未找到匹配的会话"
+                    : (filter == .issues ? "暂无活跃的 Issue 任务" : "暂无会话")
+            )
+            .font(.callout)
+            .foregroundStyle(.secondary)
+
+            if hasSearchText || filter != .all {
+                Button("显示全部", action: onReset)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .padding(20)
     }
 }
 
@@ -124,12 +509,14 @@ struct ThreadRowView: View {
     let thread: ChatThread
     let preview: String
     let hasPendingReview: Bool
+    let hasOpenBlocker: Bool
     var isPinned: Bool = false
 
     init(thread: ChatThread, chatStore: ChatStore, isPinned: Bool = false) {
         self.thread = thread
         self.preview = chatStore.messages(for: thread.id).last?.previewText ?? thread.activeIssueId ?? ""
         self.hasPendingReview = chatStore.hasPendingReview(in: thread.id)
+        self.hasOpenBlocker = chatStore.hasOpenBlocker(in: thread.id)
         self.isPinned = isPinned
     }
 
@@ -174,7 +561,11 @@ struct ThreadRowView: View {
 
             Spacer(minLength: 4)
 
-            ThreadRowBadges(thread: thread, hasPendingReview: hasPendingReview)
+            ThreadRowBadges(
+                thread: thread,
+                hasPendingReview: hasPendingReview,
+                hasOpenBlocker: hasOpenBlocker
+            )
         }
         .padding(.vertical, 2)
     }
@@ -183,6 +574,7 @@ struct ThreadRowView: View {
 private struct ThreadRowBadges: View {
     let thread: ChatThread
     let hasPendingReview: Bool
+    let hasOpenBlocker: Bool
 
     @Environment(\.isOnEmphasizedSelection) private var isOnEmphasizedSelection
 
@@ -193,6 +585,13 @@ private struct ThreadRowBadges: View {
                     .font(.caption)
                     .foregroundStyle(isOnEmphasizedSelection ? Color.white : Color.orange)
                     .accessibilityLabel("待审批")
+            }
+
+            if hasOpenBlocker {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(isOnEmphasizedSelection ? Color.white : Color.orange)
+                    .accessibilityLabel("需要决定")
             }
 
             if thread.unreadCount > 0 {
@@ -253,6 +652,7 @@ extension ChatMessageItem {
 private struct WorkspaceSwitcherView: View {
     let workspace: WorkspaceSwitcherModel
     let mode: MulticaDataSourceMode
+    let isSyncing: Bool
 
     var body: some View {
         Menu {
@@ -287,9 +687,14 @@ private struct WorkspaceSwitcherView: View {
 
                 Spacer(minLength: 4)
 
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                if isSyncing {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
@@ -304,6 +709,9 @@ private struct WorkspaceSwitcherView: View {
     }
 
     private var subtitle: String {
+        if isSyncing {
+            return "正在同步工作区…"
+        }
         let workspaceLabel = workspace.activeProfile?.workspaceDisplayLabel ?? "未配置"
         return "\(workspaceLabel) · \(mode.displayLabel)"
     }
@@ -358,6 +766,7 @@ private struct LocalRuntimeStatusView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
+        .background(.bar)
         .accessibilityElement(children: .combine)
     }
 

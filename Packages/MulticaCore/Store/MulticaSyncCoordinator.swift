@@ -37,6 +37,7 @@ public final class MulticaSyncCoordinator {
     public private(set) var mode: MulticaDataSourceMode
     public private(set) var connectionState: MulticaConnectionState = .disconnected
     public private(set) var lastStreamErrorMessage: String?
+    public private(set) var isSwitchingWorkspace: Bool = false
 
     public let authManager: any AuthManaging
     public let apiClient: MulticaAPIClient
@@ -103,8 +104,9 @@ public final class MulticaSyncCoordinator {
     }
 
     public func loadAll() async {
-        await agentStore.loadAgents()
-        await runtimeStore.loadRuntimes()
+        async let agentsTask: Void = agentStore.loadAgents()
+        async let runtimesTask: Void = runtimeStore.loadRuntimes()
+        _ = await (agentsTask, runtimesTask)
         await chatStore.loadInitialData()
     }
 
@@ -119,6 +121,18 @@ public final class MulticaSyncCoordinator {
         reload: Bool = true,
         autoConnectStream: Bool = true
     ) async {
+        let startedOuterSwitch = !isSwitchingWorkspace
+        if startedOuterSwitch {
+            isSwitchingWorkspace = true
+            chatStore.setSwitchingWorkspace(true, clearCachedData: reload)
+        }
+        defer {
+            if startedOuterSwitch {
+                isSwitchingWorkspace = false
+                chatStore.setSwitchingWorkspace(false)
+            }
+        }
+
         stopEventStream()
         mode = newMode
         modePreferenceStore?.savePreferredMode(newMode)
@@ -147,6 +161,18 @@ public final class MulticaSyncCoordinator {
         reload: Bool = true,
         autoConnectStream: Bool = true
     ) async throws {
+        let shouldShowSwitchLoading = (switchToLive || mode == .live) && reload
+        if shouldShowSwitchLoading {
+            isSwitchingWorkspace = true
+            chatStore.setSwitchingWorkspace(true, clearCachedData: true)
+        }
+        defer {
+            if shouldShowSwitchLoading {
+                isSwitchingWorkspace = false
+                chatStore.setSwitchingWorkspace(false)
+            }
+        }
+
         let saved = try await authManager.upsertProfile(profile, token: token)
         _ = try await authManager.selectActiveProfile(id: saved.id)
 

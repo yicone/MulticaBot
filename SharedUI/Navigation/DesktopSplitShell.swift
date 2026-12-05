@@ -59,11 +59,27 @@ struct DesktopSplitShell: View {
 
     @ViewBuilder
     private var chatColumn: some View {
-        if let thread = chatStore.selectedThread {
+        if chatStore.isSwitchingWorkspace {
+            VStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.regular)
+                Text("正在切换 Workspace…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let thread = chatStore.selectedThread {
             ConversationView(thread: thread, chatStore: chatStore, agentStore: agentStore, router: router)
                 .id(thread.id)
-        } else if chatStore.isLoading {
-            ProgressView()
+        } else if chatStore.isLoading || chatStore.isLoadingThreads {
+            VStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.regular)
+                Text("正在加载会话…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ContentUnavailableView("选择一个会话", systemImage: "bubble.left.and.bubble.right")
         }

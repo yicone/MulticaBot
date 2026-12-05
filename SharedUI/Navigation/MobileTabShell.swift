@@ -116,13 +116,29 @@ struct MobileTabShell: View {
 
     @ViewBuilder
     private func conversation(for threadId: String?) -> some View {
-        if let thread = chatStore.threads.first(where: { $0.id == threadId }) {
+        if chatStore.isSwitchingWorkspace {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("正在切换 Workspace…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let thread = chatStore.threads.first(where: { $0.id == threadId }) {
             ConversationView(thread: thread, chatStore: chatStore, agentStore: agentStore, router: router)
                 .id(thread.id)
                 .toolbar { statusPillItem }
                 // Chat-first on compact width: a pushed conversation gives the tab bar's
                 // room to the message flow and composer, as messaging apps do.
                 .toolbar(isCompact ? .hidden : .automatic, for: .tabBar)
+        } else if chatStore.isLoading || chatStore.isLoadingThreads {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("正在加载会话…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ContentUnavailableView("选择一个会话", systemImage: "bubble.left.and.bubble.right")
         }
@@ -155,50 +171,133 @@ struct MobileTabShell: View {
     }
 }
 
-/// Compact Chats list: pinned Lead Agent, direct chats, active/in-review Issues, and Squad chats.
+/// Compact Chats list: filter bar + search, pinned Lead Agent, prioritized Issue tasks,
+/// direct chats, and Squad chats.
 private struct CompactChatListView: View {
     let chatStore: ChatStore
 
+    @State private var filter: SidebarThreadFilter = .all
+    @State private var searchText: String = ""
+    @State private var isIssuesExpanded: Bool = true
+    @State private var isAgentsExpanded: Bool = true
+    @State private var isSquadsExpanded: Bool = true
+
+    private func needsAttention(_ thread: ChatThread) -> Bool {
+        chatStore.hasPendingReview(in: thread.id) || chatStore.hasOpenBlocker(in: thread.id)
+    }
+
     var body: some View {
-        let groups = ThreadGroups(threads: chatStore.threads)
+        let allGroups = ThreadGroups(threads: chatStore.threads, isAttentionIssue: needsAttention)
+        let groups = ThreadGroups(
+            threads: chatStore.threads,
+            searchText: searchText,
+            isAttentionIssue: needsAttention
+        )
+        let attentionIssueCount = allGroups.issues.filter(needsAttention).count
+        let showFullLoading = chatStore.isSwitchingWorkspace
+            || ((chatStore.isLoading || chatStore.isLoadingThreads) && chatStore.threads.isEmpty)
 
-        List {
-            if let lead = groups.lead {
-                Section("总调度") {
-                    link(to: lead, isPinned: true)
-                }
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                SidebarFilterBar(
+                    selection: $filter,
+                    totalCount: allGroups.totalCount,
+                    issueCount: allGroups.issues.count,
+                    attentionIssueCount: attentionIssueCount,
+                    chatCount: allGroups.chatCount
+                )
+                SidebarSearchField(text: $searchText)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.bar)
 
-            if !groups.agents.isEmpty {
-                Section("Agent 会话") {
-                    ForEach(groups.agents) { thread in
-                        link(to: thread)
+            Divider()
+
+            if showFullLoading {
+                SidebarLoadingStateView(
+                    message: chatStore.isSwitchingWorkspace ? "正在切换 Workspace…" : "正在加载会话列表…"
+                )
+            } else {
+                List {
+                    if filter != .issues, let lead = groups.lead {
+                        Section("总调度") {
+                            link(to: lead, isPinned: true)
+                        }
+                    }
+
+                    if filter != .chats, !groups.issues.isEmpty {
+                        Section {
+                            if filter == .issues || isIssuesExpanded {
+                                ForEach(groups.issues) { thread in
+                                    link(to: thread)
+                                }
+                            }
+                        } header: {
+                            CollapsibleSidebarSectionHeader(
+                                title: "Issue 任务",
+                                count: groups.issues.count,
+                                attentionCount: attentionIssueCount,
+                                isCollapsible: filter == .all,
+                                isExpanded: $isIssuesExpanded
+                            )
+                        }
+                    }
+
+                    if filter != .issues, !groups.agents.isEmpty {
+                        Section {
+                            if filter == .chats || isAgentsExpanded {
+                                ForEach(groups.agents) { thread in
+                                    link(to: thread)
+                                }
+                            }
+                        } header: {
+                            CollapsibleSidebarSectionHeader(
+                                title: "Agent 会话",
+                                count: groups.agents.count,
+                                attentionCount: 0,
+                                isCollapsible: filter == .all,
+                                isExpanded: $isAgentsExpanded
+                            )
+                        }
+                    }
+
+                    if filter != .issues, !groups.squads.isEmpty {
+                        Section {
+                            if filter == .chats || isSquadsExpanded {
+                                ForEach(groups.squads) { thread in
+                                    link(to: thread)
+                                }
+                            }
+                        } header: {
+                            CollapsibleSidebarSectionHeader(
+                                title: "Squad 群聊",
+                                count: groups.squads.count,
+                                attentionCount: 0,
+                                isCollapsible: filter == .all,
+                                isExpanded: $isSquadsExpanded
+                            )
+                        }
                     }
                 }
-            }
-
-            if !groups.issues.isEmpty {
-                Section("Issue 任务") {
-                    ForEach(groups.issues) { thread in
-                        link(to: thread)
+                .clipped()
+                .overlay {
+                    let isEmptyFiltered: Bool = {
+                        switch filter {
+                        case .all: return groups.totalCount == 0
+                        case .issues: return groups.issues.isEmpty
+                        case .chats: return groups.chatCount == 0
+                        }
+                    }()
+                    if isEmptyFiltered {
+                        SidebarEmptyFilterState(
+                            filter: filter,
+                            hasSearchText: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ) {
+                            searchText = ""
+                            filter = .all
+                        }
                     }
-                }
-            }
-
-            if !groups.squads.isEmpty {
-                Section("Squad 群聊") {
-                    ForEach(groups.squads) { thread in
-                        link(to: thread)
-                    }
-                }
-            }
-        }
-        .overlay {
-            if chatStore.threads.isEmpty {
-                if chatStore.isLoading {
-                    ProgressView()
-                } else {
-                    ContentUnavailableView("暂无会话", systemImage: "bubble.left.and.bubble.right")
                 }
             }
         }

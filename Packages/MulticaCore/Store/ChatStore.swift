@@ -10,6 +10,20 @@ public enum DiffLoadState: Sendable, Equatable {
     case failed(String)
 }
 
+/// Active composer draft session for submitting `Request Changes` feedback on a review gate
+/// without auto-sending a placeholder comment.
+public struct PendingChangeRequest: Sendable, Equatable, Hashable {
+    public let messageId: UUID
+    public let issueId: String
+    public let title: String
+
+    public init(messageId: UUID, issueId: String, title: String) {
+        self.messageId = messageId
+        self.issueId = issueId
+        self.title = title
+    }
+}
+
 @MainActor
 @Observable
 public final class ChatStore {
@@ -18,9 +32,14 @@ public final class ChatStore {
     public private(set) var messagesByThread: [String: [ChatMessageItem]]
     public private(set) var activeStreamingThreadIds: Set<String> = []
     public var composerDraftByThread: [String: String] = [:]
+    /// Threads currently drafting editable `Request Changes` feedback before submitting.
+    public private(set) var pendingChangeRequestByThread: [String: PendingChangeRequest] = [:]
     public private(set) var mode: MulticaDataSourceMode
     public private(set) var connectionState: MulticaConnectionState = .disconnected
     public private(set) var isLoading: Bool = false
+    public private(set) var isLoadingThreads: Bool = false
+    public private(set) var isSwitchingWorkspace: Bool = false
+    public private(set) var loadingMessageThreadIds: Set<String> = []
     public private(set) var lastErrorMessage: String?
     /// Parsed review diffs keyed by issue id, loaded on demand by `loadDiff`.
     public private(set) var diffStateByIssue: [String: DiffLoadState] = [:]
@@ -40,6 +59,8 @@ public final class ChatStore {
     private var streamingMessageIdsByThread: [String: Set<UUID>] = [:]
     @ObservationIgnored
     private var sseTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var loadGeneration: Int = 0
 
     public init(
         service: any MulticaServiceProtocol = MockMulticaService(),
@@ -73,12 +94,60 @@ public final class ChatStore {
 
     public func setService(_ service: any MulticaServiceProtocol, mode: MulticaDataSourceMode) {
         stopEventStream()
+        loadGeneration += 1
         self.service = service
         self.mode = mode
         self.lastErrorMessage = nil
         self.diffStateByIssue = [:]
         self.pullRequestsByIssue = [:]
         self.quickActionsByThread = [:]
+        self.pendingChangeRequestByThread = [:]
+        self.loadingMessageThreadIds = []
+        self.streamingMessageIdsByThread = [:]
+        self.activeStreamCountByThread = [:]
+        self.activeStreamingThreadIds = []
+    }
+
+    public func setSwitchingWorkspace(_ switching: Bool, clearCachedData: Bool = false) {
+        isSwitchingWorkspace = switching
+        if switching {
+            isLoading = true
+            lastErrorMessage = nil
+            if clearCachedData {
+                loadGeneration += 1
+                threads = []
+                messagesByThread = [:]
+                selectedThreadId = nil
+                loadingMessageThreadIds = []
+                activeStreamingThreadIds = []
+                activeStreamCountByThread = [:]
+                streamingMessageIdsByThread = [:]
+                pendingChangeRequestByThread = [:]
+                composerDraftByThread = [:]
+                quickActionsByThread = [:]
+                diffStateByIssue = [:]
+                pullRequestsByIssue = [:]
+            }
+        } else if !isLoadingThreads {
+            isLoading = false
+        }
+    }
+
+    public func isLoadingMessages(for threadId: String) -> Bool {
+        loadingMessageThreadIds.contains(threadId)
+    }
+
+    public func pendingChangeRequest(for threadId: String) -> PendingChangeRequest? {
+        pendingChangeRequestByThread[threadId]
+    }
+
+    public func hasOpenBlocker(in threadId: String) -> Bool {
+        messages(for: threadId).contains { item in
+            if case .blockerQuestion(_, _, _, let selectedOption) = item.content {
+                return selectedOption == nil
+            }
+            return false
+        }
     }
 
     public func pullRequests(forIssueId issueId: String) -> [MulticaPullRequest] {
@@ -131,6 +200,11 @@ public final class ChatStore {
     }
 
     public func selectThread(_ threadId: String) {
+        let previousThreadId = selectedThreadId
+        if let previousThreadId, previousThreadId != threadId,
+           pendingChangeRequestByThread[previousThreadId] != nil {
+            cancelRequestChanges(in: previousThreadId, clearDraft: true)
+        }
         selectedThreadId = threadId
         if let index = threads.firstIndex(where: { $0.id == threadId }) {
             threads[index].unreadCount = 0
@@ -138,24 +212,136 @@ public final class ChatStore {
     }
 
     public func loadInitialData() async {
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
+        isLoadingThreads = true
         lastErrorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if generation == loadGeneration {
+                isLoadingThreads = false
+                isLoading = isSwitchingWorkspace
+            }
+        }
 
         do {
             let fetchedThreads = try await service.fetchThreads()
+            guard generation == loadGeneration else { return }
             threads = fetchedThreads
-
-            var loadedMessages: [String: [ChatMessageItem]] = [:]
-            for thread in fetchedThreads {
-                loadedMessages[thread.id] = try await service.fetchMessages(for: thread.id)
-            }
-            messagesByThread = loadedMessages
 
             if selectedThreadId == nil || !fetchedThreads.contains(where: { $0.id == selectedThreadId }) {
                 selectedThreadId = fetchedThreads.first?.id
             }
+            isLoadingThreads = false
+
+            let targetSelectedId = selectedThreadId
+            var orderedIds: [String] = []
+            if let targetSelectedId, fetchedThreads.contains(where: { $0.id == targetSelectedId }) {
+                orderedIds.append(targetSelectedId)
+            }
+            for thread in fetchedThreads where thread.id != targetSelectedId {
+                orderedIds.append(thread.id)
+            }
+
+            for id in orderedIds {
+                loadingMessageThreadIds.insert(id)
+            }
+            defer {
+                if generation == loadGeneration {
+                    for id in orderedIds {
+                        loadingMessageThreadIds.remove(id)
+                    }
+                }
+            }
+
+            if let firstId = orderedIds.first {
+                do {
+                    let raw = try await service.fetchMessages(for: firstId)
+                    guard generation == loadGeneration else { return }
+                    applyRestMessages(raw, for: firstId)
+                } catch {
+                    if generation == loadGeneration {
+                        lastErrorMessage = error.localizedDescription
+                    }
+                }
+                if generation == loadGeneration {
+                    loadingMessageThreadIds.remove(firstId)
+                }
+            }
+
+            let remainingIds = Array(orderedIds.dropFirst())
+            let batchSize = 6
+            var index = 0
+            while index < remainingIds.count {
+                guard generation == loadGeneration else { return }
+                let end = min(index + batchSize, remainingIds.count)
+                let batch = Array(remainingIds[index..<end])
+                let currentService = self.service
+                let results: [(String, Result<[ChatMessageItem], Error>)] = await withTaskGroup(
+                    of: (String, Result<[ChatMessageItem], Error>).self
+                ) { group in
+                    for tid in batch {
+                        group.addTask {
+                            do {
+                                let msgs = try await currentService.fetchMessages(for: tid)
+                                return (tid, .success(msgs))
+                            } catch {
+                                return (tid, .failure(error))
+                            }
+                        }
+                    }
+                    var collected: [(String, Result<[ChatMessageItem], Error>)] = []
+                    for await result in group {
+                        collected.append(result)
+                    }
+                    return collected
+                }
+                guard generation == loadGeneration else { return }
+                for (tid, result) in results {
+                    if case .success(let msgs) = result {
+                        applyRestMessages(msgs, for: tid)
+                    }
+                    loadingMessageThreadIds.remove(tid)
+                }
+                index = end
+            }
+
+            let validThreadIds = Set(fetchedThreads.map(\.id))
+            for staleId in Array(messagesByThread.keys) where !validThreadIds.contains(staleId) {
+                messagesByThread.removeValue(forKey: staleId)
+                streamingMessageIdsByThread.removeValue(forKey: staleId)
+                activeStreamingThreadIds.remove(staleId)
+                pendingChangeRequestByThread.removeValue(forKey: staleId)
+            }
         } catch {
+            if generation == loadGeneration {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Loads or refreshes messages for a single thread (e.g. when switching threads in the sidebar),
+    /// exposing per-thread loading state without clearing cached messages.
+    public func loadMessages(for threadId: String, force: Bool = false) async {
+        if !force, mode == .mock, messagesByThread[threadId] != nil {
+            return
+        }
+        guard !loadingMessageThreadIds.contains(threadId) else { return }
+
+        let generation = loadGeneration
+        loadingMessageThreadIds.insert(threadId)
+        defer {
+            if generation == loadGeneration {
+                loadingMessageThreadIds.remove(threadId)
+            }
+        }
+
+        do {
+            let fetched = try await service.fetchMessages(for: threadId)
+            guard generation == loadGeneration else { return }
+            applyRestMessages(fetched, for: threadId)
+        } catch {
+            guard generation == loadGeneration else { return }
             lastErrorMessage = error.localizedDescription
         }
     }
@@ -165,6 +351,11 @@ public final class ChatStore {
         attachments: [URL] = [],
         in threadId: String
     ) async {
+        if pendingChangeRequestByThread[threadId] != nil {
+            _ = await submitPendingChangeRequest(feedback: text, attachments: attachments, in: threadId)
+            return
+        }
+
         if isThreadRunning(threadId) {
             await steerRunningAgent(text, attachments: attachments, in: threadId)
             return
@@ -182,11 +373,26 @@ public final class ChatStore {
         touchThreadActivity(threadId)
 
         beginStreaming(in: threadId)
-        defer { endStreaming(in: threadId) }
+        var locallyStreamedMessageIds: Set<UUID> = []
+        defer {
+            if !locallyStreamedMessageIds.isEmpty {
+                finalizeStreamingMessages(in: threadId, matchingMessageIds: locallyStreamedMessageIds)
+            }
+            endStreaming(in: threadId)
+        }
 
         do {
             let stream = try await service.sendMessage(text: trimmed, attachments: attachments, in: threadId)
             for await update in stream {
+                if case .upsertMessage(let msg) = update, case .agentText(_, true) = msg.content {
+                    locallyStreamedMessageIds.insert(msg.id)
+                } else if case .appendAgentTextDelta(let msgId, _, let isStreaming) = update {
+                    if isStreaming {
+                        locallyStreamedMessageIds.insert(msgId)
+                    } else {
+                        locallyStreamedMessageIds.remove(msgId)
+                    }
+                }
                 applyStreamUpdate(update, in: threadId)
             }
         } catch {
@@ -215,7 +421,13 @@ public final class ChatStore {
         let targetRunId = runId ?? activeRunId(for: threadId)
 
         beginStreaming(in: threadId)
-        defer { endStreaming(in: threadId) }
+        var locallyStreamedMessageIds: Set<UUID> = []
+        defer {
+            if !locallyStreamedMessageIds.isEmpty {
+                finalizeStreamingMessages(in: threadId, matchingMessageIds: locallyStreamedMessageIds)
+            }
+            endStreaming(in: threadId)
+        }
 
         do {
             let stream = try await service.steerAgent(
@@ -225,6 +437,15 @@ public final class ChatStore {
                 runId: targetRunId
             )
             for await update in stream {
+                if case .upsertMessage(let msg) = update, case .agentText(_, true) = msg.content {
+                    locallyStreamedMessageIds.insert(msg.id)
+                } else if case .appendAgentTextDelta(let msgId, _, let isStreaming) = update {
+                    if isStreaming {
+                        locallyStreamedMessageIds.insert(msgId)
+                    } else {
+                        locallyStreamedMessageIds.remove(msgId)
+                    }
+                }
                 applyStreamUpdate(update, in: threadId)
             }
         } catch {
@@ -241,6 +462,9 @@ public final class ChatStore {
     }
 
     public func approveReview(messageId: UUID, in threadId: String) async {
+        if pendingChangeRequestByThread[threadId]?.messageId == messageId {
+            cancelRequestChanges(in: threadId, clearDraft: true)
+        }
         await transitionReviewGate(
             messageId: messageId,
             in: threadId,
@@ -249,30 +473,86 @@ public final class ChatStore {
         )
     }
 
+    /// Enters an explicit, cancelable `Request Changes` composer draft mode without auto-sending
+    /// any message or injecting sticky prefixes.
+    public func beginRequestChanges(messageId: UUID, in threadId: String) {
+        guard let list = messagesByThread[threadId],
+              let item = list.first(where: { $0.id == messageId }),
+              case .reviewGate(let issueId, let title, _, _, _, _, let status) = item.content,
+              status != .approved && status != .rejected else {
+            return
+        }
+        pendingChangeRequestByThread[threadId] = PendingChangeRequest(
+            messageId: messageId,
+            issueId: issueId,
+            title: title
+        )
+    }
+
+    /// Exits `Request Changes` draft mode and clears any lingering composer draft text.
+    public func cancelRequestChanges(in threadId: String, clearDraft: Bool = true) {
+        pendingChangeRequestByThread.removeValue(forKey: threadId)
+        if clearDraft {
+            composerDraftByThread[threadId] = ""
+        }
+    }
+
+    /// Submits the user's real `Request Changes` feedback and clears draft state upon success.
+    @discardableResult
+    public func submitPendingChangeRequest(
+        feedback: String,
+        attachments: [URL] = [],
+        in threadId: String
+    ) async -> Bool {
+        _ = attachments
+        guard let pending = pendingChangeRequestByThread[threadId] else { return false }
+        let trimmed = feedback.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        lastErrorMessage = nil
+        let previousDraft = composerDraftByThread[threadId]
+        composerDraftByThread[threadId] = ""
+        pendingChangeRequestByThread.removeValue(forKey: threadId)
+
+        let succeeded = await transitionReviewGate(
+            messageId: pending.messageId,
+            in: threadId,
+            to: .changesRequested,
+            comment: trimmed
+        )
+
+        if succeeded {
+            if mode == .mock {
+                appendMessage(ChatMessageItem.userPrompt(text: trimmed), to: threadId)
+            }
+            composerDraftByThread[threadId] = ""
+            pendingChangeRequestByThread.removeValue(forKey: threadId)
+        } else {
+            pendingChangeRequestByThread[threadId] = pending
+            composerDraftByThread[threadId] = previousDraft ?? trimmed
+        }
+        return succeeded
+    }
+
     public func requestChanges(
         messageId: UUID,
         in threadId: String,
         comment: String? = nil
     ) async {
-        let agentHandle = threads
-            .first(where: { $0.id == threadId })?
-            .primaryAgent?
-            .name
-            .replacingOccurrences(of: " ", with: "") ?? "Agent"
+        let trimmedComment = comment?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveComment = (trimmedComment?.isEmpty == false) ? trimmedComment : nil
 
-        let prefix = "@\(agentHandle) 修改意见: "
-        if let comment, !comment.isEmpty {
-            composerDraftByThread[threadId] = comment
-        } else {
-            composerDraftByThread[threadId] = prefix
-        }
-
-        await transitionReviewGate(
+        let succeeded = await transitionReviewGate(
             messageId: messageId,
             in: threadId,
             to: .changesRequested,
-            comment: comment
+            comment: effectiveComment
         )
+
+        if succeeded {
+            pendingChangeRequestByThread.removeValue(forKey: threadId)
+            composerDraftByThread[threadId] = ""
+        }
     }
 
     public func rejectReview(
@@ -280,6 +560,9 @@ public final class ChatStore {
         in threadId: String,
         reason: String? = nil
     ) async {
+        if pendingChangeRequestByThread[threadId]?.messageId == messageId {
+            cancelRequestChanges(in: threadId, clearDraft: true)
+        }
         await transitionReviewGate(
             messageId: messageId,
             in: threadId,
@@ -307,6 +590,7 @@ public final class ChatStore {
             selectedOption: option
         )
         messagesByThread[threadId] = list
+        finalizeStreamingMessages(in: threadId)
         touchThreadActivity(threadId)
 
         do {
@@ -318,6 +602,50 @@ public final class ChatStore {
                 messagesByThread[threadId] = reverted
             }
             lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Submits an inline free-text reply on a blocked issue and resumes it (`in_progress`) in one step.
+    @discardableResult
+    public func replyAndResumeBlocker(
+        _ reply: String,
+        messageId: UUID,
+        in threadId: String
+    ) async -> Bool {
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var list = messagesByThread[threadId],
+              let index = list.firstIndex(where: { $0.id == messageId }),
+              case .blockerQuestion(let issueId, let prompt, let options, _) = list[index].content else {
+            return false
+        }
+
+        lastErrorMessage = nil
+        let previousContent = list[index].content
+        list[index].content = .blockerQuestion(
+            issueId: issueId,
+            prompt: prompt,
+            options: options,
+            selectedOption: trimmed
+        )
+        messagesByThread[threadId] = list
+        finalizeStreamingMessages(in: threadId)
+        touchThreadActivity(threadId)
+
+        do {
+            try await service.replyAndResumeBlocker(reply: trimmed, for: issueId, in: threadId)
+            if mode == .mock {
+                appendMessage(ChatMessageItem.userPrompt(text: trimmed), to: threadId)
+            }
+            return true
+        } catch {
+            var reverted = messagesByThread[threadId] ?? []
+            if let revertIndex = reverted.firstIndex(where: { $0.id == messageId }) {
+                reverted[revertIndex].content = previousContent
+                messagesByThread[threadId] = reverted
+            }
+            lastErrorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -426,6 +754,7 @@ public final class ChatStore {
             } else {
                 connectionState = .disconnected
             }
+            finalizeAllStreamingMessages()
 
         case .heartbeat, .unknown, .runtimeUpdated, .runtimeStatusUpdated, .syncRefreshRequested:
             break
@@ -446,35 +775,21 @@ public final class ChatStore {
             diffStateByIssue.removeValue(forKey: issueId)
 
         case .chatTurnFinished(let threadId, let taskId):
-            if var list = messagesByThread[threadId] {
-                var changed = false
-                for idx in list.indices {
-                    if case .agentText(let markdown, true) = list[idx].content {
-                        list[idx].content = .agentText(markdown: markdown, isStreaming: false)
-                        changed = true
-                    } else if let taskId,
-                              case .liveRunStatus(let runId, let step, let elapsed, let logs, false) = list[idx].content,
-                              runId == taskId {
-                        list[idx].content = .liveRunStatus(
-                            runId: runId,
-                            currentStep: step,
-                            elapsedSeconds: elapsed,
-                            logs: logs,
-                            isCompleted: true
-                        )
-                        changed = true
-                    }
-                }
-                if changed {
-                    messagesByThread[threadId] = list
-                }
-            }
-            streamingMessageIdsByThread.removeValue(forKey: threadId)
-            syncActiveStreamingThreads(for: threadId)
+            finalizeStreamingMessages(in: threadId, completingRunId: taskId)
 
         case .messageUpserted(let threadId, let message):
             let wasNew = !(messagesByThread[threadId]?.contains(where: { $0.id == message.id }) ?? false)
             applyStreamUpdate(.upsertMessage(message), in: threadId)
+            switch message.content {
+            case .agentText(_, true):
+                updateSSEStreamingFlag(threadId: threadId, messageId: message.id, isStreaming: true)
+            case .agentText(_, false), .reviewGate, .blockerQuestion:
+                finalizeStreamingMessages(in: threadId)
+            case .liveRunStatus(let runId, _, _, _, true):
+                finalizeStreamingMessages(in: threadId, completingRunId: runId)
+            case .userPrompt, .liveRunStatus(_, _, _, _, false):
+                break
+            }
             if wasNew {
                 incrementUnreadIfUnselected(threadId)
             }
@@ -581,6 +896,7 @@ public final class ChatStore {
                 incrementUnreadIfUnselected(threadId)
             }
             messagesByThread[threadId] = list
+            finalizeStreamingMessages(in: threadId)
             touchThreadActivity(threadId)
 
             if let agentId = senderAgentId ?? threads.first(where: { $0.id == threadId })?.primaryAgent?.id {
@@ -588,6 +904,7 @@ public final class ChatStore {
             }
 
         case .reviewGateUpdated(let threadId, let issueId, let status):
+            finalizeStreamingMessages(in: threadId)
             guard var list = messagesByThread[threadId] else { return }
             var changed = false
             for index in list.indices {
@@ -655,6 +972,7 @@ public final class ChatStore {
                 incrementUnreadIfUnselected(threadId)
             }
             messagesByThread[threadId] = list
+            finalizeStreamingMessages(in: threadId)
             touchThreadActivity(threadId)
 
         case .blockerResolved(let threadId, let issueId, let selectedOption):
@@ -677,8 +995,11 @@ public final class ChatStore {
                 touchThreadActivity(threadId)
             }
 
-        case .agentStatusUpdated(let agentId, let status, _):
+        case .agentStatusUpdated(let agentId, let status, let threadId):
             updateParticipantStatus(agentId: agentId, status: status)
+            if status != .running {
+                finalizeStreamingMessages(forAgentId: agentId, in: threadId)
+            }
 
         case .agentUpserted(let agent):
             for threadIndex in threads.indices {
@@ -688,18 +1009,22 @@ public final class ChatStore {
                     }
                 }
             }
+            if agent.status != .running {
+                finalizeStreamingMessages(forAgentId: agent.id, in: nil)
+            }
             onAgentStatusChanged?(agent.id, agent.status)
         }
     }
 
     // MARK: - Private Helpers
 
+    @discardableResult
     private func transitionReviewGate(
         messageId: UUID,
         in threadId: String,
         to decision: ReviewDecision,
         comment: String?
-    ) async {
+    ) async -> Bool {
         guard var list = messagesByThread[threadId],
               let index = list.firstIndex(where: { $0.id == messageId }),
               case .reviewGate(
@@ -711,7 +1036,7 @@ public final class ChatStore {
                 let summary,
                 _
               ) = list[index].content else {
-            return
+            return false
         }
 
         let previousContent = list[index].content
@@ -737,6 +1062,7 @@ public final class ChatStore {
 
         do {
             try await service.submitReviewDecision(decision, for: issueId, in: threadId, comment: comment)
+            return true
         } catch {
             var reverted = messagesByThread[threadId] ?? []
             if let revertIndex = reverted.firstIndex(where: { $0.id == messageId }) {
@@ -747,6 +1073,7 @@ public final class ChatStore {
                 updateParticipantStatus(agentId: primaryAgentId, status: previousAgentStatus)
             }
             lastErrorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -818,6 +1145,9 @@ public final class ChatStore {
 
         case .agentStatusChanged(let agentId, let status):
             updateParticipantStatus(agentId: agentId, status: status)
+            if status != .running {
+                finalizeStreamingMessages(forAgentId: agentId, in: threadId)
+            }
         }
     }
 
@@ -875,6 +1205,9 @@ public final class ChatStore {
             )
         }
         messagesByThread[threadId] = list
+        if isCompleted {
+            finalizeStreamingMessages(in: threadId, completingRunId: runId)
+        }
         touchThreadActivity(threadId)
     }
 
@@ -932,6 +1265,123 @@ public final class ChatStore {
             activeStreamingThreadIds.insert(threadId)
         } else {
             activeStreamingThreadIds.remove(threadId)
+        }
+    }
+
+    /// Replaces a thread's timeline from REST while ensuring historical messages never show
+    /// a stuck streaming cursor or typing indicator.
+    private func applyRestMessages(_ rawMessages: [ChatMessageItem], for threadId: String) {
+        let sanitized = rawMessages.map { item -> ChatMessageItem in
+            if case .agentText(let markdown, true) = item.content {
+                var copy = item
+                copy.content = .agentText(markdown: markdown, isStreaming: false)
+                return copy
+            }
+            return item
+        }
+        messagesByThread[threadId] = sanitized
+        streamingMessageIdsByThread.removeValue(forKey: threadId)
+        syncActiveStreamingThreads(for: threadId)
+    }
+
+    /// Clears `isStreaming = true` on agent text bubbles in `threadId` (optionally scoped to
+    /// `matchingMessageIds`) and clears the thread's typing state.
+    private func finalizeStreamingMessages(
+        in threadId: String,
+        completingRunId: String? = nil,
+        matchingMessageIds: Set<UUID>? = nil
+    ) {
+        if var list = messagesByThread[threadId] {
+            var changed = false
+            for idx in list.indices {
+                if case .agentText(let markdown, true) = list[idx].content {
+                    if matchingMessageIds == nil || matchingMessageIds?.contains(list[idx].id) == true {
+                        list[idx].content = .agentText(markdown: markdown, isStreaming: false)
+                        changed = true
+                    }
+                } else if let completingRunId,
+                          case .liveRunStatus(let runId, let step, let elapsed, let logs, false) = list[idx].content,
+                          runId == completingRunId {
+                    list[idx].content = .liveRunStatus(
+                        runId: runId,
+                        currentStep: step,
+                        elapsedSeconds: elapsed,
+                        logs: logs,
+                        isCompleted: true
+                    )
+                    changed = true
+                }
+            }
+            if changed {
+                messagesByThread[threadId] = list
+            }
+        }
+
+        if let matchingMessageIds {
+            if var set = streamingMessageIdsByThread[threadId] {
+                set.subtract(matchingMessageIds)
+                if set.isEmpty {
+                    streamingMessageIdsByThread.removeValue(forKey: threadId)
+                } else {
+                    streamingMessageIdsByThread[threadId] = set
+                }
+            }
+        } else {
+            streamingMessageIdsByThread.removeValue(forKey: threadId)
+        }
+        syncActiveStreamingThreads(for: threadId)
+    }
+
+    /// Finalizes streaming messages attributed to `agentId` (and optionally `threadId`) when
+    /// the agent transitions to a non-running state such as `idle`, `waitingReview` (`blocked`),
+    /// or `offline` (`error`).
+    private func finalizeStreamingMessages(forAgentId agentId: String, in explicitThreadId: String?) {
+        if let explicitThreadId {
+            finalizeStreamingMessages(in: explicitThreadId)
+        }
+
+        let threadIds = Array(messagesByThread.keys)
+        for tid in threadIds where tid != explicitThreadId {
+            let thread = threads.first(where: { $0.id == tid })
+            let isPrimaryAgentThread = (thread?.isGroup == false) && (thread?.primaryAgent?.id == agentId)
+            guard var list = messagesByThread[tid] else { continue }
+            var finalizedIds: Set<UUID> = []
+            var changed = false
+            for idx in list.indices {
+                if case .agentText(let markdown, true) = list[idx].content {
+                    let matchesSender = list[idx].senderAgentId == agentId
+                        || (list[idx].senderAgentId == nil && isPrimaryAgentThread)
+                    if matchesSender || isPrimaryAgentThread {
+                        list[idx].content = .agentText(markdown: markdown, isStreaming: false)
+                        finalizedIds.insert(list[idx].id)
+                        changed = true
+                    }
+                }
+            }
+            if changed {
+                messagesByThread[tid] = list
+            }
+            if isPrimaryAgentThread {
+                streamingMessageIdsByThread.removeValue(forKey: tid)
+                syncActiveStreamingThreads(for: tid)
+            } else if !finalizedIds.isEmpty {
+                if var set = streamingMessageIdsByThread[tid] {
+                    set.subtract(finalizedIds)
+                    if set.isEmpty {
+                        streamingMessageIdsByThread.removeValue(forKey: tid)
+                    } else {
+                        streamingMessageIdsByThread[tid] = set
+                    }
+                }
+                syncActiveStreamingThreads(for: tid)
+            }
+        }
+    }
+
+    private func finalizeAllStreamingMessages() {
+        let allThreadIds = Set(messagesByThread.keys).union(streamingMessageIdsByThread.keys)
+        for tid in allThreadIds {
+            finalizeStreamingMessages(in: tid)
         }
     }
 

@@ -161,15 +161,31 @@ final class MulticaCoreTests: XCTestCase {
         XCTAssertEqual(status, .pending)
         XCTAssertEqual(agentStore.agent(withId: "agent-lead")?.status, .waitingReview)
 
-        // Transition review gate to changesRequested first
-        await chatStore.requestChanges(messageId: reviewMessage.id, in: threadId)
-        XCTAssertTrue(chatStore.composerDraft(for: threadId).contains("修改意见"))
+        // Enter Request Changes draft mode first — must NOT auto-send or inject a sticky prefix
+        chatStore.beginRequestChanges(messageId: reviewMessage.id, in: threadId)
+        XCTAssertNotNil(chatStore.pendingChangeRequest(for: threadId))
+        XCTAssertEqual(chatStore.composerDraft(for: threadId), "")
+        if let beforeSubmit = chatStore.messages(for: threadId).first(where: { $0.id == reviewMessage.id }),
+           case .reviewGate(_, _, _, _, _, _, let pendingStatus) = beforeSubmit.content {
+            XCTAssertEqual(pendingStatus, .pending)
+        } else {
+            XCTFail("Review gate should remain pending before user submits feedback")
+        }
+
+        // Submit explicit feedback -> transitions to changesRequested and leaves composer clean
+        let submitted = await chatStore.submitPendingChangeRequest(
+            feedback: "Please add jitter bounds tests",
+            in: threadId
+        )
+        XCTAssertTrue(submitted)
+        XCTAssertNil(chatStore.pendingChangeRequest(for: threadId))
+        XCTAssertEqual(chatStore.composerDraft(for: threadId), "")
 
         if let afterRequest = chatStore.messages(for: threadId).first(where: { $0.id == reviewMessage.id }),
            case .reviewGate(_, _, _, _, _, _, let requestedStatus) = afterRequest.content {
             XCTAssertEqual(requestedStatus, .changesRequested)
         } else {
-            XCTFail("Review gate should exist after requestChanges")
+            XCTFail("Review gate should exist after submitPendingChangeRequest")
         }
 
         // Transition review gate to approved

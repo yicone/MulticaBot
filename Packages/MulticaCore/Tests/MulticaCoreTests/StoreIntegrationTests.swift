@@ -535,4 +535,397 @@ final class StoreIntegrationTests: XCTestCase {
             XCTFail("Expected blockerQuestion")
         }
     }
+
+    @MainActor
+    func testRequestChangesDoesNotAutoSendAndClearsDraftOnSubmitCancelOrThreadSwitch() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-rc")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "rc-token")
+
+        actor RequestRecorder {
+            var paths: [(String, String, String)] = []
+            func record(method: String, path: String, body: String) {
+                paths.append((method, path, body))
+            }
+            func all() -> [(String, String, String)] { paths }
+        }
+        let recorder = RequestRecorder()
+
+        let transport = MockHTTPTransport { request in
+            let url = request.url!
+            let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            await recorder.record(method: request.httpMethod ?? "GET", path: url.path, body: body)
+            if url.path == "/api/issue-statuses" {
+                return (
+                    Data(#"[{"id":"st-prog","key":"in_progress","name":"In Progress","category":"started"}]"#.utf8),
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }
+            return (Data("{}".utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let apiClient = MulticaAPIClient(authManager: auth, transport: transport)
+        let reviewMsg = ChatMessageItem.reviewGate(
+            issueId: "iss-rc-1",
+            title: "MUL-88: Fix sidebar layout",
+            filesChanged: 2,
+            additions: 40,
+            deletions: 10,
+            summary: "Ready for review",
+            status: .pending
+        )
+        let issueThread = ChatThread(
+            id: "issue:iss-rc-1",
+            title: "Fix sidebar layout",
+            isGroup: false,
+            kind: .issue,
+            participants: [MockMulticaService.sampleAgents[0]],
+            activeIssueId: "iss-rc-1",
+            issueIdentifier: "MUL-88"
+        )
+        let otherThread = ChatThread(
+            id: "chat:sess-other",
+            title: "Lead Bot",
+            isGroup: false,
+            participants: [MockMulticaService.sampleAgents[0]]
+        )
+
+        let chatStore = ChatStore(
+            service: apiClient,
+            mode: .live,
+            initialThreads: [issueThread, otherThread],
+            initialMessagesByThread: [issueThread.id: [reviewMsg], otherThread.id: []]
+        )
+
+        // 1. Clicking Request Changes enters draft mode with ZERO HTTP requests and NO sticky prefix.
+        chatStore.beginRequestChanges(messageId: reviewMsg.id, in: issueThread.id)
+        XCTAssertEqual(chatStore.pendingChangeRequest(for: issueThread.id)?.issueId, "iss-rc-1")
+        XCTAssertEqual(chatStore.composerDraft(for: issueThread.id), "")
+        let requestsAfterBegin = await recorder.all()
+        XCTAssertTrue(requestsAfterBegin.isEmpty, "beginRequestChanges must never auto-send")
+
+        // 2. Switching threads cancels pending Request Changes and clears draft text.
+        chatStore.setComposerDraft("Unfinished note", for: issueThread.id)
+        chatStore.selectThread(otherThread.id)
+        XCTAssertNil(chatStore.pendingChangeRequest(for: issueThread.id))
+        XCTAssertEqual(chatStore.composerDraft(for: issueThread.id), "")
+
+        // 3. Re-entering and submitting real feedback posts the exact user comment + moves to in_progress, then cleans up.
+        chatStore.selectThread(issueThread.id)
+        chatStore.beginRequestChanges(messageId: reviewMsg.id, in: issueThread.id)
+        chatStore.setComposerDraft("请补上 Sidebar 底部遮挡的边界用例", for: issueThread.id)
+        let ok = await chatStore.submitPendingChangeRequest(
+            feedback: chatStore.composerDraft(for: issueThread.id),
+            in: issueThread.id
+        )
+        XCTAssertTrue(ok)
+        XCTAssertNil(chatStore.pendingChangeRequest(for: issueThread.id))
+        XCTAssertEqual(chatStore.composerDraft(for: issueThread.id), "")
+
+        let recorded = await recorder.all()
+        XCTAssertTrue(recorded.contains { $0.0 == "POST" && $0.1 == "/api/issues/iss-rc-1/comments" && $0.2.contains("请补上 Sidebar 底部遮挡的边界用例") })
+        XCTAssertFalse(recorded.contains { $0.2.contains("Request Changes：请根据 Review 反馈修改后重新提交") })
+        XCTAssertTrue(recorded.contains { $0.0 == "PUT" && $0.1 == "/api/issues/iss-rc-1" && $0.2.contains("in_progress") })
+    }
+
+    @MainActor
+    func testStreamingAndTypingStateAlwaysClearOnCompletionBlockedAgentStatusAndRestRefresh() async throws {
+        let agent = AgentContact(
+            id: "ag-stream",
+            name: "全栈开发运维",
+            role: "claude",
+            model: "claude-sonnet-4",
+            runtimeId: "rt-1",
+            status: .running,
+            avatarSymbol: "sparkles"
+        )
+        let issueThread = ChatThread(
+            id: "issue:iss-stream",
+            title: "Fix streaming caret",
+            isGroup: false,
+            kind: .issue,
+            participants: [agent],
+            activeIssueId: "iss-stream",
+            issueIdentifier: "MUL-99"
+        )
+
+        struct StubRestService: MulticaServiceProtocol {
+            let messagesToReturn: [ChatMessageItem]
+            func fetchAgents() async throws -> [AgentContact] { [] }
+            func fetchRuntimes() async throws -> [RuntimeNode] { [] }
+            func fetchThreads() async throws -> [ChatThread] { [] }
+            func fetchMessages(for threadId: String) async throws -> [ChatMessageItem] { messagesToReturn }
+            func sendMessage(text: String, attachments: [URL], in threadId: String) async throws -> AsyncStream<ChatStreamUpdate> {
+                AsyncStream { $0.finish() }
+            }
+            func submitReviewDecision(_ decision: ReviewDecision, for issueId: String, in threadId: String, comment: String?) async throws {}
+            func answerBlocker(option: String, for issueId: String, in threadId: String) async throws {}
+        }
+
+        let restHistoricalStreamingMsg = ChatMessageItem.agentText(
+            senderAgentId: agent.id,
+            senderName: agent.name,
+            markdown: "Historical reply from REST",
+            isStreaming: true
+        )
+        let chatStore = ChatStore(
+            service: StubRestService(messagesToReturn: [restHistoricalStreamingMsg]),
+            mode: .live,
+            initialThreads: [issueThread],
+            initialMessagesByThread: [issueThread.id: []]
+        )
+
+        func startStreamingMessage(label: String) -> UUID {
+            let id = UUID()
+            chatStore.applySSEEvent(
+                .agentTextDelta(
+                    threadId: issueThread.id,
+                    messageId: id,
+                    senderAgentId: agent.id,
+                    senderName: agent.name,
+                    delta: label,
+                    isStreaming: true
+                )
+            )
+            XCTAssertTrue(chatStore.activeStreamingThreadIds.contains(issueThread.id))
+            return id
+        }
+
+        func assertAllFinalized(_ context: String) {
+            XCTAssertFalse(chatStore.activeStreamingThreadIds.contains(issueThread.id), "activeStreamingThreadIds should clear on \(context)")
+            for item in chatStore.messages(for: issueThread.id) {
+                if case .agentText(_, let isStreaming) = item.content {
+                    XCTAssertFalse(isStreaming, "No agentText message may remain isStreaming=true after \(context)")
+                }
+            }
+        }
+
+        // 1. chat:done -> chatTurnFinished clears streaming
+        _ = startStreamingMessage(label: "chunk 1")
+        chatStore.applySSEEvent(.chatTurnFinished(threadId: issueThread.id, taskId: "task-1"))
+        assertAllFinalized("chatTurnFinished")
+
+        // 2. task:completed -> runStatusUpdated(isCompleted: true) clears streaming
+        _ = startStreamingMessage(label: "chunk 2")
+        chatStore.applySSEEvent(
+            .runStatusUpdated(
+                threadId: issueThread.id,
+                messageId: UUID(),
+                senderAgentId: agent.id,
+                senderName: agent.name,
+                runId: "task-2",
+                currentStep: "执行完成",
+                elapsedSeconds: 10,
+                logLine: nil,
+                isCompleted: true
+            )
+        )
+        assertAllFinalized("runStatusUpdated(isCompleted: true)")
+
+        // 3. issue:updated -> blocked (blockerRaised) clears streaming
+        _ = startStreamingMessage(label: "chunk 3")
+        chatStore.applySSEEvent(
+            .blockerRaised(
+                threadId: issueThread.id,
+                messageId: UUID(),
+                senderAgentId: agent.id,
+                senderName: agent.name,
+                issueId: "iss-stream",
+                prompt: "需要确认方案",
+                options: ["直接继续执行 (In Progress)", "取消任务"]
+            )
+        )
+        assertAllFinalized("blockerRaised")
+
+        // 4. agent:status transitioning to .idle / .waitingReview (blocked) / .offline (error) clears streaming
+        for status in [AgentStatus.idle, .waitingReview, .offline] {
+            _ = startStreamingMessage(label: "chunk-\(status.rawValue)")
+            chatStore.applySSEEvent(.agentStatusUpdated(agentId: agent.id, status: status, threadId: nil))
+            assertAllFinalized("agentStatusUpdated(.\(status.rawValue))")
+        }
+
+        // 5. Final agentText message upsert clears earlier streaming bubbles
+        _ = startStreamingMessage(label: "chunk 5")
+        chatStore.applySSEEvent(
+            .messageUpserted(
+                threadId: issueThread.id,
+                message: .agentText(senderAgentId: agent.id, senderName: agent.name, markdown: "Final comment", isStreaming: false)
+            )
+        )
+        assertAllFinalized("final agentText upsert")
+
+        // 6. REST refresh sanitizes historical isStreaming=true to false and clears typing state
+        _ = startStreamingMessage(label: "chunk 6")
+        await chatStore.loadMessages(for: issueThread.id, force: true)
+        assertAllFinalized("REST loadMessages refresh")
+        XCTAssertEqual(chatStore.messages(for: issueThread.id).count, 1)
+    }
+
+    @MainActor
+    func testBlockedReplyAndResumeSubmitsCommentAndTransitionsToInProgressEvenWithCancelWord() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-blk")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "blk-token")
+
+        actor RequestLog {
+            var entries: [(String, String, String)] = []
+            func append(_ method: String, _ path: String, _ body: String) {
+                entries.append((method, path, body))
+            }
+            func snapshot() -> [(String, String, String)] { entries }
+        }
+        let log = RequestLog()
+
+        let transport = MockHTTPTransport { request in
+            let url = request.url!
+            let body = request.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            await log.append(request.httpMethod ?? "GET", url.path, body)
+            if url.path == "/api/issue-statuses" {
+                return (
+                    Data(#"[{"id":"st-prog","key":"in_progress","name":"In Progress","category":"started"},{"id":"st-can","key":"cancelled","name":"Cancelled","category":"canceled"}]"#.utf8),
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }
+            return (Data("{}".utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let apiClient = MulticaAPIClient(authManager: auth, transport: transport)
+        let blocker = ChatMessageItem.blockerQuestion(
+            issueId: "iss-blk-1",
+            prompt: "请提供 Review 修改建议",
+            options: ["直接继续执行 (In Progress)", "取消任务"],
+            selectedOption: nil
+        )
+        let thread = ChatThread(
+            id: "issue:iss-blk-1",
+            title: "Blocked Issue",
+            isGroup: false,
+            kind: .issue,
+            participants: [MockMulticaService.sampleAgents[0]],
+            activeIssueId: "iss-blk-1",
+            issueIdentifier: "MUL-77"
+        )
+
+        let chatStore = ChatStore(
+            service: apiClient,
+            mode: .live,
+            initialThreads: [thread],
+            initialMessagesByThread: [thread.id: [blocker]]
+        )
+
+        let feedback = "不要取消现有缓存逻辑，补充超时的单元测试后继续执行"
+        let succeeded = await chatStore.replyAndResumeBlocker(feedback, messageId: blocker.id, in: thread.id)
+        XCTAssertTrue(succeeded)
+
+        if case .blockerQuestion(_, _, _, let selected) = chatStore.messages(for: thread.id).first?.content {
+            XCTAssertEqual(selected, feedback)
+        } else {
+            XCTFail("Expected updated blockerQuestion with user reply")
+        }
+
+        let entries = await log.snapshot()
+        XCTAssertTrue(entries.contains { $0.0 == "POST" && $0.1 == "/api/issues/iss-blk-1/comments" && $0.2.contains(feedback) })
+        XCTAssertTrue(entries.contains { $0.0 == "PUT" && $0.1 == "/api/issues/iss-blk-1" && $0.2.contains("in_progress") })
+        XCTAssertFalse(entries.contains { $0.0 == "PUT" && $0.1 == "/api/issues/iss-blk-1" && $0.2.contains("cancelled") })
+    }
+
+    @MainActor
+    func testLoadingFlagsTrackInitialLoadWorkspaceSwitchAndThreadMessageRefresh() async throws {
+        actor Gate {
+            private var continuations: [CheckedContinuation<Void, Never>] = []
+            func wait() async {
+                await withCheckedContinuation { continuations.append($0) }
+            }
+            func releaseAll() {
+                let pending = continuations
+                continuations.removeAll()
+                pending.forEach { $0.resume() }
+            }
+        }
+
+        let threadsGate = Gate()
+        let messagesGate = Gate()
+
+        struct GatedService: MulticaServiceProtocol {
+            let threadsGate: Gate
+            let messagesGate: Gate
+            let thread: ChatThread
+            let message: ChatMessageItem
+
+            func fetchAgents() async throws -> [AgentContact] { [] }
+            func fetchRuntimes() async throws -> [RuntimeNode] { [] }
+            func fetchThreads() async throws -> [ChatThread] {
+                await threadsGate.wait()
+                return [thread]
+            }
+            func fetchMessages(for threadId: String) async throws -> [ChatMessageItem] {
+                await messagesGate.wait()
+                return [message]
+            }
+            func sendMessage(text: String, attachments: [URL], in threadId: String) async throws -> AsyncStream<ChatStreamUpdate> {
+                AsyncStream { $0.finish() }
+            }
+            func submitReviewDecision(_ decision: ReviewDecision, for issueId: String, in threadId: String, comment: String?) async throws {}
+            func answerBlocker(option: String, for issueId: String, in threadId: String) async throws {}
+        }
+
+        let thread = ChatThread(
+            id: "chat:sess-gated",
+            title: "Gated Agent",
+            isGroup: false,
+            participants: [MockMulticaService.sampleAgents[0]]
+        )
+        let msg = ChatMessageItem.agentText(senderName: "Gated Agent", markdown: "Loaded!", isStreaming: false)
+        let service = GatedService(threadsGate: threadsGate, messagesGate: messagesGate, thread: thread, message: msg)
+        let chatStore = ChatStore(service: service, mode: .live)
+
+        // 1. Initial load transitions isLoadingThreads -> false before per-thread message fetch finishes
+        let initialTask = Task {
+            await chatStore.loadInitialData()
+        }
+        for _ in 0..<20 where !chatStore.isLoadingThreads {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(chatStore.isLoading)
+        XCTAssertTrue(chatStore.isLoadingThreads)
+
+        await threadsGate.releaseAll()
+        for _ in 0..<40 where chatStore.isLoadingThreads || !chatStore.isLoadingMessages(for: thread.id) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertFalse(chatStore.isLoadingThreads)
+        XCTAssertEqual(chatStore.threads.map(\.id), [thread.id])
+        XCTAssertTrue(chatStore.isLoadingMessages(for: thread.id))
+
+        await messagesGate.releaseAll()
+        await initialTask.value
+        XCTAssertFalse(chatStore.isLoading)
+        XCTAssertFalse(chatStore.isLoadingThreads)
+        XCTAssertFalse(chatStore.isLoadingMessages(for: thread.id))
+        XCTAssertEqual(chatStore.messages(for: thread.id).count, 1)
+
+        // 2. Per-thread refresh preserves cached messages while isLoadingMessages(for:) is true
+        let refreshTask = Task {
+            await chatStore.loadMessages(for: thread.id, force: true)
+        }
+        for _ in 0..<20 where !chatStore.isLoadingMessages(for: thread.id) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(chatStore.isLoadingMessages(for: thread.id))
+        XCTAssertEqual(chatStore.messages(for: thread.id).count, 1, "Cached messages must stay visible while refreshing")
+
+        await messagesGate.releaseAll()
+        await refreshTask.value
+        XCTAssertFalse(chatStore.isLoadingMessages(for: thread.id))
+
+        // 3. Workspace switch flag clears stale data and resets cleanly
+        chatStore.setSwitchingWorkspace(true, clearCachedData: true)
+        XCTAssertTrue(chatStore.isSwitchingWorkspace)
+        XCTAssertTrue(chatStore.isLoading)
+        XCTAssertTrue(chatStore.threads.isEmpty)
+
+        chatStore.setSwitchingWorkspace(false)
+        XCTAssertFalse(chatStore.isSwitchingWorkspace)
+        XCTAssertFalse(chatStore.isLoading)
+    }
 }

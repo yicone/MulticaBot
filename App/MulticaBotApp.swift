@@ -143,6 +143,7 @@ struct MulticaBotApp: App {
             // Only persist real saved profiles; ignore demo placeholder switches in Mock mode.
             let stored = await coordinator.authManager.listProfiles()
             if stored.contains(where: { $0.id == profile.id }) {
+                activeWorkspaceId = profile.id
                 try? await coordinator.switchProfile(profile, switchToLive: false)
                 await refreshWorkspaces()
             } else {

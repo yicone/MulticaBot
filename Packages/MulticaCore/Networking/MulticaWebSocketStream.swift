@@ -163,7 +163,12 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         case "task:queued", "task:coalesced", "task:dispatch", "task:running",
              "task:waiting_local_directory", "task:progress",
              "task:completed", "task:failed", "task:cancelled":
-            return decodeTaskLifecycle(eventType: eventType, payload: payload, actorId: actorId)
+            return decodeTaskLifecycle(
+                eventType: eventType,
+                payload: payload,
+                actorId: actorId,
+                taskContext: taskContext
+            )
 
         case "chat:message":
             return decodeChatMessage(payload: payload, actorId: actorId)
@@ -222,11 +227,12 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             let agentDict = (payload["agent"] as? [String: Any]) ?? payload
             if let agentId = stringValue(agentDict["agent_id"] ?? agentDict["id"] ?? payload["agent_id"] ?? payload["id"]),
                let statusRaw = stringValue(agentDict["status"] ?? payload["status"]) {
+                let resolvedThreadId = resolveThreadId(from: payload) ?? resolveThreadId(from: agentDict)
                 return [
                     .agentStatusUpdated(
                         agentId: agentId,
                         status: WireStatusParser.agentStatus(from: statusRaw),
-                        threadId: nil
+                        threadId: resolvedThreadId
                     )
                 ]
             }
@@ -378,11 +384,13 @@ public enum MulticaWebSocketEventDecoder: Sendable {
     private static func decodeTaskLifecycle(
         eventType: String,
         payload: [String: Any],
-        actorId: String?
+        actorId: String?,
+        taskContext: [String: TaskStreamContext] = [:]
     ) -> [MulticaSSEEvent] {
         let taskId = stringValue(payload["task_id"] ?? payload["id"]) ?? "task-unknown"
-        let agentId = stringValue(payload["agent_id"]) ?? actorId
-        let threadId = resolveThreadId(from: payload)
+        let mappedContext = taskContext[taskId]
+        let agentId = stringValue(payload["agent_id"]) ?? mappedContext?.agentId ?? actorId
+        let threadId = resolveThreadId(from: payload) ?? mappedContext?.threadId
         var events: [MulticaSSEEvent] = []
 
         let step: String
@@ -454,7 +462,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
                     isCompleted: isCompleted
                 )
             )
-            if isCompleted && threadId.hasPrefix(ChatThread.directChatIDPrefix) {
+            if isCompleted {
                 events.append(.chatTurnFinished(threadId: threadId, taskId: taskId))
             }
         }
@@ -542,6 +550,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         switch status {
         case "in_review":
             return [
+                .chatTurnFinished(threadId: threadId, taskId: nil),
                 .reviewGateOpened(
                     threadId: threadId,
                     messageId: MulticaIdentifierNormalizer.uuid(from: "review-\(issueId)"),
@@ -559,24 +568,31 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             ]
 
         case "done", "completed":
-            return [.reviewGateUpdated(threadId: threadId, issueId: issueId, status: .approved)]
+            return [
+                .chatTurnFinished(threadId: threadId, taskId: nil),
+                .reviewGateUpdated(threadId: threadId, issueId: issueId, status: .approved)
+            ]
 
         case "cancelled", "canceled":
-            return [.reviewGateUpdated(threadId: threadId, issueId: issueId, status: .rejected)]
+            return [
+                .chatTurnFinished(threadId: threadId, taskId: nil),
+                .reviewGateUpdated(threadId: threadId, issueId: issueId, status: .rejected)
+            ]
 
         case "in_progress":
             return [.reviewGateUpdated(threadId: threadId, issueId: issueId, status: .changesRequested)]
 
         case "blocked":
             return [
+                .chatTurnFinished(threadId: threadId, taskId: nil),
                 .blockerRaised(
                     threadId: threadId,
                     messageId: MulticaIdentifierNormalizer.uuid(from: "blocker-\(issueId)"),
                     senderAgentId: assigneeId,
                     senderName: nil,
                     issueId: issueId,
-                    prompt: "Issue \(identifier)（\(title)）当前处于 Blocked 状态，请确认下一步或直接在下方回复评论解除阻塞。",
-                    options: ["继续执行 (In Progress)", "取消任务"]
+                    prompt: "Issue \(identifier)（\(title)）当前处于 Blocked 状态，等待你的反馈或指示。填写下方意见将发送评论并恢复执行。",
+                    options: ["直接继续执行 (In Progress)", "取消任务"]
                 )
             ]
 

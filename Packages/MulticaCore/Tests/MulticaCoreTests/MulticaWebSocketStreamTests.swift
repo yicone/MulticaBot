@@ -362,4 +362,42 @@ final class MulticaWebSocketStreamTests: XCTestCase {
         }.count
         XCTAssertGreaterThanOrEqual(pingCount, 2)
     }
+
+    func testTaskCompletionAndIssueBlockedTransitionsEmitTurnFinishedForIssueThreads() {
+        let context: [String: MulticaWebSocketEventDecoder.TaskStreamContext] = [
+            "task-iss-9": .init(threadId: "issue:iss-9", agentId: "ag-9")
+        ]
+
+        // task:completed on an Issue thread (even when payload omits issue_id!) resolves via taskContext
+        // and emits chatTurnFinished so streaming cursors never stick.
+        let completed = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"task:completed","payload":{"task_id":"task-iss-9"}}"#,
+            taskContext: context
+        )
+        XCTAssertTrue(completed.contains(.chatTurnFinished(threadId: "issue:iss-9", taskId: "task-iss-9")))
+        XCTAssertTrue(completed.contains(.agentStatusUpdated(agentId: "ag-9", status: .idle, threadId: "issue:iss-9")))
+
+        let failed = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"task:failed","payload":{"task_id":"task-iss-9"}}"#,
+            taskContext: context
+        )
+        XCTAssertTrue(failed.contains(.chatTurnFinished(threadId: "issue:iss-9", taskId: "task-iss-9")))
+
+        let cancelled = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"task:cancelled","payload":{"task_id":"task-iss-9"}}"#,
+            taskContext: context
+        )
+        XCTAssertTrue(cancelled.contains(.chatTurnFinished(threadId: "issue:iss-9", taskId: "task-iss-9")))
+
+        // issue:updated -> blocked, in_review, done, cancelled all emit chatTurnFinished.
+        for status in ["blocked", "in_review", "done", "cancelled"] {
+            let events = MulticaWebSocketEventDecoder.decodeEvents(
+                from: #"{"type":"issue:updated","payload":{"issue":{"id":"iss-9","identifier":"MUL-9","title":"Fix bug","status":"\#(status)","assignee_id":"ag-9"}}}"#
+            )
+            XCTAssertTrue(
+                events.contains(.chatTurnFinished(threadId: "issue:iss-9", taskId: nil)),
+                "Expected chatTurnFinished when issue transitions to \(status)"
+            )
+        }
+    }
 }

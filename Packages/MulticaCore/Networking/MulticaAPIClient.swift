@@ -94,6 +94,11 @@ public protocol MulticaServiceProtocol: Sendable {
         for issueId: String,
         in threadId: String
     ) async throws
+    func replyAndResumeBlocker(
+        reply: String,
+        for issueId: String,
+        in threadId: String
+    ) async throws
     /// Unified diff text for the changes under review on `issueId`.
     func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String
     /// Pull requests linked to an issue (`GET /api/issues/{id}/pull-requests`).
@@ -126,6 +131,14 @@ public extension MulticaServiceProtocol {
     ) async throws -> AsyncStream<ChatStreamUpdate> {
         _ = runId
         return try await sendMessage(text: text, attachments: attachments, in: threadId)
+    }
+
+    func replyAndResumeBlocker(
+        reply: String,
+        for issueId: String,
+        in threadId: String
+    ) async throws {
+        try await answerBlocker(option: reply, for: issueId, in: threadId)
     }
 }
 
@@ -921,7 +934,7 @@ struct WireMessageDTO: Decodable, Sendable {
                 createdAt: timestamp,
                 senderAgentId: senderAgentId,
                 senderName: senderName,
-                content: .agentText(markdown: markdown ?? text ?? "", isStreaming: isStreaming ?? false)
+                content: .agentText(markdown: markdown ?? text ?? "", isStreaming: false)
             )
         case "live_run_status", "liverunstatus", "run_status":
             return ChatMessageItem(
@@ -1518,8 +1531,8 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                     senderAgentId: issue.assigneeId,
                     senderName: assignee?.name,
                     issueId: issue.id,
-                    prompt: "Issue \(displayRef)（\(issue.title)）当前处于 Blocked 状态，请选择处理方式或直接发送评论补充信息。",
-                    options: ["继续执行 (In Progress)", "取消任务"],
+                    prompt: "Issue \(displayRef)（\(issue.title)）当前处于 Blocked 状态，等待你的反馈或指示。填写下方意见将发送评论并恢复执行。",
+                    options: ["直接继续执行 (In Progress)", "取消任务"],
                     selectedOption: nil
                 )
             )
@@ -1805,8 +1818,9 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         comment: String? = nil
     ) async throws -> ReviewActionResponse {
         let cleanId = ChatThread.extractResourceId(from: issueId)
-        let feedback = nonEmpty(comment) ?? "Request Changes：请根据 Review 反馈修改后重新提交。"
-        _ = try await postIssueComment(content: feedback, issueId: cleanId, threadId: threadId, steerTaskIds: nil)
+        if let feedback = nonEmpty(comment) {
+            _ = try await postIssueComment(content: feedback, issueId: cleanId, threadId: threadId, steerTaskIds: nil)
+        }
         let targetSlug = await resolveIssueStatusSlug(preferred: "in_progress", category: "started")
         try await updateIssueStatus(issueId: cleanId, statusSlug: targetSlug)
         return ReviewActionResponse(issueId: cleanId, decision: .changesRequested, updatedAt: Date())
@@ -1933,6 +1947,41 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         in threadId: String
     ) async throws {
         _ = try await answerBlockerQuestion(option: option, for: issueId, in: threadId)
+    }
+
+    /// Posts the user's explicit feedback comment on a blocked issue and transitions it back to `in_progress`,
+    /// never misinterpreting keywords inside the user's feedback text as a cancellation.
+    @discardableResult
+    public func replyAndResumeBlockerQuestion(
+        reply: String,
+        for issueId: String,
+        in threadId: String
+    ) async throws -> BlockerAnswerResponse {
+        if issueId.hasPrefix("app-request:") {
+            return try await answerBlockerQuestion(option: reply, for: issueId, in: threadId)
+        }
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return try await answerBlockerQuestion(option: "直接继续执行 (In Progress)", for: issueId, in: threadId)
+        }
+        let cleanIssueId = ChatThread.extractResourceId(from: issueId)
+        _ = try await postIssueComment(
+            content: trimmed,
+            issueId: cleanIssueId,
+            threadId: threadId,
+            steerTaskIds: nil
+        )
+        let targetSlug = await resolveIssueStatusSlug(preferred: "in_progress", category: "started")
+        try await updateIssueStatus(issueId: cleanIssueId, statusSlug: targetSlug)
+        return BlockerAnswerResponse(issueId: cleanIssueId, selectedOption: trimmed, accepted: true)
+    }
+
+    public func replyAndResumeBlocker(
+        reply: String,
+        for issueId: String,
+        in threadId: String
+    ) async throws {
+        _ = try await replyAndResumeBlockerQuestion(reply: reply, for: issueId, in: threadId)
     }
 
     // MARK: - Pull Requests & GitHub Unified Diff (`pr_plus_github_diff`)
