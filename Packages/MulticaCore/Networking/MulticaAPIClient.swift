@@ -484,6 +484,7 @@ struct WireAgentTaskDTO: Decodable, Sendable {
     let issueId: String?
     let chatSessionId: String?
     let status: String
+    let error: String?
     let errorMessage: String?
     let createdAt: Date?
     let startedAt: Date?
@@ -500,6 +501,12 @@ struct WireAgentTaskDTO: Decodable, Sendable {
 
     var isCompleted: Bool { !isActive }
 
+    var resolvedErrorMessage: String? {
+        if let errorMessage, !errorMessage.isEmpty { return errorMessage }
+        if let error, !error.isEmpty { return error }
+        return nil
+    }
+
     var stepLabel: String {
         switch status.lowercased() {
         case "queued": return "已加入执行队列"
@@ -507,7 +514,7 @@ struct WireAgentTaskDTO: Decodable, Sendable {
         case "waiting_local_directory": return "等待本机工作目录就绪"
         case "running": return "Agent 执行中"
         case "completed": return "执行完成"
-        case "failed": return errorMessage.flatMap { $0.isEmpty ? nil : "执行失败：\($0)" } ?? "执行失败"
+        case "failed": return resolvedErrorMessage.map { "执行失败：\($0)" } ?? "执行失败"
         case "cancelled", "canceled": return "任务已取消"
         default: return status
         }
@@ -520,36 +527,77 @@ struct WireAgentTaskDTO: Decodable, Sendable {
     }
 }
 
+struct WireTaskMessageInputDTO: Decodable, Sendable {
+    let text: String?
+    let command: String?
+    let path: String?
+
+    var summary: String? {
+        let candidate = text ?? command ?? path
+        guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(120))
+    }
+}
+
 struct WireTaskMessageDTO: Decodable, Sendable {
     let id: String?
+    let callId: String?
     let taskId: String?
     let seq: Int?
     let type: String?
     let tool: String?
     let content: String?
     let output: String?
+    let input: WireTaskMessageInputDTO?
     let createdAt: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, callId, taskId, seq, type, tool, content, output, input, createdAt
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id)
+        self.callId = try container.decodeIfPresent(String.self, forKey: .callId)
+        self.taskId = try container.decodeIfPresent(String.self, forKey: .taskId)
+        self.seq = try container.decodeIfPresent(Int.self, forKey: .seq)
+        self.type = try container.decodeIfPresent(String.self, forKey: .type)
+        self.tool = try container.decodeIfPresent(String.self, forKey: .tool)
+        self.content = try container.decodeIfPresent(String.self, forKey: .content)
+        self.output = try container.decodeIfPresent(String.self, forKey: .output)
+        self.input = try? container.decodeIfPresent(WireTaskMessageInputDTO.self, forKey: .input)
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt)
+    }
 
     var formattedLogLine: String? {
         let kind = (type ?? "text").lowercased()
         switch kind {
         case "tool_use":
+            if let summary = input?.summary {
+                let singleLine = summary.replacingOccurrences(of: "\n", with: " ")
+                return "[tool] \(tool ?? "tool"): \(singleLine)"
+            }
             return "[tool] \(tool ?? "tool")"
         case "tool_result":
             let snippet = (output ?? content ?? "").replacingOccurrences(of: "\n", with: " ")
             return "[result \(tool ?? "tool")] \(String(snippet.prefix(140)))"
         case "thinking":
-            let snippet = (content ?? "").replacingOccurrences(of: "\n", with: " ")
+            let snippet = (content ?? input?.summary ?? "").replacingOccurrences(of: "\n", with: " ")
             guard !snippet.isEmpty else { return nil }
             return "[thinking] \(String(snippet.prefix(140)))"
         case "error":
-            return "[error] \(content ?? "unknown error")"
+            return "[error] \(content ?? output ?? "unknown error")"
         case "text":
             return nil
         default:
-            return content.map { "[\(kind)] \($0)" }
+            return (content ?? output ?? input?.summary).map { "[\(kind)] \($0)" }
         }
     }
+}
+
+struct WireChatLastMessageDTO: Decodable, Sendable {
+    let createdAt: Date?
 }
 
 struct WireChatSessionDTO: Decodable, Sendable {
@@ -561,11 +609,13 @@ struct WireChatSessionDTO: Decodable, Sendable {
     let createdAt: Date?
     let updatedAt: Date?
     let lastMessageAt: Date?
+    let lastMessage: WireChatLastMessageDTO?
 }
 
 struct WireChatMessageDTO: Decodable, Sendable {
     let id: String
     let sessionId: String?
+    let chatSessionId: String?
     let role: String?
     let content: String?
     let agentId: String?
@@ -658,8 +708,10 @@ struct WirePullRequestDTO: Decodable, Sendable {
     let branch: String?
     let headBranch: String?
     let mergeable: Bool?
+    let mergeableState: String?
     let mergeStateStatus: String?
     let checksRollup: String?
+    let checksConclusion: String?
     let checksStatus: String?
     let checksTotal: Int?
     let checksPassed: Int?
@@ -668,6 +720,57 @@ struct WirePullRequestDTO: Decodable, Sendable {
     let additions: Int?
     let deletions: Int?
     let changedFiles: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, provider, repoOwner, repoName, repoFullName, number, title
+        case htmlUrl, url, state, branch, headBranch
+        case mergeable, mergeableState, mergeStateStatus
+        case checksRollup, checksConclusion, checksStatus
+        case checksTotal, checksPassed, checksFailed, checksRunning
+        case additions, deletions, changedFiles
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.provider = try container.decodeIfPresent(String.self, forKey: .provider)
+        self.repoOwner = try container.decodeIfPresent(String.self, forKey: .repoOwner)
+        self.repoName = try container.decodeIfPresent(String.self, forKey: .repoName)
+        self.repoFullName = try container.decodeIfPresent(String.self, forKey: .repoFullName)
+        self.number = try container.decode(Int.self, forKey: .number)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.htmlUrl = try container.decodeIfPresent(String.self, forKey: .htmlUrl)
+        self.url = try container.decodeIfPresent(String.self, forKey: .url)
+        self.state = try container.decodeIfPresent(String.self, forKey: .state)
+        self.branch = try container.decodeIfPresent(String.self, forKey: .branch)
+        self.headBranch = try container.decodeIfPresent(String.self, forKey: .headBranch)
+        if let boolValue = try? container.decodeIfPresent(Bool.self, forKey: .mergeable) {
+            self.mergeable = boolValue
+        } else if let strValue = try? container.decodeIfPresent(String.self, forKey: .mergeable) {
+            switch strValue.lowercased() {
+            case "mergeable", "true", "clean":
+                self.mergeable = true
+            case "conflicting", "false", "dirty":
+                self.mergeable = false
+            default:
+                self.mergeable = nil
+            }
+        } else {
+            self.mergeable = nil
+        }
+        self.mergeableState = try container.decodeIfPresent(String.self, forKey: .mergeableState)
+        self.mergeStateStatus = try container.decodeIfPresent(String.self, forKey: .mergeStateStatus)
+        self.checksRollup = try container.decodeIfPresent(String.self, forKey: .checksRollup)
+        self.checksConclusion = try container.decodeIfPresent(String.self, forKey: .checksConclusion)
+        self.checksStatus = try container.decodeIfPresent(String.self, forKey: .checksStatus)
+        self.checksTotal = try container.decodeIfPresent(Int.self, forKey: .checksTotal)
+        self.checksPassed = try container.decodeIfPresent(Int.self, forKey: .checksPassed)
+        self.checksFailed = try container.decodeIfPresent(Int.self, forKey: .checksFailed)
+        self.checksRunning = try container.decodeIfPresent(Int.self, forKey: .checksRunning)
+        self.additions = try container.decodeIfPresent(Int.self, forKey: .additions)
+        self.deletions = try container.decodeIfPresent(Int.self, forKey: .deletions)
+        self.changedFiles = try container.decodeIfPresent(Int.self, forKey: .changedFiles)
+    }
 
     func toDomain() -> MulticaPullRequest {
         var resolvedOwner = repoOwner ?? ""
@@ -701,8 +804,8 @@ struct WirePullRequestDTO: Decodable, Sendable {
             htmlUrl: resolvedURL,
             branch: branch ?? headBranch,
             mergeable: mergeable,
-            mergeStateStatus: mergeStateStatus,
-            checksRollup: checksRollup ?? checksStatus,
+            mergeStateStatus: mergeStateStatus ?? mergeableState,
+            checksRollup: checksRollup ?? checksConclusion ?? checksStatus,
             checksTotal: checksTotal,
             checksPassed: checksPassed,
             checksFailed: checksFailed,
@@ -716,7 +819,14 @@ struct WirePullRequestDTO: Decodable, Sendable {
 
 struct WirePullRequestsEnvelope: Decodable, Sendable {
     let pullRequests: [WirePullRequestDTO]
-    let autoComplete: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case pullRequests
+    }
+}
+
+private struct WirePendingTaskEnvelope: Decodable, Sendable {
+    let task: WireAgentTaskDTO?
 }
 
 struct WireAppRequestDTO: Decodable, Sendable {
@@ -1151,7 +1261,10 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         let issuesRequest = try await buildRequest(
             method: "GET",
             relativePath: "issues",
-            extraQueryItems: [URLQueryItem(name: "limit", value: "50")]
+            extraQueryItems: [
+                URLQueryItem(name: "status", value: "in_review,in_progress,blocked,todo"),
+                URLQueryItem(name: "limit", value: "50")
+            ]
         )
 
         var threads: [ChatThread] = []
@@ -1164,7 +1277,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             for session in sessions {
                 let agent = session.agentId.flatMap { agentLookup[$0] }
                 let resolvedTitle = nonEmpty(session.title) ?? agent?.name ?? "Direct Chat"
-                let lastActivity = session.lastMessageAt ?? session.updatedAt ?? session.createdAt ?? Date()
+                let lastActivity = session.lastMessage?.createdAt ?? session.lastMessageAt ?? session.updatedAt ?? session.createdAt ?? Date()
                 threads.append(
                     ChatThread(
                         id: ChatThread.directChatThreadId(sessionId: session.id),
@@ -1264,24 +1377,31 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         // Best-effort pending task pill for active streaming / execution state.
         if let pendingRequest = try? await buildRequest(method: "GET", relativePath: "chat/sessions/\(encodedId)/pending-task"),
            let pendingData = try? await execute(pendingRequest),
-           !pendingData.isEmpty,
-           let pendingTask = try? decodeObject(WireAgentTaskDTO.self, from: pendingData),
-           pendingTask.isActive {
-            let logs = await fetchTaskLogLines(taskId: pendingTask.id)
-            let agent = pendingTask.agentId.flatMap { agentLookup[$0] }
-            items.append(
-                ChatMessageItem.liveRunStatus(
-                    id: MulticaIdentifierNormalizer.uuid(from: "task-run-\(pendingTask.id)"),
-                    createdAt: pendingTask.startedAt ?? pendingTask.createdAt ?? Date(),
-                    senderAgentId: pendingTask.agentId,
-                    senderName: agent?.name,
-                    runId: pendingTask.id,
-                    currentStep: pendingTask.stepLabel,
-                    elapsedSeconds: pendingTask.elapsedSeconds,
-                    logs: logs,
-                    isCompleted: false
+           !pendingData.isEmpty {
+            let pendingTask: WireAgentTaskDTO?
+            if let envelope = try? decodeObject(WirePendingTaskEnvelope.self, from: pendingData),
+               let wrappedTask = envelope.task {
+                pendingTask = wrappedTask
+            } else {
+                pendingTask = try? decodeObject(WireAgentTaskDTO.self, from: pendingData)
+            }
+            if let pendingTask, pendingTask.isActive {
+                let logs = await fetchTaskLogLines(taskId: pendingTask.id)
+                let agent = pendingTask.agentId.flatMap { agentLookup[$0] }
+                items.append(
+                    ChatMessageItem.liveRunStatus(
+                        id: MulticaIdentifierNormalizer.uuid(from: "task-run-\(pendingTask.id)"),
+                        createdAt: pendingTask.startedAt ?? pendingTask.createdAt ?? Date(),
+                        senderAgentId: pendingTask.agentId,
+                        senderName: agent?.name,
+                        runId: pendingTask.id,
+                        currentStep: pendingTask.stepLabel,
+                        elapsedSeconds: pendingTask.elapsedSeconds,
+                        logs: logs,
+                        isCompleted: false
+                    )
                 )
-            )
+            }
         }
 
         // Best-effort pending AppRequests for this chat session.
@@ -1720,7 +1840,21 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
            let usSpelling = statuses.first(where: { $0.slug.lowercased() == "canceled" }) {
             return usSpelling.slug
         }
-        if let byCategory = statuses.first(where: { $0.category?.lowercased() == category.lowercased() }) {
+        let categoryAliases: Set<String>
+        switch category.lowercased() {
+        case "completed", "done":
+            categoryAliases = ["completed", "done"]
+        case "started", "in_progress":
+            categoryAliases = ["started", "in_progress"]
+        case "canceled", "cancelled":
+            categoryAliases = ["canceled", "cancelled"]
+        default:
+            categoryAliases = [category.lowercased()]
+        }
+        if let byCategory = statuses.first(where: { status in
+            guard let cat = status.category?.lowercased() else { return false }
+            return categoryAliases.contains(cat)
+        }) {
             return byCategory.slug
         }
         return preferred

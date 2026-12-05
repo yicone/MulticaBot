@@ -563,7 +563,16 @@ public enum MulticaWebSocketEventDecoder: Sendable {
     }
 
     private static func decodePullRequestEvent(eventType: String, payload: [String: Any]) -> [MulticaSSEEvent] {
-        guard let issueId = stringValue(payload["issue_id"]) else {
+        var issueIds: [String] = []
+        if let single = stringValue(payload["issue_id"]) {
+            issueIds.append(single)
+        }
+        if let multi = payload["issue_ids"] as? [String] {
+            for id in multi where !id.isEmpty && !issueIds.contains(id) {
+                issueIds.append(id)
+            }
+        }
+        guard !issueIds.isEmpty else {
             return [.syncRefreshRequested(reason: eventType)]
         }
         var pr: MulticaPullRequest?
@@ -572,7 +581,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
            let dto = try? MulticaJSONCoding.makeDecoder().decode(WirePullRequestDTO.self, from: prData) {
             pr = dto.toDomain()
         }
-        return [.pullRequestUpdated(issueId: issueId, pullRequest: pr)]
+        return issueIds.map { .pullRequestUpdated(issueId: $0, pullRequest: pr) }
     }
 
     private static func decodeAppRequestChanged(payload: [String: Any], actorId: String?) -> [MulticaSSEEvent] {

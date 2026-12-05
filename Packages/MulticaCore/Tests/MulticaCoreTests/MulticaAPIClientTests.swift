@@ -643,4 +643,249 @@ final class MulticaAPIClientTests: XCTestCase {
             XCTAssertEqual(error, .serverError(statusCode: 503, code: "db_unavailable", message: "Database offline"))
         }
     }
+
+    func testLiveContractShapesIssueStatusesPullRequestsActiveQueryAndTaskLogs() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-live", workspaceSlug: "sample-org")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_synthetic_test")
+
+        let transport = MockHTTPTransport { request in
+            let url = request.url!
+            switch url.path {
+            case "/api/issue-statuses":
+                let json = """
+                {
+                  "categories": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"],
+                  "statuses": [
+                    {"id": "s-1", "key": "in_progress", "name": "In Progress", "category": "in_progress", "is_system": true},
+                    {"id": "s-2", "key": "in_review", "name": "In Review", "category": "in_review", "is_system": true},
+                    {"id": "s-3", "key": "shipped", "name": "Shipped", "category": "done", "is_system": false},
+                    {"id": "s-4", "key": "dropped", "name": "Dropped", "category": "cancelled", "is_system": false}
+                  ],
+                  "total": 4
+                }
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case "/api/issues/iss-live/pull-requests":
+                let json = """
+                {
+                  "auto_complete": {
+                    "issue_disabled": false,
+                    "pull_request_ids": [],
+                    "state": "idle",
+                    "target_status": "done",
+                    "workspace_enabled": true
+                  },
+                  "pull_requests": [
+                    {
+                      "id": "pr-live-1",
+                      "provider": "github",
+                      "repo_owner": "example-org",
+                      "repo_name": "demo-repo",
+                      "number": 101,
+                      "title": "Synthetic PR",
+                      "state": "merged",
+                      "html_url": "https://github.com/example-org/demo-repo/pull/101",
+                      "branch": "feat/demo",
+                      "mergeable": "unknown",
+                      "mergeable_state": "clean",
+                      "merge_state_status": "unknown",
+                      "checks_rollup": null,
+                      "checks_conclusion": "success",
+                      "checks_total": 0,
+                      "checks_passed": 0,
+                      "checks_failed": 0,
+                      "checks_running": 0,
+                      "additions": 12,
+                      "deletions": 4,
+                      "changed_files": 2
+                    },
+                    {
+                      "id": "pr-live-2",
+                      "provider": "github",
+                      "repo_owner": "example-org",
+                      "repo_name": "demo-repo",
+                      "number": 102,
+                      "title": "Conflicting PR",
+                      "state": "open",
+                      "mergeable": "conflicting",
+                      "checks_conclusion": "failure"
+                    }
+                  ]
+                }
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case "/api/agents":
+                return (Data(#"[{"id":"ag-1","name":"Worker","status":"idle"}]"#.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case "/api/chat/sessions":
+                let json = """
+                [
+                  {
+                    "id": "sess-live",
+                    "agent_id": "ag-1",
+                    "title": "Daily Check",
+                    "status": "active",
+                    "unread_count": 0,
+                    "created_at": "2026-12-05T07:00:00Z",
+                    "updated_at": "2026-12-05T07:30:00Z",
+                    "last_message": {
+                      "role": "assistant",
+                      "content": "Ready",
+                      "created_at": "2026-12-05T09:00:00Z"
+                    }
+                  }
+                ]
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case "/api/issues":
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let statusParam = query.first(where: { $0.name == "status" })?.value ?? ""
+                XCTAssertTrue(statusParam.contains("in_review"))
+                XCTAssertTrue(statusParam.contains("in_progress"))
+                XCTAssertTrue(statusParam.contains("blocked"))
+                let json = """
+                {
+                  "issues": [
+                    {
+                      "id": "iss-live",
+                      "identifier": "EX-12",
+                      "title": "Active review issue",
+                      "status": "in_review",
+                      "assignee_id": "ag-1",
+                      "updated_at": "2026-12-05T08:00:00Z"
+                    }
+                  ],
+                  "total": 1
+                }
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case "/api/chat/sessions/sess-live/messages":
+                let json = """
+                [
+                  {
+                    "id": "m-1",
+                    "chat_session_id": "sess-live",
+                    "role": "assistant",
+                    "content": "Done",
+                    "created_at": "2026-12-05T09:00:00Z"
+                  }
+                ]
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case "/api/chat/sessions/sess-live/pending-task":
+                let json = """
+                {
+                  "can_supplement": true,
+                  "supports_queue": true,
+                  "task": {
+                    "id": "t-live",
+                    "agent_id": "ag-1",
+                    "status": "running",
+                    "error": null,
+                    "created_at": "2026-12-05T09:01:00Z"
+                  }
+                }
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case "/api/tasks/t-live/messages":
+                let json = """
+                [
+                  {
+                    "call_id": "call-1",
+                    "seq": 1,
+                    "type": "tool_use",
+                    "tool": "bash",
+                    "input": {"text": "swift test"},
+                    "created_at": "2026-12-05T09:01:02Z"
+                  }
+                ]
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case "/api/app-requests":
+                return (
+                    Data(#"{"code":"apps_not_configured","error":"Connected apps disabled"}"#.utf8),
+                    Self.makeHTTPResponse(url: url, statusCode: 403)
+                )
+
+            case "/api/issues/iss-live":
+                return (Data(#"{"id":"iss-live"}"#.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            default:
+                XCTFail("Unexpected path: \(url.path)")
+                return (Data("[]".utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+            }
+        }
+
+        let client = MulticaAPIClient(authManager: auth, transport: transport)
+
+        // 1. Issue statuses wrapped envelope with `key` instead of `slug`
+        let statuses = try await client.fetchIssueStatuses(forceRefresh: true)
+        XCTAssertEqual(statuses.map(\.slug), ["in_progress", "in_review", "shipped", "dropped"])
+
+        // Approve resolves custom "shipped" slug via category == "done" alias for "completed"
+        try await client.submitReviewDecision(.approved, for: "iss-live", in: "issue:iss-live", comment: nil)
+        let rawPut = await transport.lastRequest()
+        let putBody = try JSONSerialization.jsonObject(with: try XCTUnwrap(rawPut?.httpBody)) as? [String: Any]
+        XCTAssertEqual(putBody?["status"] as? String, "shipped")
+
+        // 2. Pull requests with object `auto_complete` + string `mergeable` + `checks_conclusion`
+        let prs = try await client.fetchPullRequests(forIssueId: "iss-live")
+        XCTAssertEqual(prs.count, 2)
+        XCTAssertNil(prs[0].mergeable)
+        XCTAssertEqual(prs[0].checksRollup, "success")
+        XCTAssertEqual(prs[1].mergeable, false)
+        XCTAssertEqual(prs[1].checksRollup, "failure")
+
+        // 3. Dual-track threads queries active issue statuses + uses `last_message.created_at`
+        let threads = try await client.fetchThreads()
+        XCTAssertEqual(threads.count, 2)
+        XCTAssertEqual(threads[0].id, "chat:sess-live")
+        XCTAssertEqual(threads[1].id, "issue:iss-live")
+
+        // 4. Direct chat messages + wrapped pending-task + task messages with `input.text` + 403 app-requests degradation
+        let messages = try await client.fetchMessages(for: "chat:sess-live")
+        XCTAssertEqual(messages.count, 2)
+        if case .liveRunStatus(let runId, _, _, let logs, false) = messages[1].content {
+            XCTAssertEqual(runId, "t-live")
+            XCTAssertEqual(logs, ["[tool] bash: swift test"])
+        } else {
+            XCTFail("Expected liveRunStatus pill from wrapped pending-task")
+        }
+
+        // 5. WS pull_request:updated with `issue_ids` + string `mergeable`
+        let wsFrame = """
+        {
+          "type": "pull_request:updated",
+          "payload": {
+            "issue_ids": ["iss-a", "iss-b"],
+            "pull_request": {
+              "id": "pr-ws-1",
+              "provider": "github",
+              "repo_owner": "example-org",
+              "repo_name": "demo-repo",
+              "number": 7,
+              "title": "WS PR",
+              "state": "open",
+              "mergeable": "mergeable"
+            }
+          }
+        }
+        """
+        let wsEvents = MulticaWebSocketEventDecoder.decodeEvents(from: wsFrame)
+        XCTAssertEqual(wsEvents.count, 2)
+        if case .pullRequestUpdated(let issId, let pr) = wsEvents[0] {
+            XCTAssertEqual(issId, "iss-a")
+            XCTAssertEqual(pr?.mergeable, true)
+        } else {
+            XCTFail("Expected pullRequestUpdated event")
+        }
+    }
 }

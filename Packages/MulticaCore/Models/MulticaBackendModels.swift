@@ -61,6 +61,44 @@ public struct MulticaIssueStatus: Identifiable, Codable, Sendable, Hashable {
         self.name = name
         self.category = category
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case slug
+        case key
+        case name
+        case category
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        if let explicitSlug = try container.decodeIfPresent(String.self, forKey: .slug),
+           !explicitSlug.isEmpty {
+            self.slug = explicitSlug
+        } else if let key = try container.decodeIfPresent(String.self, forKey: .key),
+                  !key.isEmpty {
+            self.slug = key
+        } else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.key,
+                DecodingError.Context(
+                    codingPath: container.codingPath,
+                    debugDescription: "Expected either `key` or `slug` on issue status."
+                )
+            )
+        }
+        self.name = try container.decode(String.self, forKey: .name)
+        self.category = try container.decodeIfPresent(String.self, forKey: .category)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(slug, forKey: .slug)
+        try container.encode(name, forKey: .name)
+        try container.encodeIfPresent(category, forKey: .category)
+    }
 }
 
 /// Pull Request metadata returned by `GET /api/issues/{id}/pull-requests`.
