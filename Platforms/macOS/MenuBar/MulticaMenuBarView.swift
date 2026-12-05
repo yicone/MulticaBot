@@ -175,7 +175,7 @@ struct MulticaMenuBarView: View {
                     .foregroundStyle(.tertiary)
 
                 Button("设置") {
-                    NSApplication.shared.activate(ignoringOtherApps: true)
+                    MacPlatformServices.ensureRegularActivation(bringToFront: true)
                     openSettings()
                 }
                 .buttonStyle(.borderless)
@@ -199,7 +199,7 @@ struct MulticaMenuBarView: View {
     }
 
     private func showMainWindow() {
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        MacPlatformServices.ensureRegularActivation(bringToFront: true)
 
         let mainWindow = NSApplication.shared.windows.first { window in
             window.identifier?.rawValue.hasPrefix(Self.mainWindowId) == true

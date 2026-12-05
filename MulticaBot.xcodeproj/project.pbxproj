@@ -690,7 +690,8 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				"ENABLE_APP_SANDBOX[sdk=macosx*]" = NO;
 				ENABLE_PREVIEWS = YES;
-				INFOPLIST_FILE = Platforms/iOS/LiveActivities/WidgetExtension/Info.plist;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "";
 				INFOPLIST_KEY_CFBundleDisplayName = MulticaBot;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
@@ -722,7 +723,8 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				"ENABLE_APP_SANDBOX[sdk=macosx*]" = NO;
 				ENABLE_PREVIEWS = YES;
-				INFOPLIST_FILE = Platforms/iOS/LiveActivities/WidgetExtension/Info.plist;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "";
 				INFOPLIST_KEY_CFBundleDisplayName = MulticaBot;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;

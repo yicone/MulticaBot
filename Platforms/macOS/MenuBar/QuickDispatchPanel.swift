@@ -53,7 +53,7 @@ final class QuickDispatchPanelController: NSObject, NSWindowDelegate {
             Task { await chatStore.loadInitialData() }
         }
 
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        MacPlatformServices.ensureRegularActivation(bringToFront: true)
         panel.makeKeyAndOrderFront(nil)
     }
 

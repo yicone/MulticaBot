@@ -130,7 +130,7 @@ struct LocalDaemonStatusView: View {
     }
 
     private func openDaemonSettings() {
-        NSApplication.shared.activate(ignoringOtherApps: true)
+        MacPlatformServices.ensureRegularActivation(bringToFront: true)
         openSettings()
     }
 

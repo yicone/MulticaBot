@@ -51,6 +51,11 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.yicone.MulticaBot
         PRODUCT_NAME: MulticaBot
+        # Keep the app target on Xcode's generated Info.plist; without an explicit
+        # empty `INFOPLIST_FILE`, XcodeGen auto-picks `WidgetExtension/Info.plist`
+        # under `Platforms/iOS` and injects `NSExtension` into `MulticaBot.app`.
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: ""
         INFOPLIST_KEY_CFBundleDisplayName: MulticaBot
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
         INFOPLIST_KEY_UILaunchScreen_Generation: YES

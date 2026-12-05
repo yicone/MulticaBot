@@ -20,7 +20,20 @@ final class MacPlatformServices {
         Self.current = self
     }
 
+    /// Ensures the app runs as a standard `.regular` desktop app (Dock icon + top-left
+    /// menu bar) and optionally brings it to the front.
+    static func ensureRegularActivation(bringToFront: Bool = true) {
+        if NSApplication.shared.activationPolicy() != .regular {
+            NSApplication.shared.setActivationPolicy(.regular)
+        }
+        if bringToFront {
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
+    }
+
     func applicationDidFinishLaunching() {
+        Self.ensureRegularActivation(bringToFront: true)
+
         let panel = quickDispatchPanel
         isHotKeyRegistered = GlobalHotKey.quickDispatch.register {
             panel.toggle()
@@ -33,8 +46,18 @@ final class MacPlatformServices {
 }
 
 final class MacAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        MacPlatformServices.ensureRegularActivation(bringToFront: false)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         MacPlatformServices.current?.applicationDidFinishLaunching()
+        MacPlatformServices.ensureRegularActivation(bringToFront: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        MacPlatformServices.ensureRegularActivation(bringToFront: true)
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
