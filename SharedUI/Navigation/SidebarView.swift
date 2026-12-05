@@ -1,17 +1,20 @@
 import SwiftUI
 import MulticaCore
 
-/// Splits threads into the pinned Lead Agent thread, 1:1 agent threads, and Squad group chats.
+/// Splits threads into the pinned Lead Agent thread, 1:1 Direct Chats, Active/In-Review Issues,
+/// and Squad group chats.
 struct ThreadGroups {
     let lead: ChatThread?
     let agents: [ChatThread]
+    let issues: [ChatThread]
     let squads: [ChatThread]
 
     init(threads: [ChatThread]) {
         let lead = threads.leadThread
 
         self.lead = lead
-        self.agents = threads.filter { !$0.isGroup && $0.id != lead?.id }
+        self.agents = threads.filter { !$0.isGroup && $0.kind != .issue && $0.id != lead?.id }
+        self.issues = threads.filter { $0.kind == .issue }
         self.squads = threads.filter(\.isGroup)
     }
 }
@@ -77,6 +80,15 @@ struct SidebarView: View {
                 }
             }
 
+            if !groups.issues.isEmpty {
+                Section("Issue 任务") {
+                    ForEach(groups.issues) { thread in
+                        row(for: thread)
+                            .tag(thread.id)
+                    }
+                }
+            }
+
             if !groups.squads.isEmpty {
                 Section("Squad 群聊") {
                     ForEach(groups.squads) { thread in
@@ -124,14 +136,23 @@ struct ThreadRowView: View {
     var body: some View {
         HStack(spacing: 8) {
             AgentAvatarView(
-                symbol: thread.isGroup ? "person.3.fill" : (thread.primaryAgent?.avatarSymbol ?? "sparkles"),
+                symbol: thread.isGroup
+                    ? "person.3.fill"
+                    : (thread.kind == .issue ? "doc.text.magnifyingglass" : (thread.primaryAgent?.avatarSymbol ?? "sparkles")),
                 status: thread.isGroup ? nil : thread.primaryAgent?.status,
                 size: 30,
-                tint: thread.isGroup ? .purple : .accentColor
+                tint: thread.isGroup ? .purple : (thread.kind == .issue ? .orange : .accentColor)
             )
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
+                    if let identifier = thread.issueIdentifier, !identifier.isEmpty {
+                        Text(identifier)
+                            .font(.caption2.monospaced())
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Text(thread.title)
                         .font(.callout)
                         .fontWeight(.medium)
@@ -283,8 +304,8 @@ private struct WorkspaceSwitcherView: View {
     }
 
     private var subtitle: String {
-        let workspaceId = workspace.activeProfile?.workspaceId ?? "未配置"
-        return "\(workspaceId) · \(mode.displayLabel)"
+        let workspaceLabel = workspace.activeProfile?.workspaceDisplayLabel ?? "未配置"
+        return "\(workspaceLabel) · \(mode.displayLabel)"
     }
 }
 

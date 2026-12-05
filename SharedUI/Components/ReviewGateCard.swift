@@ -64,6 +64,10 @@ public struct ReviewGateCard: View {
                 onViewDiff: onViewDiff,
                 onRequestChanges: onRequestChanges
             )
+
+            Text("注：Approve 仅将 Multica Issue 状态标记为 Done，不会自动合并 GitHub PR。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -170,9 +174,9 @@ private struct ReviewGateActions: View {
     private var approveButton: some View {
         Button(action: onApprove) {
             if status == .approved {
-                Label("Approved & Merged", systemImage: "checkmark.circle.fill")
+                Label("Approved (Issue Done)", systemImage: "checkmark.circle.fill")
             } else {
-                Text("Approve & Merge")
+                Text("Approve (Mark Done)")
             }
         }
         .buttonStyle(.borderedProminent)

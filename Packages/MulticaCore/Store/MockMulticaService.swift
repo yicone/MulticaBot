@@ -23,9 +23,10 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         ServerProfile(
             id: deterministicUUID("10000000-0000-0000-0000-000000000001"),
             name: "Multica Cloud (Demo)",
-            baseURL: safeURL("https://cloud.multica.dev"),
+            baseURL: ServerProfile.defaultCloudBaseURL,
             apiToken: "",
-            workspaceId: "ws-demo-multica"
+            workspaceId: "ws-demo-multica",
+            workspaceSlug: "demo-workspace"
         )
     }
 

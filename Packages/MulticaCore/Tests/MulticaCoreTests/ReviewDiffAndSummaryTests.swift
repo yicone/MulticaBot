@@ -42,61 +42,102 @@ final class ReviewDiffAndSummaryTests: XCTestCase {
     func testLoadDiffFailureIsReportedAndRetryable() async throws {
         let auth = AuthManager.inMemory()
         try await auth.upsertProfile(
-            ServerProfile.cloud(name: "Cloud", baseURL: URL(string: "https://cloud.multica.dev")!, workspaceId: "ws"),
-            token: "placeholder-token"
+            ServerProfile.cloud(name: "Cloud", workspaceId: "ws", workspaceSlug: "ws-slug"),
+            token: "mul_placeholder"
         )
         let transport = MockHTTPTransport { request in
             (
-                Data(#"{"error":{"code":"diff_unavailable","message":"Diff is not ready"}}"#.utf8),
+                Data(#"{"error":{"code":"diff_unavailable","message":"PR service unavailable"}}"#.utf8),
                 HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
             )
         }
         let chatStore = ChatStore(service: MulticaAPIClient(authManager: auth, transport: transport))
 
-        await chatStore.loadDiff(forIssueId: "ISS-9", in: "thread-1")
+        await chatStore.loadDiff(forIssueId: "ISS-9", in: "issue:ISS-9")
         guard case .failed(let message) = chatStore.diffState(forIssueId: "ISS-9") else {
             return XCTFail("Expected a failed diff state")
         }
-        XCTAssertTrue(message.contains("Diff is not ready"))
+        XCTAssertTrue(message.contains("PR service unavailable"))
 
         await transport.setHandler { request in
-            (
-                Data("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n".utf8),
-                HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/x-diff"])!
+            if request.url?.host == "api.github.com" {
+                return (
+                    Data("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n".utf8),
+                    HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/plain"])!
+                )
+            }
+            let prPayload = """
+            {
+              "pull_requests": [
+                {
+                  "id": "pr-9",
+                  "provider": "github",
+                  "repo_owner": "acme",
+                  "repo_name": "repo",
+                  "number": 9,
+                  "title": "Update a.txt",
+                  "state": "open",
+                  "html_url": "https://github.com/acme/repo/pull/9"
+                }
+              ]
+            }
+            """
+            return (
+                Data(prPayload.utf8),
+                HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
             )
         }
-        await chatStore.loadDiff(forIssueId: "ISS-9", in: "thread-1")
+        await chatStore.loadDiff(forIssueId: "ISS-9", in: "issue:ISS-9")
         guard case .loaded(let files) = chatStore.diffState(forIssueId: "ISS-9") else {
             return XCTFail("Expected the retry to load")
         }
         XCTAssertEqual(files.map(\.path), ["a.txt"])
-
-        let request = await transport.lastRequest()
-        XCTAssertEqual(
-            request?.url?.absoluteString,
-            "https://cloud.multica.dev/api/v1/issues/ISS-9/diff?thread_id=thread-1&workspace_id=ws"
-        )
-        XCTAssertEqual(request?.httpMethod, "GET")
+        XCTAssertEqual(chatStore.pullRequests(forIssueId: "ISS-9").first?.displayReference, "acme/repo#9")
     }
 
-    func testAPIClientFetchDiffAcceptsJSONEnvelope() async throws {
+    @MainActor
+    func testLoadDiffFallsBackToPRSummaryWhenPrivateRepoDiffUnavailable() async throws {
         let auth = AuthManager.inMemory()
         try await auth.upsertProfile(
-            ServerProfile.cloud(name: "Cloud", baseURL: URL(string: "https://cloud.multica.dev")!, workspaceId: "ws"),
-            token: "placeholder-token"
+            ServerProfile.cloud(name: "Cloud", workspaceId: "ws", workspaceSlug: "ws-slug"),
+            token: "mul_placeholder"
         )
         let transport = MockHTTPTransport { request in
-            (
-                Data(#"{"data":{"unified_diff":"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"}}"#.utf8),
+            if request.url?.host == "api.github.com" {
+                return (
+                    Data(#"{"message":"Not Found"}"#.utf8),
+                    HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                )
+            }
+            let prPayload = """
+            {
+              "pull_requests": [
+                {
+                  "id": "pr-7",
+                  "provider": "github",
+                  "repo_owner": "acme",
+                  "repo_name": "secret-repo",
+                  "number": 7,
+                  "title": "Private fix",
+                  "state": "open",
+                  "html_url": "https://github.com/acme/secret-repo/pull/7",
+                  "checks_rollup": "success"
+                }
+              ]
+            }
+            """
+            return (
+                Data(prPayload.utf8),
                 HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             )
         }
-        let client = MulticaAPIClient(authManager: auth, transport: transport)
-        let text = try await client.fetchDiff(forIssueId: "ISS 7/a", in: "")
-        XCTAssertEqual(DiffParser().parse(text).first?.path, "x")
-
-        let request = await transport.lastRequest()
-        XCTAssertEqual(request?.url?.absoluteString, "https://cloud.multica.dev/api/v1/issues/ISS%207%2Fa/diff?workspace_id=ws")
+        let chatStore = ChatStore(service: MulticaAPIClient(authManager: auth, transport: transport))
+        await chatStore.loadDiff(forIssueId: "ISS-7", in: "issue:ISS-7")
+        guard case .loadedPRFallback(let prs, let notice) = chatStore.diffState(forIssueId: "ISS-7") else {
+            return XCTFail("Expected PR fallback state")
+        }
+        XCTAssertEqual(prs.first?.displayReference, "acme/secret-repo#7")
+        XCTAssertTrue(notice.contains("GitHub PAT"))
     }
 
     @MainActor
@@ -144,24 +185,28 @@ final class ReviewDiffAndSummaryTests: XCTestCase {
     func testResolveReviewWithoutLoadedCardCallsServiceDirectly() async throws {
         let auth = AuthManager.inMemory()
         try await auth.upsertProfile(
-            ServerProfile.cloud(name: "Cloud", baseURL: URL(string: "https://cloud.multica.dev")!, workspaceId: "ws"),
-            token: "placeholder-token"
+            ServerProfile.cloud(name: "Cloud", workspaceId: "ws", workspaceSlug: "ws-slug"),
+            token: "mul_placeholder"
         )
         let transport = MockHTTPTransport { request in
-            (Data(), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            if request.url?.path == "/api/issue-statuses" {
+                let statuses = #"[{"id":"st-done","slug":"done","name":"Done","category":"completed"}]"#
+                return (Data(statuses.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            return (Data("{}".utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
         let chatStore = ChatStore(service: MulticaAPIClient(authManager: auth, transport: transport))
 
-        let accepted = await chatStore.resolveReview(issueId: "ISS-77", in: "thread-9", decision: .approved)
+        let accepted = await chatStore.resolveReview(issueId: "ISS-77", in: "issue:ISS-77", decision: .approved)
         XCTAssertTrue(accepted)
         let request = await transport.lastRequest()
-        XCTAssertEqual(request?.httpMethod, "POST")
-        XCTAssertEqual(request?.url?.path, "/api/v1/issues/ISS-77/review/approve")
+        XCTAssertEqual(request?.httpMethod, "PUT")
+        XCTAssertEqual(request?.url?.path, "/api/issues/ISS-77")
 
         await transport.setHandler { request in
             (Data(), HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
         }
-        let failed = await chatStore.resolveReview(issueId: "ISS-77", in: "thread-9", decision: .rejected)
+        let failed = await chatStore.resolveReview(issueId: "ISS-77", in: "issue:ISS-77", decision: .rejected)
         XCTAssertFalse(failed)
         XCTAssertNotNil(chatStore.lastErrorMessage)
     }

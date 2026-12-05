@@ -96,12 +96,26 @@ public protocol MulticaServiceProtocol: Sendable {
     ) async throws
     /// Unified diff text for the changes under review on `issueId`.
     func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String
+    /// Pull requests linked to an issue (`GET /api/issues/{id}/pull-requests`).
+    func fetchPullRequests(forIssueId issueId: String) async throws -> [MulticaPullRequest]
+    /// PR summary + optional GitHub unified diff (`pr_plus_github_diff` strategy).
+    func fetchIssueDiff(forIssueId issueId: String, in threadId: String) async throws -> IssueDiffResult
 }
 
 public extension MulticaServiceProtocol {
     func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String {
         _ = (issueId, threadId)
         throw MulticaAPIError.notImplemented
+    }
+
+    func fetchPullRequests(forIssueId issueId: String) async throws -> [MulticaPullRequest] {
+        _ = issueId
+        return []
+    }
+
+    func fetchIssueDiff(forIssueId issueId: String, in threadId: String) async throws -> IssueDiffResult {
+        let diffText = try await fetchDiff(forIssueId: issueId, in: threadId)
+        return IssueDiffResult(files: DiffParser().parse(diffText), pullRequests: [], fallbackNotice: nil)
     }
 
     func steerAgent(
@@ -134,26 +148,42 @@ public final class URLSessionHTTPTransport: HTTPTransporting, Sendable {
 
 public struct MulticaAPIConfiguration: Sendable, Equatable {
     public var apiPathPrefix: String
+    public var wsPath: String
     public var eventsPath: String
     public var requestTimeout: TimeInterval
     public var sendWorkspaceHeader: Bool
     public var includeWorkspaceQueryParam: Bool
     public var allowEmptyToken: Bool
+    public var clientVersion: String
 
     public init(
-        apiPathPrefix: String = "/api/v1",
+        apiPathPrefix: String = "/api",
+        wsPath: String = "/ws",
         eventsPath: String = "/api/v1/events/stream",
         requestTimeout: TimeInterval = 30,
         sendWorkspaceHeader: Bool = true,
-        includeWorkspaceQueryParam: Bool = true,
-        allowEmptyToken: Bool = false
+        includeWorkspaceQueryParam: Bool = false,
+        allowEmptyToken: Bool = false,
+        clientVersion: String = "0.2.0"
     ) {
         self.apiPathPrefix = apiPathPrefix
+        self.wsPath = wsPath
         self.eventsPath = eventsPath
         self.requestTimeout = requestTimeout
         self.sendWorkspaceHeader = sendWorkspaceHeader
         self.includeWorkspaceQueryParam = includeWorkspaceQueryParam
         self.allowEmptyToken = allowEmptyToken
+        self.clientVersion = clientVersion
+    }
+
+    static var clientPlatformName: String {
+        #if os(macOS)
+        return "macos"
+        #elseif os(iOS)
+        return "ios"
+        #else
+        return "swift"
+        #endif
     }
 }
 
@@ -237,7 +267,7 @@ public struct BlockerAnswerResponse: Sendable, Equatable {
 public enum MulticaIdentifierNormalizer: Sendable {
     /// Converts a wire identifier string into a `UUID`.
     /// If the string is already a valid UUID, returns it directly; otherwise derives
-    /// a stable deterministic UUID so REST fetches and SSE updates match cleanly.
+    /// a stable deterministic UUID so REST fetches and realtime updates match cleanly.
     public static func uuid(from raw: String) -> UUID {
         if let parsed = UUID(uuidString: raw) {
             return parsed
@@ -255,7 +285,6 @@ public enum MulticaIdentifierNormalizer: Sendable {
             bytes[i] = UInt8((h1 >> (i * 8)) & 0xFF)
             bytes[i + 8] = UInt8((h2 >> (i * 8)) & 0xFF)
         }
-        // Mark as version 5 / RFC 4122 variant bits for valid UUID representation.
         bytes[6] = (bytes[6] & 0x0F) | 0x50
         bytes[8] = (bytes[8] & 0x3F) | 0x80
         return UUID(uuid: (
@@ -315,11 +344,11 @@ enum WireStatusParser: Sendable {
         switch raw.lowercased().replacingOccurrences(of: "-", with: "_") {
         case "idle", "ready":
             return .idle
-        case "running", "in_progress", "busy", "executing":
+        case "working", "running", "in_progress", "busy", "executing":
             return .running
-        case "waiting_review", "waitingreview", "in_review", "review":
+        case "blocked", "waiting_review", "waitingreview", "in_review", "review":
             return .waitingReview
-        case "offline", "disconnected", "stopped":
+        case "offline", "error", "disconnected", "stopped":
             return .offline
         default:
             return AgentStatus(rawValue: raw) ?? .offline
@@ -343,11 +372,11 @@ enum WireStatusParser: Sendable {
         switch raw.lowercased().replacingOccurrences(of: "-", with: "_") {
         case "pending", "in_review", "open":
             return .pending
-        case "approved", "merged":
+        case "approved", "done", "completed", "merged":
             return .approved
-        case "changes_requested", "changesrequested", "needs_changes":
+        case "changes_requested", "changesrequested", "needs_changes", "in_progress":
             return .changesRequested
-        case "rejected", "closed", "declined":
+        case "rejected", "cancelled", "canceled", "closed", "declined":
             return .rejected
         default:
             return ReviewDecision(rawValue: raw) ?? .pending
@@ -355,34 +384,52 @@ enum WireStatusParser: Sendable {
     }
 }
 
-// MARK: - Wire DTOs
+// MARK: - Wire DTOs (Real Multica Contract)
 
 struct WireAgentDTO: Decodable, Sendable {
     let id: String
     let name: String
-    let role: String
-    let model: String
-    let runtimeId: String
-    let status: String
+    let role: String?
+    let runtimeProvider: String?
+    let systemKey: String?
+    let model: String?
+    let description: String?
+    let runtimeId: String?
+    let status: String?
     let avatarSymbol: String?
+    let archivedAt: Date?
 
     func toDomain() -> AgentContact {
-        AgentContact(
+        let resolvedRole = nonEmpty(role)
+            ?? nonEmpty(runtimeProvider)
+            ?? nonEmpty(systemKey)
+            ?? "agent"
+        let resolvedModel = nonEmpty(model)
+            ?? nonEmpty(runtimeProvider)
+            ?? "Multica Agent"
+        return AgentContact(
             id: id,
             name: name,
-            role: role,
-            model: model,
-            runtimeId: runtimeId,
-            status: WireStatusParser.agentStatus(from: status),
-            avatarSymbol: avatarSymbol ?? Self.defaultSymbol(for: role)
+            role: resolvedRole,
+            model: resolvedModel,
+            runtimeId: runtimeId ?? "",
+            status: WireStatusParser.agentStatus(from: status ?? "offline"),
+            avatarSymbol: nonEmpty(avatarSymbol) ?? Self.defaultSymbol(for: resolvedRole)
         )
+    }
+
+    private func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
     }
 
     private static func defaultSymbol(for role: String) -> String {
         switch role.lowercased() {
-        case "claude": return "sparkles"
-        case "codex": return "terminal"
+        case "claude", "anthropic": return "sparkles"
+        case "codex", "openai": return "terminal"
         case "cursor": return "chevron.left.forwardslash.chevron.right"
+        case "opencode", "openclaw": return "wrench.and.screwdriver"
         default: return "cpu"
         }
     }
@@ -390,42 +437,327 @@ struct WireAgentDTO: Decodable, Sendable {
 
 struct WireRuntimeDTO: Decodable, Sendable {
     let id: String
-    let hostname: String
-    let os: String
-    let status: String
-    let activeRunCount: Int
-    let maxConcurrency: Int
+    let name: String?
+    let customName: String?
+    let hostname: String?
+    let deviceInfo: String?
+    let os: String?
+    let provider: String?
+    let runtimeMode: String?
+    let status: String?
+    let activeRunCount: Int?
+    let maxConcurrentTasks: Int?
+    let maxConcurrency: Int?
 
-    func toDomain() -> RuntimeNode {
-        RuntimeNode(
+    func toDomain(activeRunCountOverride: Int? = nil) -> RuntimeNode {
+        let resolvedHost = nonEmpty(customName)
+            ?? nonEmpty(name)
+            ?? nonEmpty(hostname)
+            ?? id
+        let resolvedOS = nonEmpty(deviceInfo)
+            ?? nonEmpty(os)
+            ?? nonEmpty(provider)
+            ?? (runtimeMode == "cloud" ? "Multica Cloud" : "Unknown OS")
+        let resolvedActive = activeRunCountOverride ?? activeRunCount ?? 0
+        let resolvedMax = max(1, maxConcurrentTasks ?? maxConcurrency ?? 1)
+        return RuntimeNode(
             id: id,
-            hostname: hostname,
-            os: os,
-            status: WireStatusParser.runtimeStatus(from: status),
-            activeRunCount: activeRunCount,
-            maxConcurrency: maxConcurrency
+            hostname: resolvedHost,
+            os: resolvedOS,
+            status: WireStatusParser.runtimeStatus(from: status ?? "offline"),
+            activeRunCount: resolvedActive,
+            maxConcurrency: resolvedMax
+        )
+    }
+
+    private func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+}
+
+struct WireAgentTaskDTO: Decodable, Sendable {
+    let id: String
+    let agentId: String?
+    let runtimeId: String?
+    let issueId: String?
+    let chatSessionId: String?
+    let status: String
+    let errorMessage: String?
+    let createdAt: Date?
+    let startedAt: Date?
+    let completedAt: Date?
+
+    var isActive: Bool {
+        switch status.lowercased() {
+        case "queued", "dispatched", "waiting_local_directory", "running":
+            return true
+        default:
+            return false
+        }
+    }
+
+    var isCompleted: Bool { !isActive }
+
+    var stepLabel: String {
+        switch status.lowercased() {
+        case "queued": return "已加入执行队列"
+        case "dispatched": return "正在派发到 Runtime"
+        case "waiting_local_directory": return "等待本机工作目录就绪"
+        case "running": return "Agent 执行中"
+        case "completed": return "执行完成"
+        case "failed": return errorMessage.flatMap { $0.isEmpty ? nil : "执行失败：\($0)" } ?? "执行失败"
+        case "cancelled", "canceled": return "任务已取消"
+        default: return status
+        }
+    }
+
+    var elapsedSeconds: Int {
+        guard let start = startedAt ?? createdAt else { return 0 }
+        let end = completedAt ?? Date()
+        return max(0, Int(end.timeIntervalSince(start)))
+    }
+}
+
+struct WireTaskMessageDTO: Decodable, Sendable {
+    let id: String?
+    let taskId: String?
+    let seq: Int?
+    let type: String?
+    let tool: String?
+    let content: String?
+    let output: String?
+    let createdAt: Date?
+
+    var formattedLogLine: String? {
+        let kind = (type ?? "text").lowercased()
+        switch kind {
+        case "tool_use":
+            return "[tool] \(tool ?? "tool")"
+        case "tool_result":
+            let snippet = (output ?? content ?? "").replacingOccurrences(of: "\n", with: " ")
+            return "[result \(tool ?? "tool")] \(String(snippet.prefix(140)))"
+        case "thinking":
+            let snippet = (content ?? "").replacingOccurrences(of: "\n", with: " ")
+            guard !snippet.isEmpty else { return nil }
+            return "[thinking] \(String(snippet.prefix(140)))"
+        case "error":
+            return "[error] \(content ?? "unknown error")"
+        case "text":
+            return nil
+        default:
+            return content.map { "[\(kind)] \($0)" }
+        }
+    }
+}
+
+struct WireChatSessionDTO: Decodable, Sendable {
+    let id: String
+    let agentId: String?
+    let title: String?
+    let status: String?
+    let unreadCount: Int?
+    let createdAt: Date?
+    let updatedAt: Date?
+    let lastMessageAt: Date?
+}
+
+struct WireChatMessageDTO: Decodable, Sendable {
+    let id: String
+    let sessionId: String?
+    let role: String?
+    let content: String?
+    let agentId: String?
+    let senderName: String?
+    let createdAt: Date?
+
+    func toDomain(defaultAgent: AgentContact? = nil) -> ChatMessageItem {
+        let normalizedRole = (role ?? "assistant").lowercased()
+        let timestamp = createdAt ?? Date()
+        let messageId = MulticaIdentifierNormalizer.uuid(from: id)
+        if normalizedRole == "user" || normalizedRole == "member" {
+            return ChatMessageItem.userPrompt(
+                id: messageId,
+                createdAt: timestamp,
+                text: content ?? ""
+            )
+        }
+        return ChatMessageItem.agentText(
+            id: messageId,
+            createdAt: timestamp,
+            senderAgentId: agentId ?? defaultAgent?.id,
+            senderName: senderName ?? defaultAgent?.name,
+            markdown: content ?? "",
+            isStreaming: false
         )
     }
 }
 
-struct WireThreadDTO: Decodable, Sendable {
+struct WireIssueDTO: Decodable, Sendable {
     let id: String
+    let identifier: String?
     let title: String
-    let isGroup: Bool?
-    let participants: [WireAgentDTO]?
-    let activeIssueId: String?
-    let unreadCount: Int?
-    let lastActivityAt: Date?
+    let description: String?
+    let status: String
+    let assigneeType: String?
+    let assigneeId: String?
+    let createdAt: Date?
+    let updatedAt: Date?
+}
 
-    func toDomain() -> ChatThread {
-        ChatThread(
+struct WireIssueListEnvelope: Decodable, Sendable {
+    let issues: [WireIssueDTO]
+    let total: Int?
+}
+
+struct WireCommentDTO: Decodable, Sendable {
+    let id: String
+    let issueId: String?
+    let authorType: String?
+    let authorId: String?
+    let authorName: String?
+    let content: String
+    let type: String?
+    let createdAt: Date?
+
+    func toDomain(agentLookup: [String: AgentContact]) -> ChatMessageItem {
+        let normalizedAuthor = (authorType ?? "member").lowercased()
+        let timestamp = createdAt ?? Date()
+        let messageId = MulticaIdentifierNormalizer.uuid(from: id)
+        if normalizedAuthor == "member" || normalizedAuthor == "user" {
+            return ChatMessageItem.userPrompt(
+                id: messageId,
+                createdAt: timestamp,
+                text: content
+            )
+        }
+        let resolvedName = authorName ?? authorId.flatMap { agentLookup[$0]?.name }
+        return ChatMessageItem.agentText(
+            id: messageId,
+            createdAt: timestamp,
+            senderAgentId: authorId,
+            senderName: resolvedName,
+            markdown: content,
+            isStreaming: false
+        )
+    }
+}
+
+struct WirePullRequestDTO: Decodable, Sendable {
+    let id: String
+    let provider: String?
+    let repoOwner: String?
+    let repoName: String?
+    let repoFullName: String?
+    let number: Int
+    let title: String
+    let htmlUrl: String?
+    let url: String?
+    let state: String?
+    let branch: String?
+    let headBranch: String?
+    let mergeable: Bool?
+    let mergeStateStatus: String?
+    let checksRollup: String?
+    let checksStatus: String?
+    let checksTotal: Int?
+    let checksPassed: Int?
+    let checksFailed: Int?
+    let checksRunning: Int?
+    let additions: Int?
+    let deletions: Int?
+    let changedFiles: Int?
+
+    func toDomain() -> MulticaPullRequest {
+        var resolvedOwner = repoOwner ?? ""
+        var resolvedRepo = repoName ?? ""
+        if (resolvedOwner.isEmpty || resolvedRepo.isEmpty),
+           let full = repoFullName {
+            let parts = full.split(separator: "/", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                if resolvedOwner.isEmpty { resolvedOwner = parts[0] }
+                if resolvedRepo.isEmpty { resolvedRepo = parts[1] }
+            }
+        }
+        let resolvedURLString = htmlUrl ?? url
+        let resolvedURL = resolvedURLString.flatMap(URL.init(string:))
+        if (resolvedOwner.isEmpty || resolvedRepo.isEmpty),
+           let host = resolvedURL?.host?.lowercased(),
+           host == "github.com",
+           let pathComponents = resolvedURL?.pathComponents.filter({ $0 != "/" }),
+           pathComponents.count >= 2 {
+            if resolvedOwner.isEmpty { resolvedOwner = pathComponents[0] }
+            if resolvedRepo.isEmpty { resolvedRepo = pathComponents[1] }
+        }
+        return MulticaPullRequest(
             id: id,
+            provider: provider ?? "github",
+            repoOwner: resolvedOwner,
+            repoName: resolvedRepo,
+            number: number,
             title: title,
-            isGroup: isGroup ?? ((participants?.count ?? 0) > 1),
-            participants: (participants ?? []).map { $0.toDomain() },
-            activeIssueId: activeIssueId,
-            unreadCount: unreadCount ?? 0,
-            lastActivityAt: lastActivityAt ?? Date()
+            state: state ?? "open",
+            htmlUrl: resolvedURL,
+            branch: branch ?? headBranch,
+            mergeable: mergeable,
+            mergeStateStatus: mergeStateStatus,
+            checksRollup: checksRollup ?? checksStatus,
+            checksTotal: checksTotal,
+            checksPassed: checksPassed,
+            checksFailed: checksFailed,
+            checksRunning: checksRunning,
+            additions: additions,
+            deletions: deletions,
+            changedFiles: changedFiles
+        )
+    }
+}
+
+struct WirePullRequestsEnvelope: Decodable, Sendable {
+    let pullRequests: [WirePullRequestDTO]
+    let autoComplete: Bool?
+}
+
+struct WireAppRequestDTO: Decodable, Sendable {
+    let id: String
+    let status: String
+    let issueId: String?
+    let chatSessionId: String?
+    let agentId: String?
+    let appName: String?
+    let connectorName: String?
+    let toolName: String?
+    let action: String?
+    let summary: String?
+    let description: String?
+    let createdAt: Date?
+
+    func toBlockerMessage() -> ChatMessageItem {
+        let appLabel = appName ?? connectorName ?? "Connected App"
+        let toolLabel = toolName ?? action ?? "tool call"
+        let detail = summary ?? description
+        let prompt: String
+        if let detail, !detail.isEmpty {
+            prompt = "[\(appLabel)] 请求执行 `\(toolLabel)`：\(detail)"
+        } else {
+            prompt = "[\(appLabel)] 请求审批执行 `\(toolLabel)`。"
+        }
+        let selected: String?
+        switch status.lowercased() {
+        case "approved": selected = "Approve"
+        case "rejected": selected = "Reject"
+        default: selected = nil
+        }
+        return ChatMessageItem.blockerQuestion(
+            id: MulticaIdentifierNormalizer.uuid(from: "app-req-\(id)"),
+            createdAt: createdAt ?? Date(),
+            senderAgentId: agentId,
+            senderName: appLabel,
+            issueId: "app-request:\(id)",
+            prompt: prompt,
+            options: ["Approve", "Reject"],
+            selectedOption: selected
         )
     }
 }
@@ -437,23 +769,15 @@ struct WireMessageDTO: Decodable, Sendable {
     let createdAt: Date?
     let senderAgentId: String?
     let senderName: String?
-
-    // userPrompt
     let text: String?
     let attachments: [URL]?
-
-    // agentText
     let markdown: String?
     let isStreaming: Bool?
-
-    // liveRunStatus
     let runId: String?
     let currentStep: String?
     let elapsedSeconds: Int?
     let logs: [String]?
     let isCompleted: Bool?
-
-    // reviewGate & blockerQuestion
     let issueId: String?
     let title: String?
     let filesChanged: Int?
@@ -461,7 +785,6 @@ struct WireMessageDTO: Decodable, Sendable {
     let deletions: Int?
     let summary: String?
     let status: String?
-
     let prompt: String?
     let options: [String]?
     let selectedOption: String?
@@ -470,7 +793,6 @@ struct WireMessageDTO: Decodable, Sendable {
         guard let rawType = (type ?? kind)?.lowercased().replacingOccurrences(of: "-", with: "_") else {
             return nil
         }
-
         let resolvedId = id.map(MulticaIdentifierNormalizer.uuid(from:)) ?? UUID()
         let timestamp = createdAt ?? Date()
 
@@ -483,7 +805,6 @@ struct WireMessageDTO: Decodable, Sendable {
                 senderName: senderName ?? "You",
                 content: .userPrompt(text: text ?? "", attachments: attachments ?? [])
             )
-
         case "agent_text", "agenttext", "assistant", "agent":
             return ChatMessageItem(
                 id: resolvedId,
@@ -492,7 +813,6 @@ struct WireMessageDTO: Decodable, Sendable {
                 senderName: senderName,
                 content: .agentText(markdown: markdown ?? text ?? "", isStreaming: isStreaming ?? false)
             )
-
         case "live_run_status", "liverunstatus", "run_status":
             return ChatMessageItem(
                 id: resolvedId,
@@ -507,7 +827,6 @@ struct WireMessageDTO: Decodable, Sendable {
                     isCompleted: isCompleted ?? false
                 )
             )
-
         case "review_gate", "reviewgate":
             return ChatMessageItem(
                 id: resolvedId,
@@ -524,7 +843,6 @@ struct WireMessageDTO: Decodable, Sendable {
                     status: status.map(WireStatusParser.reviewDecision(from:)) ?? .pending
                 )
             )
-
         case "blocker_question", "blockerquestion", "blocker":
             return ChatMessageItem(
                 id: resolvedId,
@@ -538,86 +856,39 @@ struct WireMessageDTO: Decodable, Sendable {
                     selectedOption: selectedOption
                 )
             )
-
         default:
             return nil
         }
     }
 }
 
-// MARK: - Request / Response Wire Payloads
+// MARK: - Request / Response Payloads
 
-private struct SendMessageRequestBody: Encodable, Sendable {
-    let text: String
-    let attachments: [String]
-    let workspaceId: String?
+private struct ChatMessagePostBody: Encodable, Sendable {
+    let content: String
+    let steer: Bool
+    let submissionId: String
 }
 
-private struct SteerRequestBody: Encodable, Sendable {
-    let message: String
-    let attachments: [String]
-    let runId: String?
-    let workspaceId: String?
+private struct ChatMessagePostResponse: Decodable, Sendable {
+    let message: WireChatMessageDTO?
+    let task: WireAgentTaskDTO?
+    let taskId: String?
 }
 
-private struct ReviewActionRequestBody: Encodable, Sendable {
-    let decision: String
-    let threadId: String
-    let comment: String?
-    let workspaceId: String?
+private struct IssueCommentPostBody: Encodable, Sendable {
+    let content: String
+    let type: String
+    let steerTaskIds: [String]?
 }
 
-private struct BlockerAnswerRequestBody: Encodable, Sendable {
-    let option: String
-    let threadId: String
-    let workspaceId: String?
+private struct TaskSupplementPostBody: Encodable, Sendable {
+    let content: String
+    let clientRequestId: String
 }
 
-private struct WireSendMessageResponse: Decodable, Sendable {
-    let threadId: String?
-    let runId: String?
-    let issueId: String?
-    let agentId: String?
-    let message: WireMessageDTO?
-}
-
-private struct WireSteerResponse: Decodable, Sendable {
-    let threadId: String?
-    let runId: String?
-    let accepted: Bool?
-    let message: WireMessageDTO?
-}
-
-private struct WireReviewActionResponse: Decodable, Sendable {
-    let issueId: String?
-    let status: String?
-    let decision: String?
-    let updatedAt: Date?
-}
-
-private struct WireBlockerAnswerResponse: Decodable, Sendable {
-    let issueId: String?
-    let selectedOption: String?
-    let accepted: Bool?
-}
-
-private struct WireDiffPayload: Decodable, Sendable {
-    struct Body: Decodable, Sendable {
-        let diff: String?
-        let patch: String?
-        let unifiedDiff: String?
-
-        var text: String? { diff ?? patch ?? unifiedDiff }
-    }
-
-    let diff: String?
-    let patch: String?
-    let unifiedDiff: String?
-    let data: Body?
-
-    var resolvedText: String? {
-        diff ?? patch ?? unifiedDiff ?? data?.text
-    }
+private struct IssueStatusUpdateBody: Encodable, Sendable {
+    let status: String
 }
 
 private struct WireErrorPayload: Decodable, Sendable {
@@ -633,10 +904,7 @@ private struct WireErrorPayload: Decodable, Sendable {
     let detail: String?
 
     private enum CodingKeys: String, CodingKey {
-        case error
-        case code
-        case message
-        case detail
+        case error, code, message, detail
     }
 
     init(from decoder: any Decoder) throws {
@@ -653,13 +921,8 @@ private struct WireErrorPayload: Decodable, Sendable {
         }
     }
 
-    var resolvedCode: String? {
-        error?.code ?? code
-    }
-
-    var resolvedMessage: String? {
-        error?.message ?? message ?? detail ?? errorString
-    }
+    var resolvedCode: String? { error?.code ?? code }
+    var resolvedMessage: String? { error?.message ?? message ?? detail ?? errorString }
 }
 
 private struct GenericEnvelope<T: Decodable>: Decodable {
@@ -670,26 +933,60 @@ private struct GenericEnvelope<T: Decodable>: Decodable {
     let threads: T?
     let issues: T?
     let messages: T?
+    let workspaces: T?
+    let statuses: T?
+    let appRequests: T?
 
     var value: T? {
-        data ?? items ?? agents ?? runtimes ?? threads ?? issues ?? messages
+        if let v = data { return v }
+        if let v = items { return v }
+        if let v = agents { return v }
+        if let v = runtimes { return v }
+        if let v = threads { return v }
+        if let v = issues { return v }
+        if let v = messages { return v }
+        if let v = workspaces { return v }
+        if let v = statuses { return v }
+        if let v = appRequests { return v }
+        return nil
+    }
+}
+
+private actor MulticaClientCache {
+    private var issueStatusesByWorkspace: [String: [MulticaIssueStatus]] = [:]
+    private var cachedAgents: [String: AgentContact] = [:]
+
+    func statuses(for workspaceKey: String) -> [MulticaIssueStatus]? {
+        issueStatusesByWorkspace[workspaceKey]
+    }
+
+    func setStatuses(_ statuses: [MulticaIssueStatus], for workspaceKey: String) {
+        issueStatusesByWorkspace[workspaceKey] = statuses
+    }
+
+    func agentsById() -> [String: AgentContact] {
+        cachedAgents
+    }
+
+    func setAgents(_ agents: [AgentContact]) {
+        cachedAgents = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
     }
 }
 
 // MARK: - MulticaAPIClient
 
-/// Live HTTP client for connecting to a Multica Cloud or self-hosted backend.
-///
-/// Supports dynamic Cloud / Self-hosted `ServerProfile` switching via `AuthManaging`,
-/// automatic Bearer token injection, structured error mapping, and deterministic
-/// transport injection (`HTTPTransporting`) for unit tests.
+/// Live HTTP client aligned with the official Multica REST API (`/api` prefix):
+/// - `Authorization: Bearer <token>` + `X-Workspace-Slug` / `X-Workspace-ID`
+/// - Dual-track sessions: Direct Chat (`/api/chat/sessions`) + Active/In-Review Issues (`/api/issues`)
+/// - PR summary + optional GitHub unified diff (`pr_plus_github_diff`)
+/// - Review transitions (`PUT /api/issues/{id}` + comments respecting `GET /api/issue-statuses`)
+/// - Blocker resolution (`AppRequest` approve/reject + `blocked` issue comments)
 public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
     public let configuration: MulticaAPIConfiguration
     private let authManager: any AuthManaging
     private let transport: any HTTPTransporting
+    private let cache = MulticaClientCache()
 
-    /// Preferred initializer wired to `AuthManaging` so switching active Cloud/Self-hosted
-    /// profiles automatically updates subsequent requests and Bearer tokens.
     public init(
         authManager: any AuthManaging,
         transport: any HTTPTransporting = URLSessionHTTPTransport(),
@@ -700,7 +997,6 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         self.configuration = configuration
     }
 
-    /// Backwards-compatible initializer bound to a single `ServerProfile` + `AuthTokenStoring`.
     public convenience init(
         profile: ServerProfile,
         tokenStore: any AuthTokenStoring = KeychainAuthManager(),
@@ -719,75 +1015,473 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         await authManager.activeProfile()
     }
 
-    // MARK: - Core Fetch Endpoints
+    // MARK: - Authentication & Workspace Discovery
+
+    public func fetchMe(baseURL: URL? = nil, apiToken: String? = nil) async throws -> MulticaUser {
+        let request = try await buildAccountRequest(
+            method: "GET",
+            relativePath: "me",
+            explicitBaseURL: baseURL,
+            explicitToken: apiToken
+        )
+        let data = try await execute(request)
+        return try decodeStrictObject(MulticaUser.self, from: data)
+    }
+
+    public func fetchWorkspaces(baseURL: URL? = nil, apiToken: String? = nil) async throws -> [MulticaWorkspace] {
+        let request = try await buildAccountRequest(
+            method: "GET",
+            relativePath: "workspaces",
+            explicitBaseURL: baseURL,
+            explicitToken: apiToken
+        )
+        let data = try await execute(request)
+        return try decodeStrictCollection(MulticaWorkspace.self, from: data)
+    }
+
+    /// Tests connectivity to a Multica Cloud or Self-hosted server, returning structured
+    /// diagnostics distinguishing:
+    /// 1. Network unreachable (DNS / refused / timeout / TLS / offline / ATS)
+    /// 2. Authentication failed (401 / 403 / empty or invalid token)
+    /// 3. JSON schema / decode mismatch (HTML / unexpected JSON shape)
+    /// 4. Connected successfully (authenticated user + discovered Workspaces)
+    public func testConnection(baseURL: URL, apiToken: String) async -> MulticaConnectionTestResult {
+        guard let scheme = baseURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = baseURL.host,
+              !host.isEmpty else {
+            return .networkUnreachable(
+                message: "无效的服务器地址：请填写完整的 http:// 或 https:// URL。",
+                detail: baseURL.absoluteString
+            )
+        }
+
+        let trimmedToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedToken.isEmpty && !configuration.allowEmptyToken {
+            return .authenticationFailed(
+                statusCode: nil,
+                message: "缺少 Multica PAT Token，请先在下方输入以 mul_ 开头的访问令牌。"
+            )
+        }
+
+        let user: MulticaUser
+        do {
+            user = try await fetchMe(baseURL: baseURL, apiToken: trimmedToken)
+        } catch {
+            return classifyConnectionError(error, endpoint: "/api/me")
+        }
+
+        do {
+            let workspaces = try await fetchWorkspaces(baseURL: baseURL, apiToken: trimmedToken)
+            return .success(user: user, workspaces: workspaces)
+        } catch {
+            return classifyConnectionError(error, endpoint: "/api/workspaces")
+        }
+    }
+
+    public func fetchIssueStatuses(forceRefresh: Bool = false) async throws -> [MulticaIssueStatus] {
+        let profile = try await resolveActiveProfile()
+        let cacheKey = "\(profile.baseURL.absoluteString)|\(profile.workspaceSlug ?? profile.workspaceId)"
+        if !forceRefresh, let cached = await cache.statuses(for: cacheKey) {
+            return cached
+        }
+        let request = try makeJSONRequest(
+            profile: profile,
+            method: "GET",
+            relativePath: "issue-statuses",
+            extraQueryItems: [],
+            bodyData: nil,
+            includeWorkspaceHeaders: true
+        )
+        let data = try await execute(request)
+        let statuses: [MulticaIssueStatus] = try decodeCollection(from: data)
+        await cache.setStatuses(statuses, for: cacheKey)
+        return statuses
+    }
+
+    // MARK: - Agents & Runtimes
 
     public func fetchAgents() async throws -> [AgentContact] {
         let request = try await buildRequest(method: "GET", relativePath: "agents")
         let data = try await execute(request)
         let dtos: [WireAgentDTO] = try decodeCollection(from: data)
-        return dtos.map { $0.toDomain() }
+        let agents = dtos
+            .filter { $0.archivedAt == nil }
+            .map { $0.toDomain() }
+        await cache.setAgents(agents)
+        return agents
     }
 
     public func fetchRuntimes() async throws -> [RuntimeNode] {
-        let request = try await buildRequest(method: "GET", relativePath: "runtimes")
-        let data = try await execute(request)
-        let dtos: [WireRuntimeDTO] = try decodeCollection(from: data)
-        return dtos.map { $0.toDomain() }
-    }
+        let runtimesRequest = try await buildRequest(method: "GET", relativePath: "runtimes")
+        let runtimesData = try await execute(runtimesRequest)
+        let dtos: [WireRuntimeDTO] = try decodeCollection(from: runtimesData)
 
-    public func fetchThreads() async throws -> [ChatThread] {
-        let request = try await buildRequest(method: "GET", relativePath: "threads")
-        let data = try await execute(request)
-        let dtos: [WireThreadDTO] = try decodeCollection(from: data)
-        return dtos.map { $0.toDomain() }
-    }
-
-    public func fetchMessages(for threadId: String) async throws -> [ChatMessageItem] {
-        let encodedThreadId = encodePathSegment(threadId)
-        let request = try await buildRequest(method: "GET", relativePath: "threads/\(encodedThreadId)/messages")
-        let data = try await execute(request)
-
-        // Prefer wire DTO format; fall back to native `ChatMessageItem` encoding if server mirrors domain schema.
-        if let wireItems: [WireMessageDTO] = try? decodeCollection(from: data) {
-            let mapped = wireItems.compactMap { $0.toDomain() }
-            if !mapped.isEmpty || wireItems.isEmpty {
-                return mapped
+        // Best-effort snapshot fetch to derive accurate per-runtime `activeRunCount`.
+        var activeCountByRuntime: [String: Int] = [:]
+        if let snapshotRequest = try? await buildRequest(method: "GET", relativePath: "agent-task-snapshot"),
+           let snapshotData = try? await execute(snapshotRequest),
+           let tasks: [WireAgentTaskDTO] = try? decodeCollection(from: snapshotData) {
+            for task in tasks where task.isActive {
+                if let runtimeId = task.runtimeId, !runtimeId.isEmpty {
+                    activeCountByRuntime[runtimeId, default: 0] += 1
+                }
             }
         }
-        return try decodeCollection(from: data)
+
+        return dtos.map { dto in
+            let overrideCount = activeCountByRuntime[dto.id] ?? (activeCountByRuntime.isEmpty ? dto.activeRunCount : 0)
+            return dto.toDomain(activeRunCountOverride: overrideCount)
+        }
     }
 
-    // MARK: - Send Message & Steer Running Agent
+    // MARK: - Dual-Track Threads (`Direct Chat` + `Active/In-Review Issues`)
+
+    public func fetchThreads() async throws -> [ChatThread] {
+        var agentLookup = await cache.agentsById()
+        if agentLookup.isEmpty, let fetchedAgents = try? await fetchAgents() {
+            agentLookup = Dictionary(uniqueKeysWithValues: fetchedAgents.map { ($0.id, $0) })
+        }
+
+        let chatRequest = try await buildRequest(
+            method: "GET",
+            relativePath: "chat/sessions",
+            extraQueryItems: [URLQueryItem(name: "status", value: "active")]
+        )
+        let issuesRequest = try await buildRequest(
+            method: "GET",
+            relativePath: "issues",
+            extraQueryItems: [URLQueryItem(name: "limit", value: "50")]
+        )
+
+        var threads: [ChatThread] = []
+        var firstError: Error?
+
+        // 1. Direct Chat Sessions (`/api/chat/sessions?status=active`)
+        do {
+            let chatData = try await execute(chatRequest)
+            let sessions: [WireChatSessionDTO] = try decodeCollection(from: chatData)
+            for session in sessions {
+                let agent = session.agentId.flatMap { agentLookup[$0] }
+                let resolvedTitle = nonEmpty(session.title) ?? agent?.name ?? "Direct Chat"
+                let lastActivity = session.lastMessageAt ?? session.updatedAt ?? session.createdAt ?? Date()
+                threads.append(
+                    ChatThread(
+                        id: ChatThread.directChatThreadId(sessionId: session.id),
+                        title: resolvedTitle,
+                        isGroup: false,
+                        kind: .directChat,
+                        participants: agent.map { [$0] } ?? [],
+                        activeIssueId: nil,
+                        issueIdentifier: nil,
+                        unreadCount: session.unreadCount ?? 0,
+                        lastActivityAt: lastActivity
+                    )
+                )
+            }
+        } catch {
+            firstError = error
+        }
+
+        // 2. Active / In-Review / Blocked Issues (`/api/issues`)
+        do {
+            let issuesData = try await execute(issuesRequest)
+            let issues = try decodeIssues(from: issuesData)
+            let relevantIssues = issues.filter { issue in
+                let normalized = issue.status.lowercased()
+                return normalized != "done" && normalized != "cancelled" && normalized != "canceled"
+            }
+            for issue in relevantIssues {
+                let agent = issue.assigneeId.flatMap { agentLookup[$0] }
+                let normalizedStatus = issue.status.lowercased()
+                let needsAttention = (normalizedStatus == "in_review" || normalizedStatus == "blocked")
+                let lastActivity = issue.updatedAt ?? issue.createdAt ?? Date()
+                threads.append(
+                    ChatThread(
+                        id: ChatThread.issueThreadId(issueId: issue.id),
+                        title: issue.title,
+                        isGroup: false,
+                        kind: .issue,
+                        participants: agent.map { [$0] } ?? [],
+                        activeIssueId: issue.id,
+                        issueIdentifier: issue.identifier,
+                        unreadCount: needsAttention ? 1 : 0,
+                        lastActivityAt: lastActivity
+                    )
+                )
+            }
+        } catch {
+            if firstError == nil && threads.isEmpty {
+                firstError = error
+            }
+        }
+
+        if threads.isEmpty, let firstError {
+            throw firstError
+        }
+
+        return threads.sorted { lhs, rhs in
+            lhs.lastActivityAt > rhs.lastActivityAt
+        }
+    }
+
+    // MARK: - Dual-Track Messages
+
+    public func fetchMessages(for threadId: String) async throws -> [ChatMessageItem] {
+        var agentLookup = await cache.agentsById()
+        if agentLookup.isEmpty, let fetchedAgents = try? await fetchAgents() {
+            agentLookup = Dictionary(uniqueKeysWithValues: fetchedAgents.map { ($0.id, $0) })
+        }
+
+        if threadId.hasPrefix(ChatThread.directChatIDPrefix) {
+            let sessionId = ChatThread.extractResourceId(from: threadId)
+            return try await fetchDirectChatMessages(sessionId: sessionId, agentLookup: agentLookup)
+        } else if threadId.hasPrefix(ChatThread.issueIDPrefix) {
+            let issueId = ChatThread.extractResourceId(from: threadId)
+            return try await fetchIssueMessages(issueId: issueId, agentLookup: agentLookup)
+        } else {
+            // Bare ID: try Direct Chat first, fallback to Issue if 404.
+            do {
+                return try await fetchDirectChatMessages(sessionId: threadId, agentLookup: agentLookup)
+            } catch MulticaAPIError.notFound {
+                return try await fetchIssueMessages(issueId: threadId, agentLookup: agentLookup)
+            }
+        }
+    }
+
+    private func fetchDirectChatMessages(
+        sessionId: String,
+        agentLookup: [String: AgentContact]
+    ) async throws -> [ChatMessageItem] {
+        let encodedId = encodePathSegment(sessionId)
+        let request = try await buildRequest(method: "GET", relativePath: "chat/sessions/\(encodedId)/messages")
+        let data = try await execute(request)
+        let wireMessages: [WireChatMessageDTO] = try decodeCollection(from: data)
+        var items = wireMessages.map { dto in
+            dto.toDomain(defaultAgent: dto.agentId.flatMap { agentLookup[$0] })
+        }
+
+        // Best-effort pending task pill for active streaming / execution state.
+        if let pendingRequest = try? await buildRequest(method: "GET", relativePath: "chat/sessions/\(encodedId)/pending-task"),
+           let pendingData = try? await execute(pendingRequest),
+           !pendingData.isEmpty,
+           let pendingTask = try? decodeObject(WireAgentTaskDTO.self, from: pendingData),
+           pendingTask.isActive {
+            let logs = await fetchTaskLogLines(taskId: pendingTask.id)
+            let agent = pendingTask.agentId.flatMap { agentLookup[$0] }
+            items.append(
+                ChatMessageItem.liveRunStatus(
+                    id: MulticaIdentifierNormalizer.uuid(from: "task-run-\(pendingTask.id)"),
+                    createdAt: pendingTask.startedAt ?? pendingTask.createdAt ?? Date(),
+                    senderAgentId: pendingTask.agentId,
+                    senderName: agent?.name,
+                    runId: pendingTask.id,
+                    currentStep: pendingTask.stepLabel,
+                    elapsedSeconds: pendingTask.elapsedSeconds,
+                    logs: logs,
+                    isCompleted: false
+                )
+            )
+        }
+
+        // Best-effort pending AppRequests for this chat session.
+        let appRequests = await fetchPendingAppRequests(matchingChatSessionId: sessionId, issueId: nil)
+        items.append(contentsOf: appRequests.map { $0.toBlockerMessage() })
+
+        return items.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    private func fetchIssueMessages(
+        issueId: String,
+        agentLookup: [String: AgentContact]
+    ) async throws -> [ChatMessageItem] {
+        let encodedId = encodePathSegment(issueId)
+        let issueRequest = try await buildRequest(method: "GET", relativePath: "issues/\(encodedId)")
+        let commentsRequest = try await buildRequest(method: "GET", relativePath: "issues/\(encodedId)/comments")
+
+        let issueData = try await execute(issueRequest)
+        let issue: WireIssueDTO = try decodeObject(WireIssueDTO.self, from: issueData)
+
+        let commentsData = try await execute(commentsRequest)
+        let comments: [WireCommentDTO] = try decodeCollection(from: commentsData)
+
+        var items: [ChatMessageItem] = []
+
+        // Issue description as opening context prompt.
+        let headerText: String
+        if let desc = nonEmpty(issue.description) {
+            let prefix = issue.identifier.map { "**\($0)** — " } ?? ""
+            headerText = "\(prefix)\(issue.title)\n\n\(desc)"
+        } else {
+            let prefix = issue.identifier.map { "**\($0)** — " } ?? ""
+            headerText = "\(prefix)\(issue.title)"
+        }
+        items.append(
+            ChatMessageItem.userPrompt(
+                id: MulticaIdentifierNormalizer.uuid(from: "issue-desc-\(issue.id)"),
+                createdAt: issue.createdAt ?? Date(),
+                text: headerText
+            )
+        )
+
+        items.append(contentsOf: comments.map { $0.toDomain(agentLookup: agentLookup) })
+
+        // Best-effort task runs (`GET /api/issues/{id}/task-runs`) + latest task logs.
+        if let runsRequest = try? await buildRequest(method: "GET", relativePath: "issues/\(encodedId)/task-runs"),
+           let runsData = try? await execute(runsRequest),
+           let runs: [WireAgentTaskDTO] = try? decodeCollection(from: runsData) {
+            let recentRuns = Array(runs.suffix(3))
+            for run in recentRuns {
+                let logs = (run.id == recentRuns.last?.id) ? await fetchTaskLogLines(taskId: run.id) : []
+                let agent = run.agentId.flatMap { agentLookup[$0] }
+                items.append(
+                    ChatMessageItem.liveRunStatus(
+                        id: MulticaIdentifierNormalizer.uuid(from: "task-run-\(run.id)"),
+                        createdAt: run.startedAt ?? run.createdAt ?? Date(),
+                        senderAgentId: run.agentId,
+                        senderName: agent?.name,
+                        runId: run.id,
+                        currentStep: run.stepLabel,
+                        elapsedSeconds: run.elapsedSeconds,
+                        logs: logs,
+                        isCompleted: run.isCompleted
+                    )
+                )
+            }
+        }
+
+        // Best-effort pending AppRequests for this issue.
+        let appRequests = await fetchPendingAppRequests(matchingChatSessionId: nil, issueId: issue.id)
+        items.append(contentsOf: appRequests.map { $0.toBlockerMessage() })
+
+        // Synthesize Review Gate card for `in_review` issues (enriched with PR stats if present).
+        let normalizedStatus = issue.status.lowercased()
+        let assignee = issue.assigneeId.flatMap { agentLookup[$0] }
+        if normalizedStatus == "in_review" {
+            let prs = (try? await fetchPullRequests(forIssueId: issue.id)) ?? []
+            let totalFiles = prs.compactMap(\.changedFiles).reduce(0, +)
+            let totalAdditions = prs.compactMap(\.additions).reduce(0, +)
+            let totalDeletions = prs.compactMap(\.deletions).reduce(0, +)
+            let prSummary: String
+            if let firstPR = prs.first {
+                let ciSuffix = firstPR.checksSummaryText.map { "（\($0)）" } ?? ""
+                prSummary = "关联 PR \(firstPR.displayReference)\(ciSuffix)。点击 Approve 仅将 Issue 标记为 Done，不会自动合并 GitHub PR。"
+            } else {
+                prSummary = "Issue 处于 In Review 状态。点击 Approve 仅将 Issue 标记为 Done，不会自动合并 GitHub PR。"
+            }
+            let displayTitle = issue.identifier.map { "\($0): \(issue.title)" } ?? issue.title
+            items.append(
+                ChatMessageItem.reviewGate(
+                    id: MulticaIdentifierNormalizer.uuid(from: "review-\(issue.id)"),
+                    createdAt: issue.updatedAt ?? Date(),
+                    senderAgentId: issue.assigneeId,
+                    senderName: assignee?.name,
+                    issueId: issue.id,
+                    title: displayTitle,
+                    filesChanged: totalFiles,
+                    additions: totalAdditions,
+                    deletions: totalDeletions,
+                    summary: prSummary,
+                    status: .pending
+                )
+            )
+        } else if normalizedStatus == "blocked" {
+            let displayRef = issue.identifier ?? issue.id
+            items.append(
+                ChatMessageItem.blockerQuestion(
+                    id: MulticaIdentifierNormalizer.uuid(from: "blocker-\(issue.id)"),
+                    createdAt: issue.updatedAt ?? Date(),
+                    senderAgentId: issue.assigneeId,
+                    senderName: assignee?.name,
+                    issueId: issue.id,
+                    prompt: "Issue \(displayRef)（\(issue.title)）当前处于 Blocked 状态，请选择处理方式或直接发送评论补充信息。",
+                    options: ["继续执行 (In Progress)", "取消任务"],
+                    selectedOption: nil
+                )
+            )
+        }
+
+        return items.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    private func fetchTaskLogLines(taskId: String) async -> [String] {
+        let encoded = encodePathSegment(taskId)
+        guard let req = try? await buildRequest(method: "GET", relativePath: "tasks/\(encoded)/messages"),
+              let data = try? await execute(req),
+              let wireMessages: [WireTaskMessageDTO] = try? decodeCollection(from: data) else {
+            return []
+        }
+        return wireMessages.compactMap(\.formattedLogLine)
+    }
+
+    private func fetchPendingAppRequests(
+        matchingChatSessionId chatSessionId: String?,
+        issueId: String?
+    ) async -> [WireAppRequestDTO] {
+        guard let req = try? await buildRequest(method: "GET", relativePath: "app-requests"),
+              let data = try? await execute(req),
+              let requests: [WireAppRequestDTO] = try? decodeCollection(from: data) else {
+            return []
+        }
+        return requests.filter { item in
+            guard item.status.lowercased() == "pending" else { return false }
+            if let chatSessionId, item.chatSessionId == chatSessionId { return true }
+            if let issueId, item.issueId == issueId { return true }
+            return false
+        }
+    }
+
+    // MARK: - Dual-Track Send Message & Steer Running Agent
 
     public func postMessage(
         text: String,
         attachments: [URL] = [],
-        in threadId: String
+        in threadId: String,
+        steer: Bool = false
     ) async throws -> SendMessageResponse {
-        let profile = try await resolveActiveProfile()
-        let encodedThreadId = encodePathSegment(threadId)
-        let body = SendMessageRequestBody(
-            text: text,
-            attachments: attachments.map(\.absoluteString),
-            workspaceId: profile.workspaceId.isEmpty ? nil : profile.workspaceId
+        let content = formattedContentWithAttachments(text: text, attachments: attachments)
+
+        if threadId.hasPrefix(ChatThread.issueIDPrefix) {
+            let issueId = ChatThread.extractResourceId(from: threadId)
+            return try await postIssueComment(content: content, issueId: issueId, threadId: threadId, steerTaskIds: nil)
+        }
+
+        let sessionId = ChatThread.extractResourceId(from: threadId)
+        let encodedId = encodePathSegment(sessionId)
+        let body = ChatMessagePostBody(
+            content: content,
+            steer: steer,
+            submissionId: UUID().uuidString.lowercased()
         )
         let request = try await buildRequest(
             method: "POST",
-            relativePath: "threads/\(encodedThreadId)/messages",
+            relativePath: "chat/sessions/\(encodedId)/messages",
             body: body
         )
         let data = try await execute(request)
         guard !data.isEmpty else {
             return SendMessageResponse(threadId: threadId)
         }
-        let wire: WireSendMessageResponse = try decodeObject(from: data)
-        return SendMessageResponse(
-            threadId: wire.threadId ?? threadId,
-            message: wire.message?.toDomain(),
-            runId: wire.runId,
-            issueId: wire.issueId,
-            agentId: wire.agentId
-        )
+        if let wrapped = try? decodeObject(ChatMessagePostResponse.self, from: data),
+           (wrapped.message != nil || wrapped.task != nil || wrapped.taskId != nil) {
+            return SendMessageResponse(
+                threadId: threadId,
+                message: wrapped.message?.toDomain(),
+                runId: wrapped.task?.id ?? wrapped.taskId,
+                issueId: nil,
+                agentId: wrapped.task?.agentId ?? wrapped.message?.agentId
+            )
+        }
+        if let directMsg = try? decodeObject(WireChatMessageDTO.self, from: data) {
+            return SendMessageResponse(
+                threadId: threadId,
+                message: directMsg.toDomain(),
+                runId: nil,
+                issueId: nil,
+                agentId: directMsg.agentId
+            )
+        }
+        return SendMessageResponse(threadId: threadId)
     }
 
     public func sendMessage(
@@ -795,13 +1489,22 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         attachments: [URL],
         in threadId: String
     ) async throws -> AsyncStream<ChatStreamUpdate> {
-        let response = try await postMessage(text: text, attachments: attachments, in: threadId)
+        let response = try await postMessage(text: text, attachments: attachments, in: threadId, steer: false)
         return AsyncStream { continuation in
             if let agentId = response.agentId {
                 continuation.yield(.agentStatusChanged(agentId: agentId, status: .running))
             }
-            if let message = response.message {
-                continuation.yield(.upsertMessage(message))
+            if let runId = response.runId {
+                continuation.yield(
+                    .updateRunStatus(
+                        messageId: MulticaIdentifierNormalizer.uuid(from: "task-run-\(runId)"),
+                        runId: runId,
+                        currentStep: "已加入执行队列",
+                        elapsedSeconds: 0,
+                        appendLog: "[queue] Task \(runId) queued",
+                        isCompleted: false
+                    )
+                )
             }
             continuation.finish()
         }
@@ -813,29 +1516,76 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         in threadId: String,
         runId: String? = nil
     ) async throws -> SteerResponse {
-        let profile = try await resolveActiveProfile()
-        let encodedThreadId = encodePathSegment(threadId)
-        let body = SteerRequestBody(
-            message: message,
-            attachments: attachments.map(\.absoluteString),
-            runId: runId,
-            workspaceId: profile.workspaceId.isEmpty ? nil : profile.workspaceId
-        )
-        let request = try await buildRequest(
-            method: "POST",
-            relativePath: "threads/\(encodedThreadId)/steer",
-            body: body
-        )
-        let data = try await execute(request)
-        guard !data.isEmpty else {
-            return SteerResponse(threadId: threadId, runId: runId, accepted: true)
+        let content = formattedContentWithAttachments(text: message, attachments: attachments)
+
+        if threadId.hasPrefix(ChatThread.issueIDPrefix) {
+            let issueId = ChatThread.extractResourceId(from: threadId)
+            // Primary Issue steering path: POST /api/issues/{id}/tasks/{taskId}/supplements
+            if let runId, !runId.isEmpty {
+                let encodedIssue = encodePathSegment(issueId)
+                let encodedTask = encodePathSegment(runId)
+                let body = TaskSupplementPostBody(
+                    content: content,
+                    clientRequestId: UUID().uuidString.lowercased()
+                )
+                let supplementReq = try await buildRequest(
+                    method: "POST",
+                    relativePath: "issues/\(encodedIssue)/tasks/\(encodedTask)/supplements",
+                    body: body
+                )
+                do {
+                    _ = try await execute(supplementReq)
+                    return SteerResponse(threadId: threadId, runId: runId, accepted: true, message: nil)
+                } catch let apiError as MulticaAPIError {
+                    // Fallback to comment with `steer_task_ids` when turn ended (409), unsupported (412), or 404.
+                    let shouldFallbackToComment: Bool
+                    switch apiError {
+                    case .httpError(let code, _, _) where code == 409 || code == 412:
+                        shouldFallbackToComment = true
+                    case .notFound:
+                        shouldFallbackToComment = true
+                    default:
+                        shouldFallbackToComment = false
+                    }
+                    if shouldFallbackToComment {
+                        let commentResp = try await postIssueComment(
+                            content: content,
+                            issueId: issueId,
+                            threadId: threadId,
+                            steerTaskIds: [runId]
+                        )
+                        return SteerResponse(
+                            threadId: threadId,
+                            runId: runId,
+                            accepted: true,
+                            message: commentResp.message
+                        )
+                    }
+                    throw apiError
+                }
+            }
+
+            let commentResp = try await postIssueComment(
+                content: content,
+                issueId: issueId,
+                threadId: threadId,
+                steerTaskIds: runId.map { [$0] }
+            )
+            return SteerResponse(
+                threadId: threadId,
+                runId: runId,
+                accepted: true,
+                message: commentResp.message
+            )
         }
-        let wire: WireSteerResponse = try decodeObject(from: data)
+
+        // Direct Chat steering: POST /api/chat/sessions/{id}/messages with `steer: true`
+        let sent = try await postMessage(text: message, attachments: attachments, in: threadId, steer: true)
         return SteerResponse(
-            threadId: wire.threadId ?? threadId,
-            runId: wire.runId ?? runId,
-            accepted: wire.accepted ?? true,
-            message: wire.message?.toDomain()
+            threadId: threadId,
+            runId: sent.runId ?? runId,
+            accepted: true,
+            message: sent.message
         )
     }
 
@@ -847,14 +1597,55 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
     ) async throws -> AsyncStream<ChatStreamUpdate> {
         let response = try await steer(message: text, attachments: attachments, in: threadId, runId: runId)
         return AsyncStream { continuation in
-            if let message = response.message {
-                continuation.yield(.upsertMessage(message))
+            if let runId = response.runId {
+                continuation.yield(
+                    .updateRunStatus(
+                        messageId: MulticaIdentifierNormalizer.uuid(from: "task-run-\(runId)"),
+                        runId: runId,
+                        currentStep: "已发送实时纠偏指令",
+                        elapsedSeconds: 0,
+                        appendLog: "[steer] \(text)",
+                        isCompleted: false
+                    )
+                )
             }
             continuation.finish()
         }
     }
 
-    // MARK: - Review Gate Actions (Approve / Reject / Request Changes)
+    private func postIssueComment(
+        content: String,
+        issueId: String,
+        threadId: String,
+        steerTaskIds: [String]?
+    ) async throws -> SendMessageResponse {
+        let encodedIssue = encodePathSegment(issueId)
+        let body = IssueCommentPostBody(
+            content: content,
+            type: "comment",
+            steerTaskIds: steerTaskIds
+        )
+        let request = try await buildRequest(
+            method: "POST",
+            relativePath: "issues/\(encodedIssue)/comments",
+            body: body
+        )
+        let data = try await execute(request)
+        var parsedMessage: ChatMessageItem?
+        if !data.isEmpty, let commentDTO = try? decodeObject(WireCommentDTO.self, from: data) {
+            let lookup = await cache.agentsById()
+            parsedMessage = commentDTO.toDomain(agentLookup: lookup)
+        }
+        return SendMessageResponse(
+            threadId: threadId,
+            message: parsedMessage,
+            runId: steerTaskIds?.first,
+            issueId: issueId,
+            agentId: nil
+        )
+    }
+
+    // MARK: - Review Gate Actions (`PUT /api/issues/{id}` + `POST /api/issues/{id}/comments`)
 
     @discardableResult
     public func approveReviewGate(
@@ -862,28 +1653,13 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         in threadId: String,
         comment: String? = nil
     ) async throws -> ReviewActionResponse {
-        try await postReviewAction(
-            endpointSuffix: "approve",
-            decision: .approved,
-            issueId: issueId,
-            in: threadId,
-            comment: comment
-        )
-    }
-
-    @discardableResult
-    public func rejectReviewGate(
-        issueId: String,
-        in threadId: String,
-        reason: String? = nil
-    ) async throws -> ReviewActionResponse {
-        try await postReviewAction(
-            endpointSuffix: "reject",
-            decision: .rejected,
-            issueId: issueId,
-            in: threadId,
-            comment: reason
-        )
+        let cleanId = ChatThread.extractResourceId(from: issueId)
+        if let note = nonEmpty(comment) {
+            _ = try await postIssueComment(content: note, issueId: cleanId, threadId: threadId, steerTaskIds: nil)
+        }
+        let targetSlug = await resolveIssueStatusSlug(preferred: "done", category: "completed")
+        try await updateIssueStatus(issueId: cleanId, statusSlug: targetSlug)
+        return ReviewActionResponse(issueId: cleanId, decision: .approved, updatedAt: Date())
     }
 
     @discardableResult
@@ -892,13 +1668,27 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         in threadId: String,
         comment: String? = nil
     ) async throws -> ReviewActionResponse {
-        try await postReviewAction(
-            endpointSuffix: "request-changes",
-            decision: .changesRequested,
-            issueId: issueId,
-            in: threadId,
-            comment: comment
-        )
+        let cleanId = ChatThread.extractResourceId(from: issueId)
+        let feedback = nonEmpty(comment) ?? "Request Changes：请根据 Review 反馈修改后重新提交。"
+        _ = try await postIssueComment(content: feedback, issueId: cleanId, threadId: threadId, steerTaskIds: nil)
+        let targetSlug = await resolveIssueStatusSlug(preferred: "in_progress", category: "started")
+        try await updateIssueStatus(issueId: cleanId, statusSlug: targetSlug)
+        return ReviewActionResponse(issueId: cleanId, decision: .changesRequested, updatedAt: Date())
+    }
+
+    @discardableResult
+    public func rejectReviewGate(
+        issueId: String,
+        in threadId: String,
+        reason: String? = nil
+    ) async throws -> ReviewActionResponse {
+        let cleanId = ChatThread.extractResourceId(from: issueId)
+        if let note = nonEmpty(reason) {
+            _ = try await postIssueComment(content: note, issueId: cleanId, threadId: threadId, steerTaskIds: nil)
+        }
+        let targetSlug = await resolveIssueStatusSlug(preferred: "cancelled", category: "canceled")
+        try await updateIssueStatus(issueId: cleanId, statusSlug: targetSlug)
+        return ReviewActionResponse(issueId: cleanId, decision: .rejected, updatedAt: Date())
     }
 
     public func submitReviewDecision(
@@ -919,7 +1709,34 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         }
     }
 
-    // MARK: - Blocker Question Answer
+    private func resolveIssueStatusSlug(preferred: String, category: String) async -> String {
+        guard let statuses = try? await fetchIssueStatuses(), !statuses.isEmpty else {
+            return preferred
+        }
+        if let exact = statuses.first(where: { $0.slug.lowercased() == preferred.lowercased() }) {
+            return exact.slug
+        }
+        if preferred == "cancelled",
+           let usSpelling = statuses.first(where: { $0.slug.lowercased() == "canceled" }) {
+            return usSpelling.slug
+        }
+        if let byCategory = statuses.first(where: { $0.category?.lowercased() == category.lowercased() }) {
+            return byCategory.slug
+        }
+        return preferred
+    }
+
+    private func updateIssueStatus(issueId: String, statusSlug: String) async throws {
+        let encodedIssue = encodePathSegment(issueId)
+        let request = try await buildRequest(
+            method: "PUT",
+            relativePath: "issues/\(encodedIssue)",
+            body: IssueStatusUpdateBody(status: statusSlug)
+        )
+        _ = try await execute(request)
+    }
+
+    // MARK: - Blocker Question Answer (`AppRequest` approve/reject + `blocked` issue comments)
 
     @discardableResult
     public func answerBlockerQuestion(
@@ -927,28 +1744,37 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         for issueId: String,
         in threadId: String
     ) async throws -> BlockerAnswerResponse {
-        let profile = try await resolveActiveProfile()
-        let encodedIssueId = encodePathSegment(issueId)
-        let body = BlockerAnswerRequestBody(
-            option: option,
-            threadId: threadId,
-            workspaceId: profile.workspaceId.isEmpty ? nil : profile.workspaceId
-        )
-        let request = try await buildRequest(
-            method: "POST",
-            relativePath: "issues/\(encodedIssueId)/blocker/answer",
-            body: body
-        )
-        let data = try await execute(request)
-        guard !data.isEmpty else {
+        // 1. AppRequest approval flow (`POST /api/app-requests/{id}/approve|reject`)
+        if issueId.hasPrefix("app-request:") {
+            let appRequestId = String(issueId.dropFirst("app-request:".count))
+            let encodedId = encodePathSegment(appRequestId)
+            let lower = option.lowercased()
+            let action = (lower.contains("reject") || lower.contains("deny") || option.contains("拒绝") || option.contains("取消"))
+                ? "reject"
+                : "approve"
+            let request = try await buildRequest(
+                method: "POST",
+                relativePath: "app-requests/\(encodedId)/\(action)"
+            )
+            _ = try await execute(request)
             return BlockerAnswerResponse(issueId: issueId, selectedOption: option, accepted: true)
         }
-        let wire: WireBlockerAnswerResponse = try decodeObject(from: data)
-        return BlockerAnswerResponse(
-            issueId: wire.issueId ?? issueId,
-            selectedOption: wire.selectedOption ?? option,
-            accepted: wire.accepted ?? true
+
+        // 2. Blocked Issue flow: post reply comment + transition status
+        let cleanIssueId = ChatThread.extractResourceId(from: issueId)
+        _ = try await postIssueComment(
+            content: "阻塞回复：\(option)",
+            issueId: cleanIssueId,
+            threadId: threadId,
+            steerTaskIds: nil
         )
+        let lower = option.lowercased()
+        let isCancel = lower.contains("cancel") || lower.contains("reject") || option.contains("取消") || option.contains("拒绝")
+        let targetSlug = isCancel
+            ? await resolveIssueStatusSlug(preferred: "cancelled", category: "canceled")
+            : await resolveIssueStatusSlug(preferred: "in_progress", category: "started")
+        try await updateIssueStatus(issueId: cleanIssueId, statusSlug: targetSlug)
+        return BlockerAnswerResponse(issueId: cleanIssueId, selectedOption: option, accepted: true)
     }
 
     public func answerBlocker(
@@ -959,7 +1785,192 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         _ = try await answerBlockerQuestion(option: option, for: issueId, in: threadId)
     }
 
-    // MARK: - SSE Request Builder
+    // MARK: - Pull Requests & GitHub Unified Diff (`pr_plus_github_diff`)
+
+    public func fetchPullRequests(forIssueId issueId: String) async throws -> [MulticaPullRequest] {
+        let cleanIssueId = ChatThread.extractResourceId(from: issueId)
+        let encodedIssue = encodePathSegment(cleanIssueId)
+        let request = try await buildRequest(
+            method: "GET",
+            relativePath: "issues/\(encodedIssue)/pull-requests"
+        )
+        let data = try await execute(request)
+        let decoder = MulticaJSONCoding.makeDecoder()
+        if let envelope = try? decoder.decode(WirePullRequestsEnvelope.self, from: data) {
+            return envelope.pullRequests.map { $0.toDomain() }
+        }
+        let dtos: [WirePullRequestDTO] = try decodeCollection(from: data)
+        return dtos.map { $0.toDomain() }
+    }
+
+    /// Implements the `pr_plus_github_diff` strategy:
+    /// 1. Fetches linked PRs from `GET /api/issues/{id}/pull-requests`
+    /// 2. For GitHub PRs, attempts `GET https://api.github.com/repos/{owner}/{repo}/pulls/{number}`
+    ///    with `Accept: application/vnd.github.v3.diff` (and optional Keychain GitHub PAT if configured)
+    /// 3. Falls back cleanly to PR summary + CI status + external link when repo is private or unavailable.
+    public func fetchIssueDiff(forIssueId issueId: String, in threadId: String) async throws -> IssueDiffResult {
+        _ = threadId
+        let pullRequests = try await fetchPullRequests(forIssueId: issueId)
+        guard !pullRequests.isEmpty else {
+            return IssueDiffResult(
+                files: [],
+                pullRequests: [],
+                fallbackNotice: "该 Issue 暂未关联 Pull Request。Multica 后端不提供独立文件 Diff 接口，关联 PR 后可在此查看变更。"
+            )
+        }
+
+        let preferredPR = pullRequests.first(where: { $0.isGitHub && $0.state.lowercased() == "open" })
+            ?? pullRequests.first(where: { $0.isGitHub })
+            ?? pullRequests[0]
+
+        guard let diffAPIURL = preferredPR.githubDiffAPIURL else {
+            return IssueDiffResult(
+                files: [],
+                pullRequests: pullRequests,
+                fallbackNotice: "关联的 PR (\(preferredPR.displayReference)) 不是标准 GitHub PR 地址，请通过外部链接查看完整 Diff。"
+            )
+        }
+
+        let githubPAT = try? await authManager.githubToken()
+        var ghRequest = URLRequest(url: diffAPIURL)
+        ghRequest.httpMethod = "GET"
+        ghRequest.timeoutInterval = configuration.requestTimeout
+        ghRequest.setValue("application/vnd.github.v3.diff", forHTTPHeaderField: "Accept")
+        ghRequest.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        ghRequest.setValue("MulticaBot/\(configuration.clientVersion)", forHTTPHeaderField: "User-Agent")
+        if let githubPAT, !githubPAT.isEmpty {
+            ghRequest.setValue("Bearer \(githubPAT)", forHTTPHeaderField: "Authorization")
+        }
+
+        do {
+            let (data, response) = try await transport.data(for: ghRequest)
+            guard let http = response as? HTTPURLResponse else {
+                return IssueDiffResult(
+                    files: [],
+                    pullRequests: pullRequests,
+                    fallbackNotice: "GitHub API 返回了无效响应，已降级为 PR 摘要视图。"
+                )
+            }
+            if (200...299).contains(http.statusCode),
+               let diffText = String(data: data, encoding: .utf8),
+               !diffText.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
+                let parsedFiles = DiffParser().parse(diffText)
+                return IssueDiffResult(
+                    files: parsedFiles,
+                    pullRequests: pullRequests,
+                    fallbackNotice: nil
+                )
+            }
+
+            let hasPAT = !(githubPAT ?? "").isEmpty
+            let fallbackNotice: String
+            switch http.statusCode {
+            case 401, 403:
+                fallbackNotice = hasPAT
+                    ? "GitHub PAT 权限不足或已触发限流 (HTTP \(http.statusCode))，已展示 PR 摘要；请检查设置中的 GitHub PAT 或直接打开 GitHub 查看。"
+                    : "GitHub 拒绝匿名拉取 Diff (HTTP \(http.statusCode))。如为私有仓库，请在设置中配置可选的 GitHub PAT，或点击下方链接在浏览器中查看。"
+            case 404:
+                fallbackNotice = hasPAT
+                    ? "未在 GitHub 找到 \(preferredPR.displayReference) (HTTP 404)，请确认 GitHub PAT 具备对应私有仓库的 repo/pull_requests 读取权限。"
+                    : "仓库可能是私有的或 PR 不存在 (HTTP 404)。在设置中填入只读 GitHub PAT 即可内联查看私有仓库 Diff，或点击链接跳转 GitHub。"
+            default:
+                fallbackNotice = "从 GitHub 拉取 Diff 失败 (HTTP \(http.statusCode))，已降级展示 PR 摘要与外部链接。"
+            }
+            return IssueDiffResult(
+                files: [],
+                pullRequests: pullRequests,
+                fallbackNotice: fallbackNotice
+            )
+        } catch {
+            return IssueDiffResult(
+                files: [],
+                pullRequests: pullRequests,
+                fallbackNotice: "无法连接 GitHub 获取 Diff（\(error.localizedDescription)），已降级展示 PR 摘要与外部链接。"
+            )
+        }
+    }
+
+    public func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String {
+        let pullRequests = try await fetchPullRequests(forIssueId: issueId)
+        guard let preferredPR = pullRequests.first(where: { $0.isGitHub }),
+              let diffAPIURL = preferredPR.githubDiffAPIURL else {
+            throw MulticaAPIError.notFound(message: "该 Issue 暂未关联可拉取 Diff 的 GitHub PR。")
+        }
+        let githubPAT = try? await authManager.githubToken()
+        var ghRequest = URLRequest(url: diffAPIURL)
+        ghRequest.httpMethod = "GET"
+        ghRequest.timeoutInterval = configuration.requestTimeout
+        ghRequest.setValue("application/vnd.github.v3.diff", forHTTPHeaderField: "Accept")
+        ghRequest.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        ghRequest.setValue("MulticaBot/\(configuration.clientVersion)", forHTTPHeaderField: "User-Agent")
+        if let githubPAT, !githubPAT.isEmpty {
+            ghRequest.setValue("Bearer \(githubPAT)", forHTTPHeaderField: "Authorization")
+        }
+        let data = try await execute(ghRequest)
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+            throw MulticaAPIError.decodingFailure("GitHub Diff 响应为空或非 UTF-8 文本。")
+        }
+        return text
+    }
+
+    // MARK: - Realtime WebSocket Request Builder (`GET /ws`, First-Frame Auth)
+
+    /// Builds the `GET /ws` URLRequest and resolves the Bearer token separately so the
+    /// token is NEVER placed in the WebSocket URL query string.
+    public func makeWebSocketConnectionRequest(
+        for explicitProfile: ServerProfile? = nil
+    ) async throws -> (request: URLRequest, token: String) {
+        let profile: ServerProfile
+        if let explicitProfile {
+            profile = explicitProfile
+        } else {
+            profile = try await resolveActiveProfile()
+        }
+
+        var token = profile.apiToken
+        if token.isEmpty {
+            token = (try? await authManager.token(for: profile.id)) ?? ""
+        }
+        if token.isEmpty && !configuration.allowEmptyToken {
+            throw MulticaAPIError.missingToken
+        }
+
+        var queryItems: [URLQueryItem] = []
+        if let slug = nonEmpty(profile.workspaceSlug) {
+            queryItems.append(URLQueryItem(name: "workspace_slug", value: slug))
+        } else if !profile.workspaceId.isEmpty {
+            queryItems.append(URLQueryItem(name: "workspace_id", value: profile.workspaceId))
+        }
+        queryItems.append(URLQueryItem(name: "client_platform", value: MulticaAPIConfiguration.clientPlatformName))
+        queryItems.append(URLQueryItem(name: "client_version", value: configuration.clientVersion))
+        queryItems.append(URLQueryItem(name: "client_os", value: MulticaAPIConfiguration.clientPlatformName))
+
+        let httpURL = try buildURL(
+            baseURL: profile.baseURL,
+            fullPath: configuration.wsPath,
+            queryItems: queryItems
+        )
+
+        guard var wsComponents = URLComponents(url: httpURL, resolvingAgainstBaseURL: false) else {
+            throw MulticaAPIError.invalidURL(httpURL.absoluteString)
+        }
+        if wsComponents.scheme?.lowercased() == "https" {
+            wsComponents.scheme = "wss"
+        } else {
+            wsComponents.scheme = "ws"
+        }
+        guard let wsURL = wsComponents.url else {
+            throw MulticaAPIError.invalidURL(httpURL.absoluteString)
+        }
+
+        var request = URLRequest(url: wsURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = max(configuration.requestTimeout, 60)
+        // Intentionally do not set Origin header (Multica hub accepts empty Origin for native clients).
+        return (request, token)
+    }
+
+    // MARK: - Legacy SSE Request Builder (Retained for Compatibility)
 
     public func makeEventStreamRequest(
         for explicitProfile: ServerProfile? = nil,
@@ -982,7 +1993,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         }
 
         var queryItems: [URLQueryItem] = []
-        if configuration.includeWorkspaceQueryParam, !profile.workspaceId.isEmpty {
+        if !profile.workspaceId.isEmpty {
             queryItems.append(URLQueryItem(name: "workspace_id", value: profile.workspaceId))
         }
         if let threadId, !threadId.isEmpty {
@@ -1003,8 +2014,8 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         if !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if configuration.sendWorkspaceHeader, !profile.workspaceId.isEmpty {
-            request.setValue(profile.workspaceId, forHTTPHeaderField: "X-Workspace-Id")
+        if configuration.sendWorkspaceHeader {
+            applyWorkspaceHeaders(from: profile, to: &request)
         }
         if let lastEventId, !lastEventId.isEmpty {
             request.setValue(lastEventId, forHTTPHeaderField: "Last-Event-ID")
@@ -1012,80 +2023,45 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         return request
     }
 
-    // MARK: - Review Diff
-
-    /// `GET issues/{id}/diff`. Accepts a raw unified diff body, or JSON carrying the text
-    /// under `diff`, `patch` or `unified_diff` (optionally inside a `data` envelope).
-    public func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String {
-        let encodedIssueId = encodePathSegment(issueId)
-        var request = try await buildRequest(
-            method: "GET",
-            relativePath: "issues/\(encodedIssueId)/diff",
-            extraQueryItems: threadId.isEmpty ? [] : [URLQueryItem(name: "thread_id", value: threadId)]
-        )
-        request.setValue("application/json, text/x-diff, text/plain", forHTTPHeaderField: "Accept")
-        let data = try await execute(request)
-
-        if let payload = try? MulticaJSONCoding.makeDecoder().decode(WireDiffPayload.self, from: data),
-           let text = payload.resolvedText {
-            return text
-        }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw MulticaAPIError.decodingFailure("Diff response is not valid UTF-8 text.")
-        }
-        return text
-    }
-
     // MARK: - Internal Helpers
-
-    private func postReviewAction(
-        endpointSuffix: String,
-        decision: ReviewDecision,
-        issueId: String,
-        in threadId: String,
-        comment: String?
-    ) async throws -> ReviewActionResponse {
-        let profile = try await resolveActiveProfile()
-        let encodedIssueId = encodePathSegment(issueId)
-        let body = ReviewActionRequestBody(
-            decision: wireDecisionValue(for: decision),
-            threadId: threadId,
-            comment: comment,
-            workspaceId: profile.workspaceId.isEmpty ? nil : profile.workspaceId
-        )
-        let request = try await buildRequest(
-            method: "POST",
-            relativePath: "issues/\(encodedIssueId)/review/\(endpointSuffix)",
-            body: body
-        )
-        let data = try await execute(request)
-        guard !data.isEmpty else {
-            return ReviewActionResponse(issueId: issueId, decision: decision, updatedAt: nil)
-        }
-        let wire: WireReviewActionResponse = try decodeObject(from: data)
-        let parsedDecision = (wire.decision ?? wire.status)
-            .map(WireStatusParser.reviewDecision(from:)) ?? decision
-        return ReviewActionResponse(
-            issueId: wire.issueId ?? issueId,
-            decision: parsedDecision,
-            updatedAt: wire.updatedAt
-        )
-    }
-
-    private func wireDecisionValue(for decision: ReviewDecision) -> String {
-        switch decision {
-        case .pending: return "pending"
-        case .approved: return "approved"
-        case .changesRequested: return "changes_requested"
-        case .rejected: return "rejected"
-        }
-    }
 
     private func resolveActiveProfile() async throws -> ServerProfile {
         guard let profile = try await authManager.activeProfileWithToken() else {
             throw MulticaAPIError.noActiveProfile
         }
         return profile
+    }
+
+    private func buildAccountRequest(
+        method: String,
+        relativePath: String,
+        explicitBaseURL: URL?,
+        explicitToken: String?
+    ) async throws -> URLRequest {
+        let profile: ServerProfile
+        if let explicitBaseURL {
+            profile = ServerProfile(
+                name: "Connection Test",
+                baseURL: explicitBaseURL,
+                apiToken: explicitToken ?? "",
+                workspaceId: "",
+                workspaceSlug: nil
+            )
+        } else {
+            var active = try await resolveActiveProfile()
+            if let explicitToken {
+                active.apiToken = explicitToken
+            }
+            profile = active
+        }
+        return try makeJSONRequest(
+            profile: profile,
+            method: method,
+            relativePath: relativePath,
+            extraQueryItems: [],
+            bodyData: nil,
+            includeWorkspaceHeaders: false
+        )
     }
 
     private func buildRequest(
@@ -1099,7 +2075,8 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             method: method,
             relativePath: relativePath,
             extraQueryItems: extraQueryItems,
-            bodyData: nil
+            bodyData: nil,
+            includeWorkspaceHeaders: true
         )
     }
 
@@ -1121,7 +2098,8 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             method: method,
             relativePath: relativePath,
             extraQueryItems: extraQueryItems,
-            bodyData: encodedBody
+            bodyData: encodedBody,
+            includeWorkspaceHeaders: true
         )
     }
 
@@ -1130,14 +2108,15 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         method: String,
         relativePath: String,
         extraQueryItems: [URLQueryItem],
-        bodyData: Data?
+        bodyData: Data?,
+        includeWorkspaceHeaders: Bool
     ) throws -> URLRequest {
         if profile.apiToken.isEmpty && !configuration.allowEmptyToken {
             throw MulticaAPIError.missingToken
         }
 
         var queryItems = extraQueryItems
-        if configuration.includeWorkspaceQueryParam, !profile.workspaceId.isEmpty {
+        if includeWorkspaceHeaders && configuration.includeWorkspaceQueryParam, !profile.workspaceId.isEmpty {
             queryItems.append(URLQueryItem(name: "workspace_id", value: profile.workspaceId))
         }
 
@@ -1157,17 +2136,29 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         request.httpMethod = method
         request.timeoutInterval = configuration.requestTimeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(MulticaAPIConfiguration.clientPlatformName, forHTTPHeaderField: "X-Client-Platform")
+        request.setValue(configuration.clientVersion, forHTTPHeaderField: "X-Client-Version")
+        request.setValue(MulticaAPIConfiguration.clientPlatformName, forHTTPHeaderField: "X-Client-OS")
         if !profile.apiToken.isEmpty {
             request.setValue("Bearer \(profile.apiToken)", forHTTPHeaderField: "Authorization")
         }
-        if configuration.sendWorkspaceHeader, !profile.workspaceId.isEmpty {
-            request.setValue(profile.workspaceId, forHTTPHeaderField: "X-Workspace-Id")
+        if includeWorkspaceHeaders && configuration.sendWorkspaceHeader {
+            applyWorkspaceHeaders(from: profile, to: &request)
         }
         if let bodyData {
             request.httpBody = bodyData
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         return request
+    }
+
+    private func applyWorkspaceHeaders(from profile: ServerProfile, to request: inout URLRequest) {
+        if let slug = nonEmpty(profile.workspaceSlug) {
+            request.setValue(slug, forHTTPHeaderField: "X-Workspace-Slug")
+        }
+        if !profile.workspaceId.isEmpty {
+            request.setValue(profile.workspaceId, forHTTPHeaderField: "X-Workspace-ID")
+        }
     }
 
     private func buildURL(
@@ -1241,7 +2232,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         let code = parsedError?.resolvedCode
         let message = parsedError?.resolvedMessage ?? {
             let text = String(decoding: body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            return text.isEmpty ? nil : text
+            return text.isEmpty ? nil : String(text.prefix(240))
         }()
 
         switch statusCode {
@@ -1261,6 +2252,14 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         }
     }
 
+    private func decodeIssues(from data: Data) throws -> [WireIssueDTO] {
+        let decoder = MulticaJSONCoding.makeDecoder()
+        if let wrapped = try? decoder.decode(WireIssueListEnvelope.self, from: data) {
+            return wrapped.issues
+        }
+        return try decodeCollection(from: data)
+    }
+
     private func decodeCollection<T: Decodable>(from data: Data) throws -> [T] {
         let decoder = MulticaJSONCoding.makeDecoder()
         if let direct = try? decoder.decode([T].self, from: data) {
@@ -1273,12 +2272,15 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         do {
             return try decoder.decode([T].self, from: data)
         } catch {
-            throw MulticaAPIError.decodingFailure(error.localizedDescription)
+            throw MulticaAPIError.decodingFailure(describeDecodingError(error, rawData: data))
         }
     }
 
-    private func decodeObject<T: Decodable>(from data: Data) throws -> T {
+    private func decodeObject<T: Decodable>(_ type: T.Type = T.self, from data: Data) throws -> T {
         let decoder = MulticaJSONCoding.makeDecoder()
+        if let direct = try? decoder.decode(T.self, from: data) {
+            return direct
+        }
         if let wrapped = try? decoder.decode(GenericEnvelope<T>.self, from: data),
            let value = wrapped.value {
             return value
@@ -1286,7 +2288,112 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         do {
             return try decoder.decode(T.self, from: data)
         } catch {
-            throw MulticaAPIError.decodingFailure(error.localizedDescription)
+            throw MulticaAPIError.decodingFailure(describeDecodingError(error, rawData: data))
         }
+    }
+
+    private func decodeStrictObject<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        let decoder = MulticaJSONCoding.makeDecoder()
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            if let wrapped = try? decoder.decode(GenericEnvelope<T>.self, from: data),
+               let value = wrapped.value {
+                return value
+            }
+            throw MulticaAPIError.decodingFailure(describeDecodingError(error, rawData: data))
+        }
+    }
+
+    private func decodeStrictCollection<T: Decodable>(_ type: T.Type, from data: Data) throws -> [T] {
+        let decoder = MulticaJSONCoding.makeDecoder()
+        do {
+            return try decoder.decode([T].self, from: data)
+        } catch {
+            if let wrapped = try? decoder.decode(GenericEnvelope<[T]>.self, from: data),
+               let value = wrapped.value {
+                return value
+            }
+            throw MulticaAPIError.decodingFailure(describeDecodingError(error, rawData: data))
+        }
+    }
+
+    private func classifyConnectionError(_ error: Error, endpoint: String) -> MulticaConnectionTestResult {
+        if let apiError = error as? MulticaAPIError {
+            switch apiError {
+            case .networkFailure(let message):
+                return .networkUnreachable(message: "无法访问 \(endpoint)，请检查网络、VPN/代理、TLS 证书或服务器地址。", detail: message)
+            case .invalidURL(let detail):
+                return .networkUnreachable(message: "服务器 URL 格式无效。", detail: detail)
+            case .invalidResponse:
+                return .networkUnreachable(message: "服务器返回了非 HTTP 响应。", detail: nil)
+            case .noActiveProfile:
+                return .authenticationFailed(statusCode: nil, message: "尚未配置有效的 Multica 服务器配置。")
+            case .missingToken:
+                return .authenticationFailed(statusCode: nil, message: "缺少 API Token。")
+            case .unauthorized(let message):
+                return .authenticationFailed(statusCode: 401, message: message ?? "Token 无效或已过期 (401 Unauthorized)。")
+            case .forbidden(let message):
+                return .authenticationFailed(statusCode: 403, message: message ?? "当前账号无访问权限 (403 Forbidden)。")
+            case .decodingFailure(let detail):
+                return .decodingMismatch(message: "\(endpoint) 响应结构与 Multica API 不匹配。", detail: detail)
+            case .notFound(let message):
+                return .serverError(statusCode: 404, message: message ?? "\(endpoint) 返回 404，请确认 Base URL 是否指向 Multica API 服务（如 https://api.multica.ai）。")
+            case .rateLimited(_, let message):
+                return .serverError(statusCode: 429, message: message ?? "请求过于频繁 (429)。")
+            case .serverError(let code, _, let message):
+                return .serverError(statusCode: code, message: message ?? "服务端内部错误 (HTTP \(code))。")
+            case .httpError(let code, _, let message):
+                return .serverError(statusCode: code, message: message ?? "HTTP 错误 (status \(code))。")
+            case .encodingFailure(let detail):
+                return .serverError(statusCode: 0, message: "请求编码失败：\(detail)")
+            case .notImplemented:
+                return .serverError(statusCode: 0, message: "接口未实现。")
+            }
+        }
+        return .networkUnreachable(message: "无法连接到 \(endpoint)。", detail: error.localizedDescription)
+    }
+
+    private func describeDecodingError(_ error: Error, rawData: Data) -> String {
+        let preview = String(decoding: rawData.prefix(120), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if preview.lowercased().hasPrefix("<!doctype html") || preview.lowercased().hasPrefix("<html") {
+            return "返回内容是 HTML 页面而非 JSON，请检查 Base URL 是否指向 API 端点（如 https://api.multica.ai）而非前端页面。"
+        }
+        if let decodingError = error as? DecodingError {
+            switch decodingError {
+            case .keyNotFound(let key, let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                return "缺少预期字段 `\(key.stringValue)`" + (path.isEmpty ? "" : "（路径: \(path)）")
+            case .typeMismatch(let type, let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                return "字段类型不匹配（期望 \(type)）" + (path.isEmpty ? "" : "（路径: \(path)）")
+            case .valueNotFound(let type, let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                return "必填字段为空（期望 \(type)）" + (path.isEmpty ? "" : "（路径: \(path)）")
+            case .dataCorrupted(let ctx):
+                return "非合法 JSON 或数据格式错误：\(ctx.debugDescription)"
+            @unknown default:
+                return decodingError.localizedDescription
+            }
+        }
+        return error.localizedDescription
+    }
+
+    private func formattedContentWithAttachments(text: String, attachments: [URL]) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !attachments.isEmpty else { return trimmed }
+        let attachmentLines = attachments.map { "- \($0.lastPathComponent) (\($0.absoluteString))" }
+            .joined(separator: "\n")
+        if trimmed.isEmpty {
+            return "Attachments:\n\(attachmentLines)"
+        }
+        return "\(trimmed)\n\nAttachments:\n\(attachmentLines)"
+    }
+
+    private func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
     }
 }

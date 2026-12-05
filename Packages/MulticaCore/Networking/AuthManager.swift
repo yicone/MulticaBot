@@ -52,6 +52,18 @@ public protocol AuthManaging: Sendable {
     func token(for profileId: UUID) async throws -> String?
     func updateToken(_ token: String, for profileId: UUID) async throws
     func deleteToken(for profileId: UUID) async throws
+    func githubToken() async throws -> String?
+    func saveGitHubToken(_ token: String) async throws
+    func deleteGitHubToken() async throws
+}
+
+public extension AuthManaging {
+    func githubToken() async throws -> String? { nil }
+    func saveGitHubToken(_ token: String) async throws {
+        _ = token
+        throw AuthError.notImplemented
+    }
+    func deleteGitHubToken() async throws {}
 }
 
 /// In-memory token store for SwiftUI previews, local mock runs, and unit tests.
@@ -444,6 +456,24 @@ public actor AuthManager: AuthManaging {
         try await tokenStore.deleteToken(for: profile.keychainAccountKey)
     }
 
+    public static let githubTokenAccountKey = "multica.github.pat"
+
+    public func githubToken() async throws -> String? {
+        try await tokenStore.loadToken(for: Self.githubTokenAccountKey)
+    }
+
+    public func saveGitHubToken(_ token: String) async throws {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw AuthError.emptyToken
+        }
+        try await tokenStore.saveToken(trimmed, for: Self.githubTokenAccountKey)
+    }
+
+    public func deleteGitHubToken() async throws {
+        try await tokenStore.deleteToken(for: Self.githubTokenAccountKey)
+    }
+
     private func loadIfNeeded() async {
         guard !hasLoadedFromStore else { return }
         hasLoadedFromStore = true
@@ -469,7 +499,42 @@ public actor AuthManager: AuthManaging {
             name: profile.name,
             baseURL: profile.baseURL,
             apiToken: "",
-            workspaceId: profile.workspaceId
+            workspaceId: profile.workspaceId,
+            workspaceSlug: profile.workspaceSlug
         )
+    }
+}
+
+/// Persists the user's preferred data source mode (`mock` vs `live`) in `UserDefaults`.
+public struct MulticaModePreferenceStore: Sendable {
+    private let suiteName: String?
+    private let modeKey: String
+
+    public init(
+        suiteName: String? = nil,
+        modeKey: String = "dev.multica.bot.preferredMode"
+    ) {
+        self.suiteName = suiteName
+        self.modeKey = modeKey
+    }
+
+    public func loadPreferredMode() -> MulticaDataSourceMode {
+        let defaults = resolvedDefaults()
+        guard let raw = defaults.string(forKey: modeKey),
+              let parsed = MulticaDataSourceMode(rawValue: raw) else {
+            return .mock
+        }
+        return parsed
+    }
+
+    public func savePreferredMode(_ mode: MulticaDataSourceMode) {
+        resolvedDefaults().set(mode.rawValue, forKey: modeKey)
+    }
+
+    private func resolvedDefaults() -> UserDefaults {
+        if let suiteName, let suite = UserDefaults(suiteName: suiteName) {
+            return suite
+        }
+        return .standard
     }
 }

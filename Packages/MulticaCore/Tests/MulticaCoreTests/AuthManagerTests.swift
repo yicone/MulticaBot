@@ -128,4 +128,36 @@ final class AuthManagerTests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
     }
+
+    func testGitHubPATAndWorkspaceSlugPersistence() async throws {
+        let suiteName = "dev.multica.bot.tests.gh.\(UUID().uuidString)"
+        defer {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
+
+        let tokenStore = InMemoryAuthTokenStore()
+        let profileStore = UserDefaultsProfileStore(suiteName: suiteName)
+        let manager = AuthManager(tokenStore: tokenStore, profileStore: profileStore)
+
+        let profile = ServerProfile.cloud(
+            name: "Core Team",
+            workspaceId: "ws-uuid-99",
+            workspaceSlug: "core-team"
+        )
+        try await manager.upsertProfile(profile, token: "mul_pat_123")
+        try await manager.saveGitHubToken("ghp_readonly_999")
+
+        let loadedGH = try await manager.githubToken()
+        XCTAssertEqual(loadedGH, "ghp_readonly_999")
+
+        let rehydrated = AuthManager(tokenStore: tokenStore, profileStore: profileStore)
+        let restored = try await rehydrated.activeProfileWithToken()
+        XCTAssertEqual(restored?.workspaceSlug, "core-team")
+        XCTAssertEqual(restored?.baseURL, ServerProfile.defaultCloudBaseURL)
+        XCTAssertEqual(restored?.apiToken, "mul_pat_123")
+
+        try await rehydrated.deleteGitHubToken()
+        let clearedGH = try await rehydrated.githubToken()
+        XCTAssertNil(clearedGH)
+    }
 }

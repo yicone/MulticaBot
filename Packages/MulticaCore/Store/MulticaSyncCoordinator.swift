@@ -29,8 +29,8 @@ public enum MulticaConnectionState: Sendable, Equatable {
 }
 
 /// Unified `@Observable` coordinator managing Mock vs Live mode switching,
-/// Cloud/Self-hosted profile switching, and SSE event fan-out across
-/// `ChatStore`, `AgentStore`, and `RuntimeStore`.
+/// Cloud/Self-hosted profile switching, realtime WebSocket event fan-out, and
+/// automatic REST catch-up across `ChatStore`, `AgentStore`, and `RuntimeStore`.
 @MainActor
 @Observable
 public final class MulticaSyncCoordinator {
@@ -42,30 +42,37 @@ public final class MulticaSyncCoordinator {
     public let apiClient: MulticaAPIClient
     public let mockService: MockMulticaService
     public let sseStream: any SSEEventStreaming
+    public let modePreferenceStore: MulticaModePreferenceStore?
 
     public let chatStore: ChatStore
     public let agentStore: AgentStore
     public let runtimeStore: RuntimeStore
 
+    public var onModeChanged: (@MainActor (MulticaDataSourceMode) -> Void)?
+
     @ObservationIgnored
     private var streamTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var catchUpTask: Task<Void, Never>?
 
     public init(
         mode: MulticaDataSourceMode = .mock,
         authManager: any AuthManaging = AuthManager.inMemory(profiles: [MockMulticaService.sampleServerProfile]),
         apiClient: MulticaAPIClient? = nil,
         mockService: MockMulticaService = MockMulticaService(),
-        sseStream: (any SSEEventStreaming)? = nil
+        sseStream: (any SSEEventStreaming)? = nil,
+        modePreferenceStore: MulticaModePreferenceStore? = nil
     ) {
         let resolvedClient = apiClient ?? MulticaAPIClient(authManager: authManager)
-        let resolvedSSE = sseStream ?? SSEEventStream(apiClient: resolvedClient)
+        let resolvedStream = sseStream ?? MulticaWebSocketStream(apiClient: resolvedClient)
         let activeService: any MulticaServiceProtocol = mode == .live ? resolvedClient : mockService
 
         self.mode = mode
         self.authManager = authManager
         self.apiClient = resolvedClient
         self.mockService = mockService
-        self.sseStream = resolvedSSE
+        self.sseStream = resolvedStream
+        self.modePreferenceStore = modePreferenceStore
 
         self.chatStore = ChatStore(service: activeService, mode: mode)
         self.agentStore = AgentStore(service: activeService, mode: mode)
@@ -77,10 +84,33 @@ public final class MulticaSyncCoordinator {
         }
     }
 
+    /// Loads initial data, restoring persisted `.live` mode only when a valid active profile
+    /// and Multica PAT token exist in Keychain; otherwise safely boots into `.mock`.
+    public func bootstrap() async {
+        if let store = modePreferenceStore, store.loadPreferredMode() == .live {
+            if let profile = try? await authManager.activeProfileWithToken(),
+               !profile.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                await switchMode(to: .live, reload: true, autoConnectStream: true)
+                return
+            }
+            // Fall back safely to Mock if saved preference was Live but credentials are absent.
+            store.savePreferredMode(.mock)
+        }
+        await loadAll()
+        if mode == .live {
+            await startEventStream()
+        }
+    }
+
     public func loadAll() async {
         await agentStore.loadAgents()
         await runtimeStore.loadRuntimes()
         await chatStore.loadInitialData()
+    }
+
+    /// Tests connectivity to a candidate Multica server URL and PAT token.
+    public func testConnection(baseURL: URL, apiToken: String) async -> MulticaConnectionTestResult {
+        await apiClient.testConnection(baseURL: baseURL, apiToken: apiToken)
     }
 
     /// Switches all stores atomically between `.mock` and `.live` modes.
@@ -91,12 +121,14 @@ public final class MulticaSyncCoordinator {
     ) async {
         stopEventStream()
         mode = newMode
+        modePreferenceStore?.savePreferredMode(newMode)
         lastStreamErrorMessage = nil
 
         let targetService: any MulticaServiceProtocol = newMode == .live ? apiClient : mockService
         chatStore.setService(targetService, mode: newMode)
         agentStore.setService(targetService, mode: newMode)
         runtimeStore.setService(targetService, mode: newMode)
+        onModeChanged?(newMode)
 
         if reload {
             await loadAll()
@@ -131,7 +163,7 @@ public final class MulticaSyncCoordinator {
         }
     }
 
-    /// Starts consuming `MulticaSSEEvent` updates for the active (or specified) `ServerProfile`.
+    /// Starts consuming realtime events for the active (or specified) `ServerProfile`.
     public func startEventStream(
         for explicitProfile: ServerProfile? = nil,
         threadId: String? = nil
@@ -187,11 +219,13 @@ public final class MulticaSyncCoordinator {
     public func stopEventStream() {
         streamTask?.cancel()
         streamTask = nil
+        catchUpTask?.cancel()
+        catchUpTask = nil
         connectionState = .disconnected
         chatStore.setConnectionState(.disconnected)
     }
 
-    /// Applies a single `MulticaSSEEvent` across all managed stores.
+    /// Applies a single realtime event across all managed stores.
     public func applySSEEvent(_ event: MulticaSSEEvent) {
         switch event {
         case .connected:
@@ -206,6 +240,8 @@ public final class MulticaSyncCoordinator {
             } else {
                 connectionState = .disconnected
             }
+        case .syncRefreshRequested(let reason):
+            scheduleCatchUpRefresh(reason: reason)
         default:
             break
         }
@@ -213,5 +249,18 @@ public final class MulticaSyncCoordinator {
         chatStore.applySSEEvent(event)
         agentStore.applySSEEvent(event)
         runtimeStore.applySSEEvent(event)
+    }
+
+    private func scheduleCatchUpRefresh(reason: String) {
+        guard mode == .live else { return }
+        _ = reason
+        catchUpTask?.cancel()
+        catchUpTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Coalesce rapid bursts of WS events before pulling REST catch-up.
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, self.mode == .live else { return }
+            await self.loadAll()
+        }
     }
 }

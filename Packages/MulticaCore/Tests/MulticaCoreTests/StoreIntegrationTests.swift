@@ -328,72 +328,62 @@ final class StoreIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    func testOneSwitchMockToLiveModeWithSSEAndProfileSwitching() async throws {
-        let cloudProfile = ServerProfile.cloud(workspaceId: "ws-live")
+    func testOneSwitchMockToLiveModeWithWebSocketAndProfileSwitching() async throws {
+        let cloudProfile = ServerProfile.cloud(workspaceId: "ws-live", workspaceSlug: "live-team")
         let auth = AuthManager.inMemory()
-        try await auth.upsertProfile(cloudProfile, token: "live-token")
+        try await auth.upsertProfile(cloudProfile, token: "mul_live_token")
 
         let httpTransport = MockHTTPTransport { request in
             let url = request.url!
             let json: String
             switch url.path {
-            case "/api/v1/agents":
+            case "/api/agents":
                 json = """
-                {
-                  "agents": [
-                    {
-                      "id": "live-agent-1",
-                      "name": "Live Agent",
-                      "role": "claude",
-                      "model": "claude-sonnet-4",
-                      "runtime_id": "live-rt-1",
-                      "status": "running"
-                    }
-                  ]
-                }
+                [
+                  {
+                    "id": "live-agent-1",
+                    "name": "Live Agent",
+                    "runtime_provider": "claude",
+                    "model": "claude-sonnet-4",
+                    "runtime_id": "live-rt-1",
+                    "status": "working"
+                  }
+                ]
                 """
-            case "/api/v1/runtimes":
+            case "/api/runtimes":
                 json = """
-                {
-                  "runtimes": [
-                    {
-                      "id": "live-rt-1",
-                      "hostname": "prod-runner-01",
-                      "os": "Ubuntu 24.04",
-                      "status": "online",
-                      "active_run_count": 1,
-                      "max_concurrency": 6
-                    }
-                  ]
-                }
+                [
+                  {
+                    "id": "live-rt-1",
+                    "name": "prod-runner-01",
+                    "device_info": "Ubuntu 24.04",
+                    "status": "online",
+                    "max_concurrent_tasks": 6
+                  }
+                ]
                 """
-            case "/api/v1/threads":
+            case "/api/agent-task-snapshot":
+                json = #"[{"id":"t-active","agent_id":"live-agent-1","runtime_id":"live-rt-1","status":"running"}]"#
+            case "/api/chat/sessions":
                 json = """
-                {
-                  "threads": [
-                    {
-                      "id": "live-thread-1",
-                      "title": "Live Agent",
-                      "is_group": false,
-                      "participants": [
-                        {
-                          "id": "live-agent-1",
-                          "name": "Live Agent",
-                          "role": "claude",
-                          "model": "claude-sonnet-4",
-                          "runtime_id": "live-rt-1",
-                          "status": "running"
-                        }
-                      ],
-                      "active_issue_id": "ISS-LIVE-1"
-                    }
-                  ]
-                }
+                [
+                  {
+                    "id": "sess-live-1",
+                    "agent_id": "live-agent-1",
+                    "title": "Live Agent",
+                    "status": "active",
+                    "updated_at": "2026-12-05T08:00:00Z"
+                  }
+                ]
                 """
-            case "/api/v1/threads/live-thread-1/messages":
-                json = #"{"messages":[]}"#
-            case "/api/v1/threads/live-thread-1/steer":
-                json = #"{"thread_id":"live-thread-1","accepted":true}"#
+            case "/api/issues":
+                json = #"{"issues":[],"total":0}"#
+            case "/api/chat/sessions/sess-live-1/messages":
+                json = "[]"
+            case "/api/chat/sessions/sess-live-1/pending-task":
+                json = ""
+            case "/api/app-requests":
+                json = "[]"
             default:
                 json = "{}"
             }
@@ -403,37 +393,35 @@ final class StoreIntegrationTests: XCTestCase {
             )
         }
 
-        let liveEventPayload =
-            "id: live-evt-1\n"
-            + "event: agent.text.delta\n"
-            + #"data: {"thread_id":"live-thread-1","message_id":"live-msg-1","sender_agent_id":"live-agent-1","sender_name":"Live Agent","delta":"Streaming from live SSE!","is_streaming":false}"# + "\n\n"
-            + "id: live-evt-2\n"
-            + "event: runtime.status.updated\n"
-            + #"data: {"runtime_id":"live-rt-1","status":"online","active_run_count":4,"max_concurrency":6}"# + "\n\n"
-
-        let sseTransport = MockSSETransport(scripts: [
-            .init(
-                chunks: [
-                    .connected(statusCode: 200, contentType: "text/event-stream", retryAfterSeconds: nil),
-                    .bytes(Array(liveEventPayload.utf8)),
-                ],
-                holdOpenUntilCancelled: true
-            ),
+        let wsConn = ScriptedWebSocketConnection(steps: [
+            .message(.text(#"{"type":"auth_ack"}"#)),
+            .message(.text(#"{"type":"task:message","payload":{"task_id":"task-live-1","chat_session_id":"sess-live-1","agent_id":"live-agent-1","type":"text","content":"Streaming from live WebSocket!"}}"#)),
+            .message(.text(#"{"type":"chat:done","payload":{"session_id":"sess-live-1","task_id":"task-live-1"}}"#)),
+            .message(.text(#"{"type":"chat:quick_actions","payload":{"session_id":"sess-live-1","actions":[{"label":"Ship it","prompt":"Deploy to staging","primary":true}]}}"#)),
+            .message(.text(#"{"type":"daemon:heartbeat","payload":{"runtime_id":"live-rt-1","status":"online","active_run_count":4,"max_concurrent_tasks":6}}"#)),
+            .holdOpen,
         ])
+        let wsTransport = MockWebSocketTransport(connections: [wsConn])
 
         let apiClient = MulticaAPIClient(authManager: auth, transport: httpTransport)
-        let sseStream = SSEEventStream(
+        let wsStream = MulticaWebSocketStream(
             apiClient: apiClient,
-            transport: sseTransport,
-            reconnectPolicy: SSEReconnectPolicy(initialDelay: 0.01, maxRetries: 1)
+            transport: wsTransport,
+            reconnectPolicy: SSEReconnectPolicy(initialDelay: 0.01, maxRetries: 1, jitterFactor: 0),
+            keepaliveIntervalSeconds: 0,
+            sleep: { _ in }
         )
+
+        let suiteName = "test.multica.mode.\(UUID().uuidString)"
+        let modeStore = MulticaModePreferenceStore(suiteName: suiteName)
 
         let coordinator = MulticaSyncCoordinator(
             mode: .mock,
             authManager: auth,
             apiClient: apiClient,
             mockService: MockMulticaService(stepDelayNanoseconds: 0),
-            sseStream: sseStream
+            sseStream: wsStream,
+            modePreferenceStore: modeStore
         )
 
         // Start in Mock mode.
@@ -442,19 +430,18 @@ final class StoreIntegrationTests: XCTestCase {
         XCTAssertEqual(coordinator.agentStore.agents.count, 4)
         XCTAssertEqual(coordinator.chatStore.threads.count, 3)
 
-        // One-switch into Live mode -> reloads from live API + connects live SSE stream.
+        // One-switch into Live mode -> reloads from live /api + connects live /ws stream + persists mode.
         await coordinator.switchMode(to: .live, reload: true, autoConnectStream: true)
         XCTAssertEqual(coordinator.mode, .live)
-        XCTAssertEqual(coordinator.chatStore.mode, .live)
-        XCTAssertEqual(coordinator.agentStore.mode, .live)
-        XCTAssertEqual(coordinator.runtimeStore.mode, .live)
+        XCTAssertEqual(modeStore.loadPreferredMode(), .live)
         XCTAssertEqual(coordinator.agentStore.agents.map(\.id), ["live-agent-1"])
-        XCTAssertEqual(coordinator.chatStore.threads.map(\.id), ["live-thread-1"])
+        XCTAssertEqual(coordinator.chatStore.threads.map(\.id), ["chat:sess-live-1"])
 
-        // Wait briefly for the background SSE task to deliver both scripted events.
+        // Wait briefly for the background WebSocket task to deliver scripted events.
         for _ in 0..<40 {
-            if coordinator.chatStore.messages(for: "live-thread-1").count == 1
-                && coordinator.runtimeStore.runtimes.first?.activeRunCount == 4 {
+            if coordinator.chatStore.messages(for: "chat:sess-live-1").count == 1
+                && coordinator.runtimeStore.runtimes.first?.activeRunCount == 4
+                && coordinator.chatStore.quickActions(for: "chat:sess-live-1").count == 1 {
                 break
             }
             try await Task.sleep(nanoseconds: 25_000_000)
@@ -462,25 +449,30 @@ final class StoreIntegrationTests: XCTestCase {
 
         XCTAssertTrue(coordinator.connectionState.isConnected)
         XCTAssertEqual(coordinator.runtimeStore.runtimes.first?.activeRunCount, 4)
-        if case .agentText(let md, let streaming) = coordinator.chatStore.messages(for: "live-thread-1").first?.content {
-            XCTAssertEqual(md, "Streaming from live SSE!")
+        XCTAssertEqual(coordinator.chatStore.quickActions(for: "chat:sess-live-1").first?.label, "Ship it")
+        if case .agentText(let md, let streaming) = coordinator.chatStore.messages(for: "chat:sess-live-1").first?.content {
+            XCTAssertEqual(md, "Streaming from live WebSocket!")
             XCTAssertFalse(streaming)
         } else {
-            XCTFail("Expected live SSE agentText message")
+            XCTFail("Expected live WebSocket agentText message")
         }
 
-        // Sending prompt while live agent is .running hits /steer.
-        await coordinator.chatStore.sendPrompt("Focus on unit tests", in: "live-thread-1")
+        // Sending prompt in Direct Chat hits POST /api/chat/sessions/sess-live-1/messages and clears quick actions.
+        await coordinator.chatStore.sendPrompt("Focus on unit tests", in: "chat:sess-live-1")
         let rawLastReq = await httpTransport.lastRequest()
         let lastReq = try XCTUnwrap(rawLastReq)
-        XCTAssertEqual(lastReq.url?.path, "/api/v1/threads/live-thread-1/steer")
+        XCTAssertEqual(lastReq.url?.path, "/api/chat/sessions/sess-live-1/messages")
+        XCTAssertTrue(coordinator.chatStore.quickActions(for: "chat:sess-live-1").isEmpty)
 
-        // Switch back to Mock mode -> stops SSE stream and restores deterministic mock data.
+        // Switch back to Mock mode -> stops WebSocket stream, persists .mock, and restores demo data.
         await coordinator.switchMode(to: .mock, reload: true)
         XCTAssertEqual(coordinator.mode, .mock)
+        XCTAssertEqual(modeStore.loadPreferredMode(), .mock)
         XCTAssertEqual(coordinator.connectionState, .disconnected)
         XCTAssertEqual(coordinator.agentStore.agents.count, 4)
         XCTAssertEqual(coordinator.chatStore.threads.count, 3)
+
+        UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
     }
 
     @MainActor

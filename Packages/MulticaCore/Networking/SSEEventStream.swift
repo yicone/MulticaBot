@@ -72,10 +72,16 @@ public enum MulticaSSEEvent: Sendable, Equatable {
         activeRunCount: Int?,
         maxConcurrency: Int?
     )
+    case quickActionsUpdated(threadId: String, actions: [ChatQuickAction])
+    case pullRequestUpdated(issueId: String, pullRequest: MulticaPullRequest?)
+    case chatTurnFinished(threadId: String, taskId: String?)
+    case syncRefreshRequested(reason: String)
     case unknown(event: String, data: String, id: String?)
 }
 
 public typealias SSEEvent = MulticaSSEEvent
+public typealias MulticaRealtimeEvent = MulticaSSEEvent
+public typealias RealtimeEventStreaming = SSEEventStreaming
 
 // MARK: - Raw SSE Frame & WHATWG-Compliant Incremental Parser
 

@@ -1,0 +1,247 @@
+import Foundation
+import XCTest
+@testable import MulticaCore
+
+actor ScriptedWebSocketConnection: WebSocketConnecting {
+    enum Step: Sendable {
+        case message(WebSocketMessage)
+        case fail(Error)
+        case holdOpen
+    }
+
+    private var steps: [Step]
+    private(set) var sentMessages: [WebSocketMessage] = []
+    private(set) var closedCount: Int = 0
+
+    init(steps: [Step]) {
+        self.steps = steps
+    }
+
+    func send(_ message: WebSocketMessage) async throws {
+        sentMessages.append(message)
+    }
+
+    func receive() async throws -> WebSocketMessage {
+        guard !steps.isEmpty else {
+            throw URLError(.networkConnectionLost)
+        }
+        let next = steps.removeFirst()
+        switch next {
+        case .message(let msg):
+            return msg
+        case .fail(let err):
+            throw err
+        case .holdOpen:
+            while !Task.isCancelled {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            throw CancellationError()
+        }
+    }
+
+    func sendPing() async throws {}
+
+    func close(code: URLSessionWebSocketTask.CloseCode, reason: String?) async {
+        _ = (code, reason)
+        closedCount += 1
+    }
+
+    func recordedSentMessages() -> [WebSocketMessage] {
+        sentMessages
+    }
+}
+
+actor MockWebSocketTransport: WebSocketTransporting {
+    private var connections: [ScriptedWebSocketConnection]
+    private(set) var recordedRequests: [URLRequest] = []
+
+    init(connections: [ScriptedWebSocketConnection]) {
+        self.connections = connections
+    }
+
+    func connect(to request: URLRequest) async throws -> any WebSocketConnecting {
+        recordedRequests.append(request)
+        guard !connections.isEmpty else {
+            throw URLError(.cannotConnectToHost)
+        }
+        return connections.removeFirst()
+    }
+
+    func allRequests() -> [URLRequest] {
+        recordedRequests
+    }
+}
+
+final class MulticaWebSocketStreamTests: XCTestCase {
+    func testFirstFrameAuthHandshakeEventsAndReconnectCatchUp() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-1", workspaceSlug: "acme")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_ws_token")
+
+        let firstConn = ScriptedWebSocketConnection(steps: [
+            .message(.text(#"{"type":"auth_ack"}"#)),
+            .message(.text(#"{"type":"task:message","payload":{"task_id":"t-1","chat_session_id":"sess-1","type":"text","content":"Hello from WS"}}"#)),
+            .message(.text(#"{"type":"chat:quick_actions","payload":{"session_id":"sess-1","actions":[{"label":"Run tests","prompt":"Run swift test","primary":true}]}}"#)),
+            .fail(URLError(.networkConnectionLost)),
+        ])
+
+        let secondConn = ScriptedWebSocketConnection(steps: [
+            .message(.text(#"{"type":"auth_ack"}"#)),
+            .message(.text(#"{"type":"chat:done","payload":{"session_id":"sess-1","task_id":"t-1"}}"#)),
+            .holdOpen,
+        ])
+
+        let transport = MockWebSocketTransport(connections: [firstConn, secondConn])
+        let apiClient = MulticaAPIClient(authManager: auth)
+        let stream = MulticaWebSocketStream(
+            apiClient: apiClient,
+            transport: transport,
+            reconnectPolicy: SSEReconnectPolicy(initialDelay: 0.01, maxDelay: 0.05, maxRetries: 2, jitterFactor: 0),
+            authTimeoutSeconds: 2.0,
+            keepaliveIntervalSeconds: 0,
+            sleep: { _ in }
+        )
+
+        let consumer = Task<[MulticaSSEEvent], Error> {
+            var collected: [MulticaSSEEvent] = []
+            for try await event in stream.events(for: profile) {
+                collected.append(event)
+                if case .chatTurnFinished = event {
+                    break
+                }
+            }
+            return collected
+        }
+        let received = try await consumer.value
+
+        // Verify URL NEVER contains token and auth frame sent first on both connections.
+        let requests = await transport.allRequests()
+        XCTAssertEqual(requests.count, 2)
+        for req in requests {
+            let urlStr = try XCTUnwrap(req.url?.absoluteString)
+            XCTAssertTrue(urlStr.contains("workspace_slug=acme"))
+            XCTAssertFalse(urlStr.contains("mul_ws_token"))
+        }
+
+        let firstSent = await firstConn.recordedSentMessages()
+        XCTAssertEqual(firstSent.count, 1)
+        if case .text(let authJSON) = firstSent[0] {
+            let parsed = try JSONSerialization.jsonObject(with: Data(authJSON.utf8)) as? [String: Any]
+            XCTAssertEqual(parsed?["type"] as? String, "auth")
+            let payload = parsed?["payload"] as? [String: Any]
+            XCTAssertEqual(payload?["token"] as? String, "mul_ws_token")
+        } else {
+            XCTFail("Expected JSON text auth frame")
+        }
+
+        // Verify connected -> delta -> quickActions -> reconnecting -> connected -> syncRefreshRequested -> chatTurnFinished
+        XCTAssertTrue(received.contains(.connected))
+        XCTAssertTrue(received.contains { if case .agentTextDelta(let tid, _, _, _, let delta, true) = $0 { return tid == "chat:sess-1" && delta == "Hello from WS" }; return false })
+        XCTAssertTrue(received.contains { if case .quickActionsUpdated(let tid, let actions) = $0 { return tid == "chat:sess-1" && actions.first?.label == "Run tests" }; return false })
+        XCTAssertTrue(received.contains { if case .reconnecting(let attempt, _, _, _) = $0 { return attempt == 1 }; return false })
+        XCTAssertTrue(received.contains(.syncRefreshRequested(reason: "websocket_reconnected")))
+        XCTAssertTrue(received.contains(.chatTurnFinished(threadId: "chat:sess-1", taskId: "t-1")))
+    }
+
+    func testAuthRejectionStopsImmediatelyWithoutRetry() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-1", workspaceSlug: "acme")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_expired")
+
+        let rejectedConn = ScriptedWebSocketConnection(steps: [
+            .message(.text(#"{"error":"invalid or expired token"}"#)),
+        ])
+        let transport = MockWebSocketTransport(connections: [rejectedConn])
+        let apiClient = MulticaAPIClient(authManager: auth)
+        let stream = MulticaWebSocketStream(
+            apiClient: apiClient,
+            transport: transport,
+            reconnectPolicy: SSEReconnectPolicy(initialDelay: 0.01, maxRetries: 5, jitterFactor: 0),
+            keepaliveIntervalSeconds: 0,
+            sleep: { _ in }
+        )
+
+        do {
+            for try await _ in stream.events(for: profile) {}
+            XCTFail("Expected unauthorized error")
+        } catch let error as MulticaAPIError {
+            XCTAssertEqual(error, .unauthorized(message: "invalid or expired token"))
+        }
+
+        let requests = await transport.allRequests()
+        XCTAssertEqual(requests.count, 1, "Auth failure must NOT retry")
+    }
+
+    func testDecoderHandlesRealDomainActionEvents() {
+        // 1. task:message tool_use
+        let toolEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"task:message","payload":{"task_id":"t-9","issue_id":"iss-2","type":"tool_use","tool":"bash","input":{"cmd":"swift test"}}}"#
+        )
+        XCTAssertTrue(toolEvents.contains {
+            if case .runStatusUpdated(let tid, _, _, _, let rid, let step, _, let log, false) = $0 {
+                return tid == "issue:iss-2" && rid == "t-9" && step.contains("bash") && (log?.contains("bash") == true)
+            }
+            return false
+        })
+
+        // 2. issue:updated -> in_review opens reviewGate
+        let reviewEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"issue:updated","payload":{"issue":{"id":"iss-2","identifier":"MUL-50","title":"Add WS","status":"in_review","assignee_id":"ag-1"}}}"#
+        )
+        XCTAssertTrue(reviewEvents.contains {
+            if case .reviewGateOpened(let tid, _, _, _, let issueId, let title, _, _, _, _, .pending) = $0 {
+                return tid == "issue:iss-2" && issueId == "iss-2" && title.contains("MUL-50")
+            }
+            return false
+        })
+
+        // 3. comment:created -> messageUpserted
+        let commentEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"comment:created","payload":{"issue_id":"iss-2","comment":{"id":"c-7","author_type":"agent","author_id":"ag-1","author_name":"Claude","content":"Ready for review"}}}"#
+        )
+        XCTAssertTrue(commentEvents.contains {
+            if case .messageUpserted(let tid, let msg) = $0,
+               case .agentText(let md, false) = msg.content {
+                return tid == "issue:iss-2" && md == "Ready for review"
+            }
+            return false
+        })
+
+        // 4. daemon:heartbeat -> runtimeStatusUpdated
+        let hbEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"daemon:heartbeat","payload":{"runtime_id":"rt-mac","status":"online","active_run_count":2,"max_concurrent_tasks":6}}"#
+        )
+        XCTAssertEqual(hbEvents, [
+            .runtimeStatusUpdated(runtimeId: "rt-mac", status: .online, activeRunCount: 2, maxConcurrency: 6)
+        ])
+
+        // 5. app_request:changed -> blockerRaised & blockerResolved
+        let appReqPending = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"app_request:changed","payload":{"app_request":{"id":"ar-1","issue_id":"iss-2","status":"pending","app_name":"Linear","tool_name":"close_cycle"}}}"#
+        )
+        XCTAssertTrue(appReqPending.contains {
+            if case .blockerRaised(let tid, _, _, _, let iid, let prompt, let opts) = $0 {
+                return tid == "issue:iss-2" && iid == "app-request:ar-1" && prompt.contains("close_cycle") && opts == ["Approve", "Reject"]
+            }
+            return false
+        })
+
+        let appReqApproved = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"app_request:changed","payload":{"app_request":{"id":"ar-1","issue_id":"iss-2","status":"approved"}}}"#
+        )
+        XCTAssertEqual(appReqApproved, [
+            .blockerResolved(threadId: "issue:iss-2", issueId: "app-request:ar-1", selectedOption: "Approve")
+        ])
+
+        // 6. pull_request:linked -> pullRequestUpdated
+        let prEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"pull_request:linked","payload":{"issue_id":"iss-2","pull_request":{"id":"pr-5","provider":"github","repo_owner":"multica-ai","repo_name":"multica","number":99,"title":"WS support","state":"open","html_url":"https://github.com/multica-ai/multica/pull/99"}}}"#
+        )
+        XCTAssertTrue(prEvents.contains {
+            if case .pullRequestUpdated(let issueId, let pr) = $0 {
+                return issueId == "iss-2" && pr?.displayReference == "multica-ai/multica#99"
+            }
+            return false
+        })
+    }
+}

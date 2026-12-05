@@ -1,8 +1,9 @@
 import SwiftUI
 import MulticaCore
 
-/// Multiplatform app entry — wires `MulticaSyncCoordinator` (defaulting to deterministic Mock mode)
-/// into `MainRootView` and platform scenes.
+/// Multiplatform app entry — wires `MulticaSyncCoordinator` (backed by Keychain `AuthManager.live()`
+/// and persistent Mock/Live preference, defaulting safely to Mock when unconfigured) into
+/// `MainRootView` and platform scenes.
 @main
 struct MulticaBotApp: App {
     @State private var coordinator: MulticaSyncCoordinator
@@ -19,20 +20,27 @@ struct MulticaBotApp: App {
     init() {
         // A visible step delay so streaming replies and run pill updates can be watched in Mock mode.
         let mockService = MockMulticaService(stepDelayNanoseconds: Self.mockStepDelayNanoseconds)
+        let authManager = AuthManager.live()
+        let modeStore = MulticaModePreferenceStore()
         let coordinator = MulticaSyncCoordinator(
             mode: .mock,
-            authManager: AuthManager.inMemory(profiles: Self.demoProfiles),
-            mockService: mockService
+            authManager: authManager,
+            mockService: mockService,
+            modePreferenceStore: modeStore
         )
         _coordinator = State(initialValue: coordinator)
 
         #if os(macOS)
-        _platform = State(
-            initialValue: MacPlatformServices(
-                chatStore: coordinator.chatStore,
-                isMockMode: coordinator.mode == .mock
-            )
+        let macPlatform = MacPlatformServices(
+            chatStore: coordinator.chatStore,
+            isMockMode: coordinator.mode == .mock
         )
+        coordinator.onModeChanged = { newMode in
+            macPlatform.daemonMonitor.setController(
+                LocalDaemonMonitor.controller(isMockMode: newMode == .mock)
+            )
+        }
+        _platform = State(initialValue: macPlatform)
         #elseif os(iOS)
         _platform = State(initialValue: IOSPlatformServices(chatStore: coordinator.chatStore))
         #endif
@@ -45,8 +53,8 @@ struct MulticaBotApp: App {
         return min(override ?? 700, 60_000) * 1_000_000
     }
 
-    /// Demo workspaces for the sidebar switcher. Mock mode serves one dataset, so switching
-    /// only changes the active profile until Live mode is enabled.
+    /// Fallback demo profiles shown in the sidebar workspace switcher when in Mock mode and
+    /// no real profiles have been saved yet.
     private static let demoProfiles: [ServerProfile] = [
         MockMulticaService.sampleServerProfile,
         ServerProfile.selfHosted(
@@ -79,8 +87,11 @@ struct MulticaBotApp: App {
 
         Settings {
             MacSettingsView(
+                coordinator: coordinator,
                 daemonMonitor: platform.daemonMonitor,
-                mode: coordinator.mode
+                onProfilesChanged: {
+                    Task { await refreshWorkspaces() }
+                }
             )
         }
         #else
@@ -98,16 +109,28 @@ struct MulticaBotApp: App {
             chatStore: coordinator.chatStore,
             agentStore: coordinator.agentStore,
             runtimeStore: coordinator.runtimeStore,
+            coordinator: coordinator,
             workspace: WorkspaceSwitcherModel(
-                profiles: workspaceProfiles,
-                activeProfileId: activeWorkspaceId,
+                profiles: effectiveWorkspaceProfiles,
+                activeProfileId: activeWorkspaceId ?? effectiveWorkspaceProfiles.first?.id,
                 onSelect: selectWorkspace
             ),
-            localRuntimeId: coordinator.mode == .mock ? MockMulticaService.sampleRuntimes.first?.id : nil
+            localRuntimeId: coordinator.mode == .mock ? MockMulticaService.sampleRuntimes.first?.id : nil,
+            onProfilesChanged: {
+                Task { await refreshWorkspaces() }
+            }
         )
         .task {
+            await coordinator.bootstrap()
             await refreshWorkspaces()
         }
+    }
+
+    private var effectiveWorkspaceProfiles: [ServerProfile] {
+        if !workspaceProfiles.isEmpty {
+            return workspaceProfiles
+        }
+        return coordinator.mode == .mock ? Self.demoProfiles : []
     }
 
     private func refreshWorkspaces() async {
@@ -117,9 +140,14 @@ struct MulticaBotApp: App {
 
     private func selectWorkspace(_ profile: ServerProfile) {
         Task {
-            // Stays in the current data source mode; Live mode reloads and reconnects.
-            try? await coordinator.switchProfile(profile, switchToLive: false)
-            await refreshWorkspaces()
+            // Only persist real saved profiles; ignore demo placeholder switches in Mock mode.
+            let stored = await coordinator.authManager.listProfiles()
+            if stored.contains(where: { $0.id == profile.id }) {
+                try? await coordinator.switchProfile(profile, switchToLive: false)
+                await refreshWorkspaces()
+            } else {
+                activeWorkspaceId = profile.id
+            }
         }
     }
 }

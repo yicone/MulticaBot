@@ -1,0 +1,252 @@
+import Foundation
+
+/// Authenticated user returned by `GET /api/me`.
+public struct MulticaUser: Identifiable, Codable, Sendable, Hashable {
+    public let id: String
+    public let name: String
+    public let email: String
+    public let avatarUrl: String?
+
+    public init(
+        id: String,
+        name: String,
+        email: String,
+        avatarUrl: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.email = email
+        self.avatarUrl = avatarUrl
+    }
+}
+
+/// Workspace metadata returned by `GET /api/workspaces`.
+public struct MulticaWorkspace: Identifiable, Codable, Sendable, Hashable {
+    public let id: String
+    public let name: String
+    public let slug: String
+    public let description: String?
+    public let issuePrefix: String?
+
+    public init(
+        id: String,
+        name: String,
+        slug: String,
+        description: String? = nil,
+        issuePrefix: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.slug = slug
+        self.description = description
+        self.issuePrefix = issuePrefix
+    }
+}
+
+/// Workspace issue status entry returned by `GET /api/issue-statuses`.
+public struct MulticaIssueStatus: Identifiable, Codable, Sendable, Hashable {
+    public let id: String
+    public let slug: String
+    public let name: String
+    public let category: String?
+
+    public init(
+        id: String,
+        slug: String,
+        name: String,
+        category: String? = nil
+    ) {
+        self.id = id
+        self.slug = slug
+        self.name = name
+        self.category = category
+    }
+}
+
+/// Pull Request metadata returned by `GET /api/issues/{id}/pull-requests`.
+public struct MulticaPullRequest: Identifiable, Codable, Sendable, Hashable {
+    public let id: String
+    public let provider: String
+    public let repoOwner: String
+    public let repoName: String
+    public let number: Int
+    public let title: String
+    public let state: String
+    public let htmlUrl: URL?
+    public let branch: String?
+    public let mergeable: Bool?
+    public let mergeStateStatus: String?
+    public let checksRollup: String?
+    public let checksTotal: Int?
+    public let checksPassed: Int?
+    public let checksFailed: Int?
+    public let checksRunning: Int?
+    public let additions: Int?
+    public let deletions: Int?
+    public let changedFiles: Int?
+
+    public init(
+        id: String,
+        provider: String = "github",
+        repoOwner: String,
+        repoName: String,
+        number: Int,
+        title: String,
+        state: String,
+        htmlUrl: URL? = nil,
+        branch: String? = nil,
+        mergeable: Bool? = nil,
+        mergeStateStatus: String? = nil,
+        checksRollup: String? = nil,
+        checksTotal: Int? = nil,
+        checksPassed: Int? = nil,
+        checksFailed: Int? = nil,
+        checksRunning: Int? = nil,
+        additions: Int? = nil,
+        deletions: Int? = nil,
+        changedFiles: Int? = nil
+    ) {
+        self.id = id
+        self.provider = provider
+        self.repoOwner = repoOwner
+        self.repoName = repoName
+        self.number = number
+        self.title = title
+        self.state = state
+        self.htmlUrl = htmlUrl
+        self.branch = branch
+        self.mergeable = mergeable
+        self.mergeStateStatus = mergeStateStatus
+        self.checksRollup = checksRollup
+        self.checksTotal = checksTotal
+        self.checksPassed = checksPassed
+        self.checksFailed = checksFailed
+        self.checksRunning = checksRunning
+        self.additions = additions
+        self.deletions = deletions
+        self.changedFiles = changedFiles
+    }
+
+    public var displayReference: String {
+        "\(repoOwner)/\(repoName)#\(number)"
+    }
+
+    public var isGitHub: Bool {
+        provider.lowercased() == "github" && !repoOwner.isEmpty && !repoName.isEmpty && number > 0
+    }
+
+    public var githubDiffAPIURL: URL? {
+        guard isGitHub else { return nil }
+        return URL(string: "https://api.github.com/repos/\(repoOwner)/\(repoName)/pulls/\(number)")
+    }
+
+    public var checksSummaryText: String? {
+        if let total = checksTotal, total > 0 {
+            let passed = checksPassed ?? 0
+            let failed = checksFailed ?? 0
+            let running = checksRunning ?? 0
+            if failed > 0 {
+                return "CI \(passed)/\(total) 通过 · \(failed) 失败"
+            }
+            if running > 0 {
+                return "CI \(passed)/\(total) 通过 · \(running) 运行中"
+            }
+            return "CI \(passed)/\(total) 全部通过"
+        }
+        guard let rollup = checksRollup, !rollup.isEmpty else { return nil }
+        switch rollup.lowercased() {
+        case "success": return "CI 通过"
+        case "failure", "error": return "CI 失败"
+        case "pending", "in_progress": return "CI 运行中"
+        default: return "CI: \(rollup)"
+        }
+    }
+}
+
+/// Combined result of fetching an issue's PR metadata and (when available) unified diff.
+public struct IssueDiffResult: Sendable, Equatable {
+    public let files: [DiffFile]
+    public let pullRequests: [MulticaPullRequest]
+    public let fallbackNotice: String?
+
+    public init(
+        files: [DiffFile],
+        pullRequests: [MulticaPullRequest] = [],
+        fallbackNotice: String? = nil
+    ) {
+        self.files = files
+        self.pullRequests = pullRequests
+        self.fallbackNotice = fallbackNotice
+    }
+}
+
+/// Assistant-suggested quick reply action pushed via `chat:quick_actions`.
+public struct ChatQuickAction: Identifiable, Codable, Sendable, Hashable {
+    public var id: String { "\(label)|\(prompt)" }
+    public let label: String
+    public let prompt: String
+    public let primary: Bool
+
+    public init(label: String, prompt: String, primary: Bool = false) {
+        self.label = label
+        self.prompt = prompt
+        self.primary = primary
+    }
+}
+
+/// Structured result for Settings "测试连接", distinguishing network, auth, and schema errors.
+public enum MulticaConnectionTestResult: Sendable, Equatable {
+    case success(user: MulticaUser, workspaces: [MulticaWorkspace])
+    case networkUnreachable(message: String, detail: String?)
+    case authenticationFailed(statusCode: Int?, message: String)
+    case decodingMismatch(message: String, detail: String?)
+    case serverError(statusCode: Int, message: String)
+
+    public var isSuccess: Bool {
+        if case .success = self { return true }
+        return false
+    }
+
+    public var categoryTitle: String {
+        switch self {
+        case .success:
+            return "连接成功"
+        case .networkUnreachable:
+            return "网络不可达"
+        case .authenticationFailed:
+            return "鉴权失败"
+        case .decodingMismatch:
+            return "JSON 解析不匹配"
+        case .serverError(let code, _):
+            return "服务端异常 (HTTP \(code))"
+        }
+    }
+
+    public var summaryMessage: String {
+        switch self {
+        case .success(let user, let workspaces):
+            return "已验证账号 \(user.name)（\(user.email)），发现 \(workspaces.count) 个 Workspace。"
+        case .networkUnreachable(let message, _):
+            return message
+        case .authenticationFailed(_, let message):
+            return message
+        case .decodingMismatch(let message, _):
+            return message
+        case .serverError(_, let message):
+            return message
+        }
+    }
+
+    public var detailMessage: String? {
+        switch self {
+        case .networkUnreachable(_, let detail), .decodingMismatch(_, let detail):
+            return detail
+        case .authenticationFailed(let code, _):
+            return code.map { "HTTP \($0)" }
+        case .serverError(let code, _):
+            return "HTTP \(code)"
+        case .success:
+            return nil
+        }
+    }
+}

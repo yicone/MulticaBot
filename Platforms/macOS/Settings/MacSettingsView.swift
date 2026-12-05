@@ -3,16 +3,46 @@ import AppKit
 import MulticaCore
 import SwiftUI
 
-/// Minimal macOS Settings view (`⌘,`) showing local `multica` CLI, `~/.multica` config
-/// directory state, daemon controls, and actionable setup guidance.
+/// macOS Settings view (`⌘,`) combining:
+/// 1. Server, Keychain PAT, connection diagnostics, Workspace picker, and Mock/Live switching
+/// 2. Local `multica` CLI, `~/.multica` config directory state, daemon controls, and setup guidance
 struct MacSettingsView: View {
+    let coordinator: MulticaSyncCoordinator
     let daemonMonitor: LocalDaemonMonitor
-    let mode: MulticaDataSourceMode
+    var onProfilesChanged: (() -> Void)?
 
     @State private var pendingConfirmation: LocalDaemonAction?
     @State private var didCopyCommand = false
 
+    init(
+        coordinator: MulticaSyncCoordinator = MulticaSyncCoordinator(mode: .mock),
+        daemonMonitor: LocalDaemonMonitor,
+        onProfilesChanged: (() -> Void)? = nil
+    ) {
+        self.coordinator = coordinator
+        self.daemonMonitor = daemonMonitor
+        self.onProfilesChanged = onProfilesChanged
+    }
+
     var body: some View {
+        TabView {
+            ConnectionSettingsView(
+                coordinator: coordinator,
+                onProfilesChanged: onProfilesChanged
+            )
+            .tabItem {
+                Label("服务器与连接", systemImage: "network")
+            }
+
+            localDaemonSettingsTab
+                .tabItem {
+                    Label("本机 Daemon", systemImage: "cpu")
+                }
+        }
+        .frame(width: 600, height: 640)
+    }
+
+    private var localDaemonSettingsTab: some View {
         Form {
             daemonStatusSection
             environmentSection
@@ -22,8 +52,6 @@ struct MacSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 540)
-        .frame(minHeight: daemonMonitor.guidance == nil ? 340 : 480)
         .onAppear { daemonMonitor.startPolling() }
         .onDisappear { daemonMonitor.stopPolling() }
         .confirmationDialog(
@@ -73,7 +101,7 @@ struct MacSettingsView: View {
             }
 
             LabeledContent("当前模式") {
-                Text(daemonMonitor.isDryRunControl ? "\(mode.displayLabel)（控制命令仅演练）" : mode.displayLabel)
+                Text(daemonMonitor.isDryRunControl ? "\(coordinator.mode.displayLabel)（控制命令仅演练）" : coordinator.mode.displayLabel)
                     .foregroundStyle(.secondary)
             }
 
@@ -282,6 +310,9 @@ struct MacSettingsView: View {
 }
 
 #Preview("MacSettingsView") {
-    MacSettingsView(daemonMonitor: LocalDaemonMonitor(), mode: .mock)
+    MacSettingsView(
+        coordinator: MulticaSyncCoordinator(mode: .mock),
+        daemonMonitor: LocalDaemonMonitor()
+    )
 }
 #endif

@@ -12,26 +12,29 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Hashable, CustomSt
     public var baseURL: URL
     public var apiToken: String
     public var workspaceId: String
+    public var workspaceSlug: String?
 
     public var keychainAccountKey: String {
         "multica.server.\(id.uuidString)"
     }
 
-    public static let defaultCloudBaseURL = URL(string: "https://cloud.multica.dev")!
+    public static let defaultCloudBaseURL = URL(string: "https://api.multica.ai")!
 
     public static func cloud(
         id: UUID = UUID(),
         name: String = "Multica Cloud",
         baseURL: URL = defaultCloudBaseURL,
         apiToken: String = "",
-        workspaceId: String
+        workspaceId: String,
+        workspaceSlug: String? = nil
     ) -> ServerProfile {
         ServerProfile(
             id: id,
             name: name,
             baseURL: baseURL,
             apiToken: apiToken,
-            workspaceId: workspaceId
+            workspaceId: workspaceId,
+            workspaceSlug: workspaceSlug
         )
     }
 
@@ -40,14 +43,16 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Hashable, CustomSt
         name: String = "Self-Hosted Multica",
         baseURL: URL,
         apiToken: String = "",
-        workspaceId: String
+        workspaceId: String,
+        workspaceSlug: String? = nil
     ) -> ServerProfile {
         ServerProfile(
             id: id,
             name: name,
             baseURL: baseURL,
             apiToken: apiToken,
-            workspaceId: workspaceId
+            workspaceId: workspaceId,
+            workspaceSlug: workspaceSlug
         )
     }
 
@@ -56,13 +61,23 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Hashable, CustomSt
         name: String,
         baseURL: URL,
         apiToken: String = "",
-        workspaceId: String
+        workspaceId: String,
+        workspaceSlug: String? = nil
     ) {
         self.id = id
         self.name = name
         self.baseURL = baseURL
         self.apiToken = apiToken
         self.workspaceId = workspaceId
+        self.workspaceSlug = workspaceSlug?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    }
+
+    /// Display label for the workspace context (prefers slug when present).
+    public var workspaceDisplayLabel: String {
+        if let workspaceSlug, !workspaceSlug.isEmpty {
+            return workspaceSlug
+        }
+        return workspaceId.isEmpty ? "未选择 Workspace" : workspaceId
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -70,6 +85,7 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Hashable, CustomSt
         case name
         case baseURL
         case workspaceId
+        case workspaceSlug
     }
 
     public init(from decoder: any Decoder) throws {
@@ -78,6 +94,7 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Hashable, CustomSt
         self.name = try container.decode(String.self, forKey: .name)
         self.baseURL = try container.decode(URL.self, forKey: .baseURL)
         self.workspaceId = try container.decode(String.self, forKey: .workspaceId)
+        self.workspaceSlug = try container.decodeIfPresent(String.self, forKey: .workspaceSlug)?.nilIfEmpty
         self.apiToken = ""
     }
 
@@ -87,14 +104,22 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Hashable, CustomSt
         try container.encode(name, forKey: .name)
         try container.encode(baseURL, forKey: .baseURL)
         try container.encode(workspaceId, forKey: .workspaceId)
+        try container.encodeIfPresent(workspaceSlug, forKey: .workspaceSlug)
     }
 
     public var description: String {
         let tokenState = apiToken.isEmpty ? "<empty>" : "<redacted>"
-        return "ServerProfile(id: \(id.uuidString), name: \(name), baseURL: \(baseURL.absoluteString), workspaceId: \(workspaceId), apiToken: \(tokenState))"
+        let slugText = workspaceSlug ?? "<none>"
+        return "ServerProfile(id: \(id.uuidString), name: \(name), baseURL: \(baseURL.absoluteString), workspaceId: \(workspaceId), workspaceSlug: \(slugText), apiToken: \(tokenState))"
     }
 
     public var debugDescription: String {
         description
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
     }
 }

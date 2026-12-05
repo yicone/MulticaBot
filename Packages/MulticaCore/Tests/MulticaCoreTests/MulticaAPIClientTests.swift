@@ -24,6 +24,10 @@ actor MockHTTPTransport: HTTPTransporting {
     func lastRequest() -> URLRequest? {
         recordedRequests.last
     }
+
+    func allRequests() -> [URLRequest] {
+        recordedRequests
+    }
 }
 
 final class MulticaAPIClientTests: XCTestCase {
@@ -40,28 +44,27 @@ final class MulticaAPIClientTests: XCTestCase {
         )!
     }
 
-    func testCloudAndSelfHostedBaseURLSwitchingAndHeaders() async throws {
+    func testCloudAndSelfHostedBaseURLSwitchingAndWorkspaceHeaders() async throws {
         let cloudProfile = ServerProfile.cloud(
             name: "Cloud",
-            baseURL: URL(string: "https://cloud.multica.dev")!,
-            workspaceId: "ws-cloud"
+            workspaceId: "ws-cloud-uuid",
+            workspaceSlug: "acme-cloud"
         )
         let selfHostedProfile = ServerProfile.selfHosted(
             name: "Self-Hosted",
             baseURL: URL(string: "https://corp.example.com/multica")!,
-            workspaceId: "ws-corp"
+            workspaceId: "ws-corp-uuid",
+            workspaceSlug: "corp-eng"
         )
 
         let auth = AuthManager.inMemory()
-        try await auth.upsertProfile(cloudProfile, token: "cloud-bearer-token")
-        try await auth.upsertProfile(selfHostedProfile, token: "corp-bearer-token")
+        try await auth.upsertProfile(cloudProfile, token: "mul_cloud_token")
+        try await auth.upsertProfile(selfHostedProfile, token: "mul_corp_token")
 
         let transport = MockHTTPTransport { request in
-            let url = request.url!
-            let payload = Data(#"{"agents":[]}"#.utf8)
-            return (
-                payload,
-                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            (
+                Data("[]".utf8),
+                HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             )
         }
 
@@ -70,278 +73,512 @@ final class MulticaAPIClientTests: XCTestCase {
         _ = try await client.fetchAgents()
         let rawFirstReq = await transport.lastRequest()
         let firstReq = try XCTUnwrap(rawFirstReq)
-        XCTAssertEqual(firstReq.url?.absoluteString, "https://cloud.multica.dev/api/v1/agents?workspace_id=ws-cloud")
-        XCTAssertEqual(firstReq.value(forHTTPHeaderField: "Authorization"), "Bearer cloud-bearer-token")
-        XCTAssertEqual(firstReq.value(forHTTPHeaderField: "X-Workspace-Id"), "ws-cloud")
+        XCTAssertEqual(firstReq.url?.absoluteString, "https://api.multica.ai/api/agents")
+        XCTAssertEqual(firstReq.value(forHTTPHeaderField: "Authorization"), "Bearer mul_cloud_token")
+        XCTAssertEqual(firstReq.value(forHTTPHeaderField: "X-Workspace-Slug"), "acme-cloud")
+        XCTAssertEqual(firstReq.value(forHTTPHeaderField: "X-Workspace-ID"), "ws-cloud-uuid")
         XCTAssertEqual(firstReq.value(forHTTPHeaderField: "Accept"), "application/json")
 
-        // Switch active profile to self-hosted subpath instance.
         _ = try await auth.selectActiveProfile(id: selfHostedProfile.id)
-
         _ = try await client.fetchAgents()
         let rawSecondReq = await transport.lastRequest()
         let secondReq = try XCTUnwrap(rawSecondReq)
-        XCTAssertEqual(secondReq.url?.absoluteString, "https://corp.example.com/multica/api/v1/agents?workspace_id=ws-corp")
-        XCTAssertEqual(secondReq.value(forHTTPHeaderField: "Authorization"), "Bearer corp-bearer-token")
-        XCTAssertEqual(secondReq.value(forHTTPHeaderField: "X-Workspace-Id"), "ws-corp")
+        XCTAssertEqual(secondReq.url?.absoluteString, "https://corp.example.com/multica/api/agents")
+        XCTAssertEqual(secondReq.value(forHTTPHeaderField: "Authorization"), "Bearer mul_corp_token")
+        XCTAssertEqual(secondReq.value(forHTTPHeaderField: "X-Workspace-Slug"), "corp-eng")
+        XCTAssertEqual(secondReq.value(forHTTPHeaderField: "X-Workspace-ID"), "ws-corp-uuid")
     }
 
-    func testFetchAgentsRuntimesThreadsAndWireMessagesDecoding() async throws {
-        let profile = ServerProfile.cloud(workspaceId: "ws-demo")
+    func testRealMulticaAgentsRuntimesSnapshotAndDualTrackThreadsDecoding() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-1", workspaceSlug: "eng")
         let auth = AuthManager.inMemory()
-        try await auth.upsertProfile(profile, token: "demo-token")
+        try await auth.upsertProfile(profile, token: "mul_demo")
 
         let transport = MockHTTPTransport { request in
             let url = request.url!
-            let path = url.path
             let json: String
-            switch path {
-            case "/api/v1/agents":
-                json = """
-                {
-                  "agents": [
-                    {
-                      "id": "agent-1",
-                      "name": "Lead Bot",
-                      "role": "claude",
-                      "model": "claude-sonnet-4",
-                      "runtime_id": "rt-1",
-                      "status": "waiting_review"
-                    }
-                  ]
-                }
-                """
-            case "/api/v1/runtimes":
-                json = """
-                {
-                  "data": [
-                    {
-                      "id": "rt-1",
-                      "hostname": "runner-01",
-                      "os": "Linux",
-                      "status": "degraded",
-                      "active_run_count": 2,
-                      "max_concurrency": 4
-                    }
-                  ]
-                }
-                """
-            case "/api/v1/threads":
+            switch url.path {
+            case "/api/agents":
                 json = """
                 [
                   {
-                    "id": "thread-1",
-                    "title": "Lead Bot",
-                    "is_group": false,
-                    "participants": [
-                      {
-                        "id": "agent-1",
-                        "name": "Lead Bot",
-                        "role": "claude",
-                        "model": "claude-sonnet-4",
-                        "runtime_id": "rt-1",
-                        "status": "running"
-                      }
-                    ],
-                    "active_issue_id": "ISS-42",
-                    "unread_count": 3,
-                    "last_activity_at": "2026-12-04T07:00:00.123Z"
+                    "id": "agent-1",
+                    "name": "Lead Claude",
+                    "runtime_provider": "claude",
+                    "model": "claude-sonnet-4",
+                    "runtime_id": "rt-1",
+                    "status": "working",
+                    "runtime_bound": true
+                  },
+                  {
+                    "id": "agent-2",
+                    "name": "Blocked Worker",
+                    "runtime_provider": "codex",
+                    "runtime_id": "rt-1",
+                    "status": "blocked"
+                  },
+                  {
+                    "id": "agent-archived",
+                    "name": "Old Agent",
+                    "status": "offline",
+                    "archived_at": "2026-11-01T00:00:00Z"
                   }
                 ]
                 """
-            case "/api/v1/threads/thread-1/messages":
+            case "/api/runtimes":
+                json = """
+                [
+                  {
+                    "id": "rt-1",
+                    "name": "mbp-16",
+                    "custom_name": "Studio Mac",
+                    "device_info": "macOS 15.2 arm64",
+                    "provider": "claude",
+                    "runtime_mode": "local",
+                    "status": "online",
+                    "max_concurrent_tasks": 4
+                  }
+                ]
+                """
+            case "/api/agent-task-snapshot":
+                json = """
+                [
+                  {"id": "task-1", "agent_id": "agent-1", "runtime_id": "rt-1", "status": "running"},
+                  {"id": "task-2", "agent_id": "agent-2", "runtime_id": "rt-1", "status": "queued"},
+                  {"id": "task-3", "agent_id": "agent-1", "runtime_id": "rt-1", "status": "completed"}
+                ]
+                """
+            case "/api/chat/sessions":
+                json = """
+                [
+                  {
+                    "id": "sess-1",
+                    "agent_id": "agent-1",
+                    "title": "Architecture Sync",
+                    "status": "active",
+                    "updated_at": "2026-12-05T08:10:00Z"
+                  }
+                ]
+                """
+            case "/api/issues":
                 json = """
                 {
-                  "messages": [
+                  "issues": [
                     {
-                      "id": "msg-user-1",
-                      "type": "user_prompt",
-                      "created_at": "2026-12-04T07:00:00Z",
-                      "text": "Fix timeout"
+                      "id": "iss-uuid-1",
+                      "identifier": "MUL-142",
+                      "title": "Harden WebSocket auth handshake",
+                      "status": "in_review",
+                      "assignee_id": "agent-1",
+                      "updated_at": "2026-12-05T08:15:00Z"
                     },
                     {
-                      "id": "msg-agent-1",
-                      "type": "agent_text",
-                      "sender_agent_id": "agent-1",
-                      "sender_name": "Lead Bot",
-                      "markdown": "Working on it",
-                      "is_streaming": false
-                    },
-                    {
-                      "id": "msg-run-1",
-                      "type": "live_run_status",
-                      "run_id": "run-55",
-                      "current_step": "swift test",
-                      "elapsed_seconds": 12,
-                      "logs": ["[exec] swift test"],
-                      "is_completed": false
-                    },
-                    {
-                      "id": "msg-review-1",
-                      "type": "review_gate",
-                      "issue_id": "ISS-42",
-                      "title": "Fix timeout",
-                      "files_changed": 2,
-                      "additions": 40,
-                      "deletions": 8,
-                      "summary": "Added backoff",
-                      "status": "in_review"
-                    },
-                    {
-                      "id": "msg-blocker-1",
-                      "type": "blocker_question",
-                      "issue_id": "ISS-42",
-                      "prompt": "Proceed?",
-                      "options": ["Yes", "No"]
+                      "id": "iss-uuid-done",
+                      "identifier": "MUL-100",
+                      "title": "Already shipped",
+                      "status": "done",
+                      "updated_at": "2026-12-05T07:00:00Z"
                     }
-                  ]
+                  ],
+                  "total": 2
                 }
                 """
             default:
-                XCTFail("Unexpected path: \(path)")
-                json = "{}"
+                XCTFail("Unexpected path: \(url.path)")
+                json = "[]"
             }
-            return (
-                Data(json.utf8),
-                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            )
+            return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
         }
 
         let client = MulticaAPIClient(authManager: auth, transport: transport)
 
         let agents = try await client.fetchAgents()
-        XCTAssertEqual(agents.count, 1)
-        XCTAssertEqual(agents[0].status, .waitingReview)
+        XCTAssertEqual(agents.count, 2, "Archived agents must be excluded")
+        XCTAssertEqual(agents[0].status, .running)
         XCTAssertEqual(agents[0].avatarSymbol, "sparkles")
+        XCTAssertEqual(agents[1].status, .waitingReview)
 
         let runtimes = try await client.fetchRuntimes()
         XCTAssertEqual(runtimes.count, 1)
-        XCTAssertEqual(runtimes[0].status, .unstable)
-        XCTAssertEqual(runtimes[0].activeRunCount, 2)
+        XCTAssertEqual(runtimes[0].hostname, "Studio Mac")
+        XCTAssertEqual(runtimes[0].os, "macOS 15.2 arm64")
+        XCTAssertEqual(runtimes[0].activeRunCount, 2, "Must derive activeRunCount from running + queued tasks in /api/agent-task-snapshot")
+        XCTAssertEqual(runtimes[0].maxConcurrency, 4)
 
         let threads = try await client.fetchThreads()
-        XCTAssertEqual(threads.count, 1)
-        XCTAssertEqual(threads[0].activeIssueId, "ISS-42")
-        XCTAssertEqual(threads[0].unreadCount, 3)
+        XCTAssertEqual(threads.count, 2)
+        // Sorted by lastActivityAt desc -> Issue (08:15) first, Direct Chat (08:10) second.
+        XCTAssertEqual(threads[0].id, "issue:iss-uuid-1")
+        XCTAssertEqual(threads[0].kind, .issue)
+        XCTAssertEqual(threads[0].issueIdentifier, "MUL-142")
+        XCTAssertEqual(threads[0].unreadCount, 1)
 
-        let messages = try await client.fetchMessages(for: "thread-1")
-        XCTAssertEqual(messages.count, 5)
-        XCTAssertEqual(messages[0].id, MulticaIdentifierNormalizer.uuid(from: "msg-user-1"))
-
-        if case .reviewGate(let issueId, _, let files, let add, let del, _, let status) = messages[3].content {
-            XCTAssertEqual(issueId, "ISS-42")
-            XCTAssertEqual(files, 2)
-            XCTAssertEqual(add, 40)
-            XCTAssertEqual(del, 8)
-            XCTAssertEqual(status, .pending)
-        } else {
-            XCTFail("Expected reviewGate message")
-        }
-
-        if case .blockerQuestion(let issueId, let prompt, let options, let selected) = messages[4].content {
-            XCTAssertEqual(issueId, "ISS-42")
-            XCTAssertEqual(prompt, "Proceed?")
-            XCTAssertEqual(options, ["Yes", "No"])
-            XCTAssertNil(selected)
-        } else {
-            XCTFail("Expected blockerQuestion message")
-        }
+        XCTAssertEqual(threads[1].id, "chat:sess-1")
+        XCTAssertEqual(threads[1].kind, .directChat)
+        XCTAssertEqual(threads[1].title, "Architecture Sync")
     }
 
-    func testSendMessageSteerReviewActionsAndBlockerAnswer() async throws {
-        let profile = ServerProfile.cloud(workspaceId: "ws-ops")
+    func testDualTrackFetchMessagesForDirectChatAndInReviewIssue() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-1", workspaceSlug: "eng")
         let auth = AuthManager.inMemory()
-        try await auth.upsertProfile(profile, token: "ops-token")
+        try await auth.upsertProfile(profile, token: "mul_demo")
 
         let transport = MockHTTPTransport { request in
             let url = request.url!
-            let responseJSON: String
+            let json: String
             switch url.path {
-            case "/api/v1/threads/thread-1/messages":
-                responseJSON = """
+            case "/api/agents":
+                json = #"[{"id":"agent-1","name":"Lead Bot","runtime_provider":"claude","status":"working"}]"#
+            case "/api/chat/sessions/sess-1/messages":
+                json = """
+                [
+                  {"id":"cm-1","session_id":"sess-1","role":"user","content":"Check staging logs","created_at":"2026-12-05T08:00:00Z"},
+                  {"id":"cm-2","session_id":"sess-1","role":"assistant","agent_id":"agent-1","content":"Inspecting now.","created_at":"2026-12-05T08:00:05Z"}
+                ]
+                """
+            case "/api/chat/sessions/sess-1/pending-task":
+                json = #"{"id":"task-chat-1","agent_id":"agent-1","status":"running","created_at":"2026-12-05T08:00:06Z"}"#
+            case "/api/tasks/task-chat-1/messages":
+                json = #"[{"id":"tm-1","type":"tool_use","tool":"grep","content":"grep error"}]"#
+            case "/api/issues/iss-1":
+                json = """
                 {
-                  "thread_id": "thread-1",
-                  "run_id": "run-100",
-                  "agent_id": "agent-1"
+                  "id": "iss-1",
+                  "identifier": "MUL-142",
+                  "title": "Refactor WS auth",
+                  "description": "Move token out of URL query.",
+                  "status": "in_review",
+                  "assignee_id": "agent-1",
+                  "created_at": "2026-12-05T07:00:00Z",
+                  "updated_at": "2026-12-05T08:20:00Z"
                 }
                 """
-            case "/api/v1/threads/thread-1/steer":
-                responseJSON = """
+            case "/api/issues/iss-1/comments":
+                json = """
+                [
+                  {"id":"c-1","issue_id":"iss-1","author_type":"agent","author_id":"agent-1","content":"PR opened with unit tests.","created_at":"2026-12-05T08:10:00Z"}
+                ]
+                """
+            case "/api/issues/iss-1/task-runs":
+                json = #"[{"id":"task-iss-1","agent_id":"agent-1","status":"completed","created_at":"2026-12-05T08:05:00Z","completed_at":"2026-12-05T08:08:00Z"}]"#
+            case "/api/tasks/task-iss-1/messages":
+                json = #"[{"id":"tm-2","type":"tool_result","tool":"swift_test","output":"All tests passed"}]"#
+            case "/api/issues/iss-1/pull-requests":
+                json = """
                 {
-                  "thread_id": "thread-1",
-                  "run_id": "run-100",
-                  "accepted": true
+                  "pull_requests": [
+                    {
+                      "id": "pr-1",
+                      "provider": "github",
+                      "repo_owner": "multica-ai",
+                      "repo_name": "multica",
+                      "number": 88,
+                      "title": "Move WS auth to first frame",
+                      "state": "open",
+                      "html_url": "https://github.com/multica-ai/multica/pull/88",
+                      "checks_total": 4,
+                      "checks_passed": 4,
+                      "additions": 90,
+                      "deletions": 12,
+                      "changed_files": 3
+                    }
+                  ],
+                  "auto_complete": true
                 }
                 """
-            case "/api/v1/issues/ISS-99/review/approve":
-                responseJSON = #"{"issue_id":"ISS-99","decision":"approved"}"#
-            case "/api/v1/issues/ISS-99/review/reject":
-                responseJSON = #"{"issue_id":"ISS-99","decision":"rejected"}"#
-            case "/api/v1/issues/ISS-99/review/request-changes":
-                responseJSON = #"{"issue_id":"ISS-99","decision":"changes_requested"}"#
-            case "/api/v1/issues/ISS-99/blocker/answer":
-                responseJSON = #"{"issue_id":"ISS-99","selected_option":"Use CONCURRENTLY","accepted":true}"#
+            case "/api/app-requests":
+                json = """
+                [
+                  {
+                    "id": "req-9",
+                    "status": "pending",
+                    "issue_id": "iss-1",
+                    "app_name": "GitHub",
+                    "tool_name": "create_release",
+                    "summary": "Create v0.14.2 tag",
+                    "created_at": "2026-12-05T08:15:00Z"
+                  }
+                ]
+                """
             default:
-                XCTFail("Unexpected endpoint: \(url.path)")
-                responseJSON = "{}"
+                json = "[]"
             }
-            return (
-                Data(responseJSON.utf8),
-                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            )
+            return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
         }
 
         let client = MulticaAPIClient(authManager: auth, transport: transport)
 
-        let sendStream = try await client.sendMessage(
-            text: "Build rate limiter",
-            attachments: [URL(string: "https://example.com/spec.png")!],
-            in: "thread-1"
-        )
-        var updates: [ChatStreamUpdate] = []
-        for await update in sendStream {
-            updates.append(update)
+        let chatMessages = try await client.fetchMessages(for: "chat:sess-1")
+        XCTAssertEqual(chatMessages.count, 3)
+        if case .liveRunStatus(let runId, _, _, let logs, let done) = chatMessages[2].content {
+            XCTAssertEqual(runId, "task-chat-1")
+            XCTAssertFalse(done)
+            XCTAssertEqual(logs, ["[tool] grep"])
+        } else {
+            XCTFail("Expected pending task run pill in direct chat")
         }
-        XCTAssertEqual(updates, [.agentStatusChanged(agentId: "agent-1", status: .running)])
 
+        let issueMessages = try await client.fetchMessages(for: "issue:iss-1")
+        XCTAssertTrue(issueMessages.contains { if case .reviewGate(let id, _, let files, let add, let del, _, .pending) = $0.content { return id == "iss-1" && files == 3 && add == 90 && del == 12 }; return false })
+        XCTAssertTrue(issueMessages.contains { if case .blockerQuestion(let id, let prompt, let opts, nil) = $0.content { return id == "app-request:req-9" && prompt.contains("create_release") && opts == ["Approve", "Reject"] }; return false })
+    }
+
+    func testDualTrackSendSteerSupplementsFallbackReviewAndBlockers() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-ops", workspaceSlug: "ops")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_ops")
+
+        let transport = MockHTTPTransport { request in
+            let url = request.url!
+            switch (request.httpMethod, url.path) {
+            case ("POST", "/api/chat/sessions/sess-1/messages"):
+                let json = #"{"task":{"id":"task-100","agent_id":"agent-1","status":"queued"}}"#
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case ("POST", "/api/issues/iss-55/tasks/task-active/supplements"):
+                let err = #"{"error":{"code":"task_supplement_turn_ended","message":"Turn ended"}}"#
+                return (Data(err.utf8), Self.makeHTTPResponse(url: url, statusCode: 409))
+
+            case ("POST", "/api/issues/iss-55/comments"):
+                let json = #"{"id":"cmt-1","issue_id":"iss-55","author_type":"member","content":"ok"}"#
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 201))
+
+            case ("GET", "/api/issue-statuses"):
+                let json = """
+                [
+                  {"id":"st-1","slug":"in_progress","name":"In Progress","category":"started"},
+                  {"id":"st-2","slug":"done","name":"Done","category":"completed"},
+                  {"id":"st-3","slug":"cancelled","name":"Cancelled","category":"canceled"}
+                ]
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case ("PUT", "/api/issues/iss-55"):
+                return (Data(#"{"id":"iss-55"}"#.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            case ("POST", "/api/app-requests/req-42/approve"),
+                 ("POST", "/api/app-requests/req-42/reject"):
+                return (Data(#"{"status":"ok"}"#.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+
+            default:
+                XCTFail("Unexpected request: \(request.httpMethod ?? "") \(url.path)")
+                return (Data("{}".utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+            }
+        }
+
+        let client = MulticaAPIClient(authManager: auth, transport: transport)
+
+        // 1. Direct Chat normal send (`steer: false`)
+        let stream = try await client.sendMessage(text: "Build limiter", attachments: [], in: "chat:sess-1")
+        var updates: [ChatStreamUpdate] = []
+        for await u in stream { updates.append(u) }
+        XCTAssertTrue(updates.contains(.agentStatusChanged(agentId: "agent-1", status: .running)))
         let rawSendReq = await transport.lastRequest()
         let sendReq = try XCTUnwrap(rawSendReq)
-        XCTAssertEqual(sendReq.httpMethod, "POST")
         let sendBody = try JSONSerialization.jsonObject(with: try XCTUnwrap(sendReq.httpBody)) as? [String: Any]
-        XCTAssertEqual(sendBody?["text"] as? String, "Build rate limiter")
-        XCTAssertEqual(sendBody?["workspace_id"] as? String, "ws-ops")
+        XCTAssertEqual(sendBody?["content"] as? String, "Build limiter")
+        XCTAssertEqual(sendBody?["steer"] as? Bool, false)
 
-        let steerResp = try await client.steer(
-            message: "Use token bucket algorithm",
-            in: "thread-1",
-            runId: "run-100"
-        )
-        XCTAssertTrue(steerResp.accepted)
-        XCTAssertEqual(steerResp.runId, "run-100")
-        let rawSteerReq = await transport.lastRequest()
-        let steerReq = try XCTUnwrap(rawSteerReq)
-        let steerBody = try JSONSerialization.jsonObject(with: try XCTUnwrap(steerReq.httpBody)) as? [String: Any]
-        XCTAssertEqual(steerBody?["message"] as? String, "Use token bucket algorithm")
-        XCTAssertEqual(steerBody?["run_id"] as? String, "run-100")
+        // 2. Direct Chat steer (`steer: true`)
+        _ = try await client.steer(message: "Use token bucket", in: "chat:sess-1", runId: "task-100")
+        let rawChatSteerReq = await transport.lastRequest()
+        let chatSteerReq = try XCTUnwrap(rawChatSteerReq)
+        let chatSteerBody = try JSONSerialization.jsonObject(with: try XCTUnwrap(chatSteerReq.httpBody)) as? [String: Any]
+        XCTAssertEqual(chatSteerBody?["steer"] as? Bool, true)
 
-        let approveResp = try await client.approveReviewGate(issueId: "ISS-99", in: "thread-1")
-        XCTAssertEqual(approveResp.decision, .approved)
+        // 3. Issue steer: tries `/supplements` -> 409 -> falls back to `/comments` with `steer_task_ids`
+        _ = try await client.steer(message: "Add benchmarks", in: "issue:iss-55", runId: "task-active")
+        let rawFallbackReq = await transport.lastRequest()
+        let fallbackReq = try XCTUnwrap(rawFallbackReq)
+        XCTAssertEqual(fallbackReq.url?.path, "/api/issues/iss-55/comments")
+        let fallbackBody = try JSONSerialization.jsonObject(with: try XCTUnwrap(fallbackReq.httpBody)) as? [String: Any]
+        XCTAssertEqual(fallbackBody?["steer_task_ids"] as? [String], ["task-active"])
 
-        let rejectResp = try await client.rejectReviewGate(issueId: "ISS-99", in: "thread-1", reason: "Needs refactor")
-        XCTAssertEqual(rejectResp.decision, .rejected)
+        // 4. Review Approve -> PUT /api/issues/iss-55 { "status": "done" }
+        try await client.submitReviewDecision(.approved, for: "iss-55", in: "issue:iss-55", comment: nil)
+        let rawApproveReq = await transport.lastRequest()
+        let approveReq = try XCTUnwrap(rawApproveReq)
+        XCTAssertEqual(approveReq.httpMethod, "PUT")
+        XCTAssertEqual(approveReq.url?.path, "/api/issues/iss-55")
+        let approveBody = try JSONSerialization.jsonObject(with: try XCTUnwrap(approveReq.httpBody)) as? [String: Any]
+        XCTAssertEqual(approveBody?["status"] as? String, "done")
 
-        try await client.submitReviewDecision(.changesRequested, for: "ISS-99", in: "thread-1", comment: "Add tests")
-        let rawChangesReq = await transport.lastRequest()
-        let changesReq = try XCTUnwrap(rawChangesReq)
-        XCTAssertTrue(changesReq.url?.path.hasSuffix("/issues/ISS-99/review/request-changes") == true)
+        // 5. Review Request Changes -> comment + PUT status = in_progress
+        try await client.submitReviewDecision(.changesRequested, for: "iss-55", in: "issue:iss-55", comment: "Fix edge case")
+        let rawReqChangesReq = await transport.lastRequest()
+        let reqChangesReq = try XCTUnwrap(rawReqChangesReq)
+        let reqChangesBody = try JSONSerialization.jsonObject(with: try XCTUnwrap(reqChangesReq.httpBody)) as? [String: Any]
+        XCTAssertEqual(reqChangesBody?["status"] as? String, "in_progress")
 
-        let blockerResp = try await client.answerBlockerQuestion(
-            option: "Use CONCURRENTLY",
-            for: "ISS-99",
-            in: "thread-1"
-        )
-        XCTAssertEqual(blockerResp.selectedOption, "Use CONCURRENTLY")
-        XCTAssertTrue(blockerResp.accepted)
+        // 6. Blocker AppRequest approve & reject
+        try await client.answerBlocker(option: "Approve", for: "app-request:req-42", in: "issue:iss-55")
+        let approveAppReqPath = await transport.lastRequest()?.url?.path
+        XCTAssertEqual(approveAppReqPath, "/api/app-requests/req-42/approve")
+
+        try await client.answerBlocker(option: "Reject", for: "app-request:req-42", in: "issue:iss-55")
+        let rejectAppReqPath = await transport.lastRequest()?.url?.path
+        XCTAssertEqual(rejectAppReqPath, "/api/app-requests/req-42/reject")
+
+        // 7. Blocker on blocked Issue -> comment + PUT in_progress
+        try await client.answerBlocker(option: "继续执行 (In Progress)", for: "iss-55", in: "issue:iss-55")
+        let rawUnblockedReq = await transport.lastRequest()
+        let unblockedReq = try XCTUnwrap(rawUnblockedReq)
+        XCTAssertEqual(unblockedReq.httpMethod, "PUT")
+        XCTAssertEqual(unblockedReq.url?.path, "/api/issues/iss-55")
+    }
+
+    func testConnectionTestClassifiesNetworkAuthDecodeAndSuccess() async throws {
+        let auth = AuthManager.inMemory()
+        let apiURL = URL(string: "https://api.multica.ai")!
+
+        // 1. Network unreachable
+        let networkTransport = MockHTTPTransport { _ in
+            throw URLError(.cannotFindHost)
+        }
+        let networkClient = MulticaAPIClient(authManager: auth, transport: networkTransport)
+        let networkResult = await networkClient.testConnection(baseURL: apiURL, apiToken: "mul_test")
+        guard case .networkUnreachable = networkResult else {
+            return XCTFail("Expected .networkUnreachable, got \(networkResult)")
+        }
+        XCTAssertEqual(networkResult.categoryTitle, "网络不可达")
+
+        // 2. Authentication failed (401)
+        let authFailTransport = MockHTTPTransport { request in
+            (
+                Data(#"{"error":"invalid token"}"#.utf8),
+                Self.makeHTTPResponse(url: request.url!, statusCode: 401)
+            )
+        }
+        let authFailClient = MulticaAPIClient(authManager: auth, transport: authFailTransport)
+        let authResult = await authFailClient.testConnection(baseURL: apiURL, apiToken: "mul_bad")
+        guard case .authenticationFailed(let code, _) = authResult else {
+            return XCTFail("Expected .authenticationFailed, got \(authResult)")
+        }
+        XCTAssertEqual(code, 401)
+        XCTAssertEqual(authResult.categoryTitle, "鉴权失败")
+
+        // 3. JSON decode mismatch (HTML landing page returned with HTTP 200)
+        let htmlTransport = MockHTTPTransport { request in
+            (
+                Data("<!DOCTYPE html><html><body>Multica Web App</body></html>".utf8),
+                Self.makeHTTPResponse(url: request.url!, statusCode: 200, headers: ["Content-Type": "text/html"])
+            )
+        }
+        let htmlClient = MulticaAPIClient(authManager: auth, transport: htmlTransport)
+        let decodeResult = await htmlClient.testConnection(baseURL: apiURL, apiToken: "mul_test")
+        guard case .decodingMismatch(_, let detail) = decodeResult else {
+            return XCTFail("Expected .decodingMismatch, got \(decodeResult)")
+        }
+        XCTAssertEqual(decodeResult.categoryTitle, "JSON 解析不匹配")
+        XCTAssertTrue(detail?.contains("HTML") == true)
+
+        // 4. Success: returns user + discovered workspaces
+        let successTransport = MockHTTPTransport { request in
+            switch request.url?.path {
+            case "/api/me":
+                return (
+                    Data(#"{"id":"usr-1","name":"Alice","email":"alice@example.com"}"#.utf8),
+                    Self.makeHTTPResponse(url: request.url!, statusCode: 200)
+                )
+            case "/api/workspaces":
+                return (
+                    Data(#"[{"id":"ws-1","name":"Core Eng","slug":"core-eng","issue_prefix":"CORE"}]"#.utf8),
+                    Self.makeHTTPResponse(url: request.url!, statusCode: 200)
+                )
+            default:
+                return (Data(), Self.makeHTTPResponse(url: request.url!, statusCode: 404))
+            }
+        }
+        let successClient = MulticaAPIClient(authManager: auth, transport: successTransport)
+        let okResult = await successClient.testConnection(baseURL: apiURL, apiToken: "mul_valid")
+        guard case .success(let user, let workspaces) = okResult else {
+            return XCTFail("Expected .success, got \(okResult)")
+        }
+        XCTAssertEqual(okResult.categoryTitle, "连接成功")
+        XCTAssertEqual(user.name, "Alice")
+        XCTAssertEqual(workspaces.map(\.slug), ["core-eng"])
+    }
+
+    func testGitHubDiffFetchPublicPrivatePATAndFallback() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-1", workspaceSlug: "eng")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_valid")
+
+        let prJSON = """
+        {
+          "pull_requests": [
+            {
+              "id": "pr-1",
+              "provider": "github",
+              "repo_owner": "acme",
+              "repo_name": "private-app",
+              "number": 42,
+              "title": "Fix race condition",
+              "state": "open",
+              "html_url": "https://github.com/acme/private-app/pull/42",
+              "checks_rollup": "success"
+            }
+          ]
+        }
+        """
+
+        // Case 1: Private repo without GitHub PAT -> 404 from GitHub -> graceful PR fallback
+        let fallbackTransport = MockHTTPTransport { request in
+            if request.url?.host == "api.github.com" {
+                XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/vnd.github.v3.diff")
+                return (Data(#"{"message":"Not Found"}"#.utf8), Self.makeHTTPResponse(url: request.url!, statusCode: 404))
+            }
+            return (Data(prJSON.utf8), Self.makeHTTPResponse(url: request.url!, statusCode: 200))
+        }
+        let fallbackClient = MulticaAPIClient(authManager: auth, transport: fallbackTransport)
+        let fallback = try await fallbackClient.fetchIssueDiff(forIssueId: "iss-1", in: "issue:iss-1")
+        XCTAssertTrue(fallback.files.isEmpty)
+        XCTAssertEqual(fallback.pullRequests.count, 1)
+        XCTAssertEqual(fallback.pullRequests[0].displayReference, "acme/private-app#42")
+        XCTAssertNotNil(fallback.fallbackNotice)
+
+        // Case 2: With optional GitHub PAT in Keychain -> sends Bearer PAT and parses unified diff
+        try await auth.saveGitHubToken("ghp_optional_readonly_token")
+        let sampleDiff = """
+        diff --git a/Sources/App.swift b/Sources/App.swift
+        --- a/Sources/App.swift
+        +++ b/Sources/App.swift
+        @@ -1,2 +1,3 @@
+         let a = 1
+        -let b = 2
+        +let b = 3
+        +let c = 4
+        """
+        let patTransport = MockHTTPTransport { request in
+            if request.url?.host == "api.github.com" {
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer ghp_optional_readonly_token")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/vnd.github.v3.diff")
+                return (Data(sampleDiff.utf8), Self.makeHTTPResponse(url: request.url!, statusCode: 200, headers: ["Content-Type": "text/plain"]))
+            }
+            return (Data(prJSON.utf8), Self.makeHTTPResponse(url: request.url!, statusCode: 200))
+        }
+        let patClient = MulticaAPIClient(authManager: auth, transport: patTransport)
+        let loaded = try await patClient.fetchIssueDiff(forIssueId: "iss-1", in: "issue:iss-1")
+        XCTAssertNil(loaded.fallbackNotice)
+        XCTAssertEqual(loaded.files.map(\.path), ["Sources/App.swift"])
+        XCTAssertEqual(loaded.pullRequests.count, 1)
+    }
+
+    func testMakeWebSocketConnectionRequestNeverPutsTokenInQuery() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-uuid", workspaceSlug: "my-team")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_super_secret")
+
+        let client = MulticaAPIClient(authManager: auth)
+        let (request, token) = try await client.makeWebSocketConnectionRequest()
+
+        let urlString = try XCTUnwrap(request.url?.absoluteString)
+        XCTAssertTrue(urlString.hasPrefix("wss://api.multica.ai/ws?"))
+        XCTAssertTrue(urlString.contains("workspace_slug=my-team"))
+        XCTAssertFalse(urlString.contains("mul_super_secret"), "Token MUST NEVER appear in WebSocket URL query")
+        XCTAssertFalse(urlString.contains("token="))
+        XCTAssertEqual(token, "mul_super_secret")
     }
 
     func testStructuredHTTPErrorMappingAndMissingToken() async throws {
@@ -405,27 +642,5 @@ final class MulticaAPIClientTests: XCTestCase {
         } catch let error as MulticaAPIError {
             XCTAssertEqual(error, .serverError(statusCode: 503, code: "db_unavailable", message: "Database offline"))
         }
-    }
-
-    func testMakeEventStreamRequestIncludesSSEHeadersAndLastEventId() async throws {
-        let profile = ServerProfile.cloud(workspaceId: "ws-sse")
-        let auth = AuthManager.inMemory()
-        try await auth.upsertProfile(profile, token: "sse-token")
-
-        let client = MulticaAPIClient(authManager: auth)
-        let request = try await client.makeEventStreamRequest(
-            lastEventId: "evt-42",
-            threadId: "thread-lead"
-        )
-
-        XCTAssertEqual(
-            request.url?.absoluteString,
-            "https://cloud.multica.dev/api/v1/events/stream?workspace_id=ws-sse&thread_id=thread-lead"
-        )
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "text/event-stream")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Cache-Control"), "no-cache")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer sse-token")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Workspace-Id"), "ws-sse")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Last-Event-ID"), "evt-42")
     }
 }

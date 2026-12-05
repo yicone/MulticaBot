@@ -2,7 +2,7 @@
 import SwiftUI
 import MulticaCore
 
-/// iOS shell (SPEC.md §4.1): three bottom tabs plus the compact status pill.
+/// iOS shell (SPEC.md §4.1): three bottom tabs plus the compact status pill and Settings sheet.
 ///
 /// Compact width pushes conversations on a stack. Regular width (iPad) keeps the tabs and
 /// turns the Chats tab into a sidebar + conversation split; diffs stay full-screen sheets.
@@ -10,10 +10,14 @@ struct MobileTabShell: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
     let runtimeStore: RuntimeStore
+    let coordinator: MulticaSyncCoordinator?
     @Bindable var router: MainShellRouter
     let workspace: WorkspaceSwitcherModel
     let localRuntimeId: String?
     let isCompact: Bool
+    var onProfilesChanged: (() -> Void)?
+
+    @State private var isShowingSettings = false
 
     var body: some View {
         TabView(selection: $router.selectedTab) {
@@ -26,7 +30,10 @@ struct MobileTabShell: View {
             NavigationStack {
                 AgentsRuntimesView(agentStore: agentStore, runtimeStore: runtimeStore)
                     .navigationTitle("团队与算力")
-                    .toolbar { statusPillItem }
+                    .toolbar {
+                        settingsButtonItem
+                        statusPillItem
+                    }
             }
             .tabItem {
                 Label("团队与算力", systemImage: "cpu")
@@ -36,7 +43,10 @@ struct MobileTabShell: View {
             NavigationStack {
                 ReviewInboxView(chatStore: chatStore, agentStore: agentStore, router: router)
                     .navigationTitle("审批收件箱")
-                    .toolbar { statusPillItem }
+                    .toolbar {
+                        settingsButtonItem
+                        statusPillItem
+                    }
             }
             .tabItem {
                 Label("审批收件箱", systemImage: "tray.full")
@@ -46,6 +56,25 @@ struct MobileTabShell: View {
         }
         .fullScreenCover(item: $router.diffSheetContext) { context in
             DiffSheetView(context: context, chatStore: chatStore)
+        }
+        .sheet(isPresented: $isShowingSettings) {
+            if let coordinator {
+                NavigationStack {
+                    ConnectionSettingsView(
+                        coordinator: coordinator,
+                        onProfilesChanged: onProfilesChanged
+                    )
+                    .navigationTitle("服务器与连接")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") {
+                                isShowingSettings = false
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -57,7 +86,10 @@ struct MobileTabShell: View {
             NavigationStack(path: $router.chatPath) {
                 CompactChatListView(chatStore: chatStore)
                     .navigationTitle("消息")
-                    .toolbar { statusPillItem }
+                    .toolbar {
+                        settingsButtonItem
+                        statusPillItem
+                    }
                     .navigationDestination(for: String.self) { threadId in
                         conversation(for: threadId)
                     }
@@ -71,6 +103,9 @@ struct MobileTabShell: View {
                     localRuntimeId: localRuntimeId
                 )
                 .navigationTitle("消息")
+                .toolbar {
+                    settingsButtonItem
+                }
             } detail: {
                 NavigationStack {
                     conversation(for: chatStore.selectedThreadId)
@@ -93,6 +128,20 @@ struct MobileTabShell: View {
         }
     }
 
+    @ToolbarContentBuilder
+    private var settingsButtonItem: some ToolbarContent {
+        if coordinator != nil {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    isShowingSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .accessibilityLabel("服务器与连接设置")
+            }
+        }
+    }
+
     private var statusPillItem: some ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) {
             StatusPillView(
@@ -106,7 +155,7 @@ struct MobileTabShell: View {
     }
 }
 
-/// Compact Chats list: pinned Lead Agent, agent threads, Squad chats.
+/// Compact Chats list: pinned Lead Agent, direct chats, active/in-review Issues, and Squad chats.
 private struct CompactChatListView: View {
     let chatStore: ChatStore
 
@@ -123,6 +172,14 @@ private struct CompactChatListView: View {
             if !groups.agents.isEmpty {
                 Section("Agent 会话") {
                     ForEach(groups.agents) { thread in
+                        link(to: thread)
+                    }
+                }
+            }
+
+            if !groups.issues.isEmpty {
+                Section("Issue 任务") {
+                    ForEach(groups.issues) { thread in
                         link(to: thread)
                     }
                 }

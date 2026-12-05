@@ -6,6 +6,7 @@ public enum DiffLoadState: Sendable, Equatable {
     case idle
     case loading
     case loaded([DiffFile])
+    case loadedPRFallback(pullRequests: [MulticaPullRequest], notice: String)
     case failed(String)
 }
 
@@ -23,6 +24,10 @@ public final class ChatStore {
     public private(set) var lastErrorMessage: String?
     /// Parsed review diffs keyed by issue id, loaded on demand by `loadDiff`.
     public private(set) var diffStateByIssue: [String: DiffLoadState] = [:]
+    /// Linked pull requests keyed by issue id (`GET /api/issues/{id}/pull-requests`).
+    public private(set) var pullRequestsByIssue: [String: [MulticaPullRequest]] = [:]
+    /// Suggested quick actions pushed via `chat:quick_actions` keyed by thread id.
+    public private(set) var quickActionsByThread: [String: [ChatQuickAction]] = [:]
 
     public var onAgentStatusChanged: (@MainActor (String, AgentStatus) -> Void)?
     public var onSSEEvent: (@MainActor (MulticaSSEEvent) -> Void)?
@@ -72,6 +77,16 @@ public final class ChatStore {
         self.mode = mode
         self.lastErrorMessage = nil
         self.diffStateByIssue = [:]
+        self.pullRequestsByIssue = [:]
+        self.quickActionsByThread = [:]
+    }
+
+    public func pullRequests(forIssueId issueId: String) -> [MulticaPullRequest] {
+        pullRequestsByIssue[issueId] ?? []
+    }
+
+    public func quickActions(for threadId: String) -> [ChatQuickAction] {
+        quickActionsByThread[threadId] ?? []
     }
 
     public func setConnectionState(_ state: MulticaConnectionState) {
@@ -160,6 +175,7 @@ public final class ChatStore {
 
         lastErrorMessage = nil
         composerDraftByThread[threadId] = ""
+        quickActionsByThread[threadId] = []
 
         let promptItem = ChatMessageItem.userPrompt(text: trimmed, attachments: attachments)
         appendMessage(promptItem, to: threadId)
@@ -190,6 +206,7 @@ public final class ChatStore {
 
         lastErrorMessage = nil
         composerDraftByThread[threadId] = ""
+        quickActionsByThread[threadId] = []
 
         let promptItem = ChatMessageItem.userPrompt(text: trimmed, attachments: attachments)
         appendMessage(promptItem, to: threadId)
@@ -310,22 +327,31 @@ public final class ChatStore {
         diffStateByIssue[issueId] ?? .idle
     }
 
-    /// Fetches and parses the diff for `issueId`. A loaded or in-flight diff is reused
-    /// unless `force` is set.
+    /// Fetches and parses the diff for `issueId` using `pr_plus_github_diff` when in Live mode.
+    /// A loaded or in-flight diff is reused unless `force` is set.
     public func loadDiff(forIssueId issueId: String, in threadId: String, force: Bool = false) async {
         switch diffState(forIssueId: issueId) {
         case .loading:
             return
-        case .loaded where !force:
+        case .loaded where !force, .loadedPRFallback where !force:
             return
-        case .idle, .failed, .loaded:
+        case .idle, .failed, .loaded, .loadedPRFallback:
             break
         }
 
         diffStateByIssue[issueId] = .loading
         do {
-            let text = try await service.fetchDiff(forIssueId: issueId, in: threadId)
-            diffStateByIssue[issueId] = .loaded(DiffParser().parse(text))
+            let result = try await service.fetchIssueDiff(forIssueId: issueId, in: threadId)
+            if !result.pullRequests.isEmpty || result.fallbackNotice != nil {
+                pullRequestsByIssue[issueId] = result.pullRequests
+            }
+            if !result.files.isEmpty {
+                diffStateByIssue[issueId] = .loaded(result.files)
+            } else if let notice = result.fallbackNotice {
+                diffStateByIssue[issueId] = .loadedPRFallback(pullRequests: result.pullRequests, notice: notice)
+            } else {
+                diffStateByIssue[issueId] = .loaded([])
+            }
         } catch {
             diffStateByIssue[issueId] = .failed(error.localizedDescription)
         }
@@ -401,8 +427,50 @@ public final class ChatStore {
                 connectionState = .disconnected
             }
 
-        case .heartbeat, .unknown, .runtimeUpdated, .runtimeStatusUpdated:
+        case .heartbeat, .unknown, .runtimeUpdated, .runtimeStatusUpdated, .syncRefreshRequested:
             break
+
+        case .quickActionsUpdated(let threadId, let actions):
+            quickActionsByThread[threadId] = actions
+
+        case .pullRequestUpdated(let issueId, let pullRequest):
+            if let pullRequest {
+                var existing = pullRequestsByIssue[issueId] ?? []
+                if let idx = existing.firstIndex(where: { $0.id == pullRequest.id }) {
+                    existing[idx] = pullRequest
+                } else {
+                    existing.append(pullRequest)
+                }
+                pullRequestsByIssue[issueId] = existing
+            }
+            diffStateByIssue.removeValue(forKey: issueId)
+
+        case .chatTurnFinished(let threadId, let taskId):
+            if var list = messagesByThread[threadId] {
+                var changed = false
+                for idx in list.indices {
+                    if case .agentText(let markdown, true) = list[idx].content {
+                        list[idx].content = .agentText(markdown: markdown, isStreaming: false)
+                        changed = true
+                    } else if let taskId,
+                              case .liveRunStatus(let runId, let step, let elapsed, let logs, false) = list[idx].content,
+                              runId == taskId {
+                        list[idx].content = .liveRunStatus(
+                            runId: runId,
+                            currentStep: step,
+                            elapsedSeconds: elapsed,
+                            logs: logs,
+                            isCompleted: true
+                        )
+                        changed = true
+                    }
+                }
+                if changed {
+                    messagesByThread[threadId] = list
+                }
+            }
+            streamingMessageIdsByThread.removeValue(forKey: threadId)
+            syncActiveStreamingThreads(for: threadId)
 
         case .messageUpserted(let threadId, let message):
             let wasNew = !(messagesByThread[threadId]?.contains(where: { $0.id == message.id }) ?? false)

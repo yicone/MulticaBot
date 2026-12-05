@@ -58,6 +58,15 @@ struct ConversationView: View {
                 ConversationErrorBanner(message: errorMessage)
             }
 
+            let quickActions = chatStore.quickActions(for: thread.id)
+            if !quickActions.isEmpty {
+                QuickActionsBar(actions: quickActions) { action in
+                    Task {
+                        await chatStore.sendPrompt(action.prompt, in: thread.id)
+                    }
+                }
+            }
+
             Divider()
 
             OmniComposerView(
@@ -165,6 +174,36 @@ private struct ConversationErrorBanner: View {
             .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
             .padding(.vertical, 6)
             .background(Color.red.opacity(0.08))
+    }
+}
+
+private struct QuickActionsBar: View {
+    let actions: [ChatQuickAction]
+    let onSelect: (ChatQuickAction) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(actions) { action in
+                    if action.primary {
+                        Button(action.label) {
+                            onSelect(action)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else {
+                        Button(action.label) {
+                            onSelect(action)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+            .padding(.vertical, 6)
+        }
+        .background(Color.secondary.opacity(0.05))
     }
 }
 

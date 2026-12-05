@@ -46,6 +46,25 @@ swift build
 swift test
 ```
 
+## Live Mode Connection
+
+The app starts safely in **Demo (Mock)** mode when no credentials are configured. To connect to a real Multica Cloud or Self-hosted instance:
+
+1. Open **Settings**:
+   - **macOS**: `MulticaBot → Settings…` (`⌘,`) → **服务器与连接**
+   - **iOS**: tap the gear icon (`⚙︎`) in the top-left toolbar
+2. Select **Multica Cloud** (`https://api.multica.ai`) or **Self-Hosted** (enter your API base URL).
+3. Enter your Multica Personal Access Token (`mul_...`). Tokens are stored **only in the system Keychain** and are never written to `UserDefaults` or read from `~/.multica`.
+4. Click **测试连接** (`GET /api/me` + `GET /api/workspaces`). Diagnostics distinguish **网络不可达**, **鉴权失败**, **JSON 解析不匹配**, and **连接成功** with discovered Workspaces.
+5. Pick a target **Workspace**, optionally add a read-only **GitHub PAT** (stored in Keychain) for inline diffs of private repository PRs, and click **保存并启用 Live**.
+
+### Live Protocol & Mapping Summary
+
+- **REST (`/api`) & Realtime (`/ws`)**: `Authorization: Bearer <token>` + `X-Workspace-Slug` / `X-Workspace-ID`. WebSocket authenticates via first-frame `{"type":"auth","payload":{"token":"..."}}` (never in URL query), maintains keepalive pings, and triggers REST catch-up on reconnect.
+- **Dual-Track Sessions**: Combines Direct Chat sessions (`/api/chat/sessions`) and Active / In-Review / Blocked Issues (`/api/issues`).
+- **PR & Diff (`pr_plus_github_diff`)**: Loads linked PRs via `GET /api/issues/{id}/pull-requests` and fetches unified diff from GitHub (`Accept: application/vnd.github.v3.diff`), falling back cleanly to PR summary + CI status + GitHub link when private/unavailable.
+- **Review & Blockers**: Approve / Request Changes / Reject update Issue status (`PUT /api/issues/{id}` respecting `GET /api/issue-statuses`) and post comments (`POST /api/issues/{id}/comments`). **Approve marks the Issue Done and does not merge the GitHub PR.** Blockers support `AppRequest` (`/api/app-requests/{id}/approve|reject`), `blocked` Issue replies, and `chat:quick_actions` chips.
+
 ## Native integrations
 
 The app starts in Mock mode, so everything below can be tried without a backend.

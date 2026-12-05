@@ -55,6 +55,7 @@
 		DF0CE81D1129F66F9E03B5E7 /* LocalDaemonController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50055265E02FE24ACA5BA34D /* LocalDaemonController.swift */; platformFilters = (macos, ); };
 		E47C8B669AA6539720FF0DC1 /* AgentAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ED0705AC159ED9173411B80 /* AgentAvatarView.swift */; };
 		ED156DCAE49451F29F6039C3 /* OmniComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 633A5AFED3B302FBE5F1013A /* OmniComposerView.swift */; };
+		EDF6BE71551F6B6134708EE6 /* ConnectionSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E7F40CB971484159FB0538F /* ConnectionSettingsView.swift */; };
 		EE7D1B22BB3CDD021272316F /* MulticaBotApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63C537E335992499F0FFE170 /* MulticaBotApp.swift */; };
 		FB13586F601656A9D536DAFA /* MulticaRunLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DC9D023E711273F25098195 /* MulticaRunLiveActivity.swift */; platformFilters = (ios, ); };
 		FC2E0DA8EC9DAB5A06997C0E /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7364C0FF4C35DA2B68604E65 /* SidebarView.swift */; };
@@ -89,6 +90,7 @@
 		0A028BF0DF7CECFCE0EB2B93 /* ChatBubbleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatBubbleView.swift; sourceTree = "<group>"; };
 		0B323AF40BBDC22A17D26E3A /* MulticaBot.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MulticaBot.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		0C5ACE58A7710BDC46E0EBC2 /* MulticaBotWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticaBotWidgetBundle.swift; sourceTree = "<group>"; };
+		0E7F40CB971484159FB0538F /* ConnectionSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionSettingsView.swift; sourceTree = "<group>"; };
 		0ED0705AC159ED9173411B80 /* AgentAvatarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentAvatarView.swift; sourceTree = "<group>"; };
 		12020DAB8C5818D8549760BD /* MulticaBotWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = MulticaBotWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		25FC2F4772BEE05F76664FED /* ReviewGateCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewGateCard.swift; sourceTree = "<group>"; };
@@ -157,6 +159,14 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		1279484FE2CF63B884226DD0 /* Settings */ = {
+			isa = PBXGroup;
+			children = (
+				0E7F40CB971484159FB0538F /* ConnectionSettingsView.swift */,
+			);
+			path = Settings;
+			sourceTree = "<group>";
+		};
 		13823597AD892E4F4C282663 /* Notifications */ = {
 			isa = PBXGroup;
 			children = (
@@ -313,6 +323,7 @@
 				49F40C80B9D9EF7B838963C4 /* Components */,
 				35415225AE6C285BF0768B4B /* Diff */,
 				C2A841D815213C1C78284A57 /* Navigation */,
+				1279484FE2CF63B884226DD0 /* Settings */,
 			);
 			path = SharedUI;
 			sourceTree = "<group>";
@@ -461,6 +472,7 @@
 				02E9D4998A687EB980FF4A58 /* BlockerAlertCard.swift in Sources */,
 				50D9EFB29DAEBD06FE5E03E4 /* ChatBubbleView.swift in Sources */,
 				CEE711CE6178EC50C2453E3A /* CodeDiffView.swift in Sources */,
+				EDF6BE71551F6B6134708EE6 /* ConnectionSettingsView.swift in Sources */,
 				5A1091BD1284E63A0BCCBA04 /* ConversationView.swift in Sources */,
 				88218BB3F407D78AAC1BEDFD /* DesktopSplitShell.swift in Sources */,
 				5E42B559DBD1103CF52CEE83 /* DetailInspectorView.swift in Sources */,

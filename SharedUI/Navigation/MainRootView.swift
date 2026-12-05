@@ -3,16 +3,18 @@ import MulticaCore
 
 /// Responsive navigation shell (SPEC.md §4.1).
 ///
-/// - iOS compact: three bottom tabs + status pill (`MobileTabShell`).
+/// - iOS compact: three bottom tabs + status pill + Settings sheet (`MobileTabShell`).
 /// - iOS regular (iPad): same tabs, Chats becomes a sidebar + conversation split.
 /// - macOS: sidebar + chat + collapsible Inspector (`DesktopSplitShell`).
 public struct MainRootView: View {
     public let chatStore: ChatStore
     public let agentStore: AgentStore
     public let runtimeStore: RuntimeStore
+    public let coordinator: MulticaSyncCoordinator?
 
     private let workspace: WorkspaceSwitcherModel
     private let localRuntimeId: String?
+    private let onProfilesChanged: (() -> Void)?
 
     @State private var router = MainShellRouter()
 
@@ -21,6 +23,7 @@ public struct MainRootView: View {
     #endif
 
     /// - Parameters:
+    ///   - coordinator: Optional sync coordinator for Settings & Live/Mock switching (iOS Settings sheet).
     ///   - workspace: Profiles and switch action for the sidebar workspace switcher.
     ///   - localRuntimeId: Runtime hosted on this machine, for the sidebar footer. When nil
     ///     the footer falls back to matching runtime hostnames against this host's name.
@@ -28,27 +31,34 @@ public struct MainRootView: View {
         chatStore: ChatStore,
         agentStore: AgentStore,
         runtimeStore: RuntimeStore,
+        coordinator: MulticaSyncCoordinator? = nil,
         workspace: WorkspaceSwitcherModel = WorkspaceSwitcherModel(),
-        localRuntimeId: String? = nil
+        localRuntimeId: String? = nil,
+        onProfilesChanged: (() -> Void)? = nil
     ) {
         self.chatStore = chatStore
         self.agentStore = agentStore
         self.runtimeStore = runtimeStore
+        self.coordinator = coordinator
         self.workspace = workspace
         self.localRuntimeId = localRuntimeId
+        self.onProfilesChanged = onProfilesChanged
     }
 
     public var body: some View {
         shell
             .task {
-                if chatStore.threads.isEmpty {
-                    await chatStore.loadInitialData()
-                }
-                if agentStore.agents.isEmpty {
-                    await agentStore.loadAgents()
-                }
-                if runtimeStore.runtimes.isEmpty {
-                    await runtimeStore.loadRuntimes()
+                // When coordinator is managed by `MulticaBotApp`, `coordinator.bootstrap()` handles initial load.
+                if coordinator == nil {
+                    if chatStore.threads.isEmpty {
+                        await chatStore.loadInitialData()
+                    }
+                    if agentStore.agents.isEmpty {
+                        await agentStore.loadAgents()
+                    }
+                    if runtimeStore.runtimes.isEmpty {
+                        await runtimeStore.loadRuntimes()
+                    }
                 }
                 consumeDeepLink()
             }
@@ -75,10 +85,12 @@ public struct MainRootView: View {
             chatStore: chatStore,
             agentStore: agentStore,
             runtimeStore: runtimeStore,
+            coordinator: coordinator,
             router: router,
             workspace: workspace,
             localRuntimeId: localRuntimeId,
-            isCompact: horizontalSizeClass == .compact
+            isCompact: horizontalSizeClass == .compact,
+            onProfilesChanged: onProfilesChanged
         )
         #elseif os(macOS)
         DesktopSplitShell(
