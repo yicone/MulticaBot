@@ -1579,8 +1579,6 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             }
             for issue in relevantIssues {
                 let agent = issue.assigneeId.flatMap { agentLookup[$0] }
-                let normalizedStatus = issue.status.lowercased()
-                let needsAttention = (normalizedStatus == "in_review" || normalizedStatus == "blocked")
                 let lastActivity = issue.updatedAt ?? issue.createdAt ?? Date()
                 threads.append(
                     ChatThread(
@@ -1591,7 +1589,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                         participants: agent.map { [$0] } ?? [],
                         activeIssueId: issue.id,
                         issueIdentifier: issue.identifier,
-                        unreadCount: needsAttention ? 1 : 0,
+                        unreadCount: 0,
                         lastActivityAt: lastActivity
                     )
                 )

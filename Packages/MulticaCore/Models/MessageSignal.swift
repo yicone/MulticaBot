@@ -524,3 +524,26 @@ public enum MessageTextSanitizer: Sendable {
         return result
     }
 }
+
+/// Deterministic display policy for sidebar thread row right-hand badges.
+public enum SidebarRowBadgePolicy: Sendable {
+    /// Returns `true` when the row should render a numeric unread capsule.
+    ///
+    /// - Currently selected threads never show an unread badge.
+    /// - Issue rows that already display an actionable status pill (`待审查` / `阻塞` / `失败` / `待审批`)
+    ///   suppress the redundant numeric unread circle so Issue badges stay uniform and uncluttered.
+    public static func shouldShowUnreadBadge(
+        for thread: ChatThread,
+        isSelected: Bool,
+        signalCategory: MessageSignalCategory?
+    ) -> Bool {
+        guard thread.unreadCount > 0, !isSelected else { return false }
+        if thread.kind == .issue,
+           let signalCategory,
+           signalCategory != .general,
+           signalCategory != .milestone {
+            return false
+        }
+        return true
+    }
+}

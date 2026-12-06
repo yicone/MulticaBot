@@ -430,4 +430,117 @@ final class DerivedIssueFlowTests: XCTestCase {
             store.messages(for: issue36.id).count
         )
     }
+
+    // MARK: - 5. Stale Quick Actions Clear On New Agent Turn & Sidebar Row Badge Consistency
+
+    @MainActor
+    func testStaleQuickActionsClearWhenNewAgentReplyArrivesAndPlainConfirmQuestionHasNoInlineOptions() {
+        let mika = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "claude",
+            model: "claude-opus-4-6",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let leadHub = ChatThread(
+            id: "chat:mika-hub",
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            isPinned: true
+        )
+
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [leadHub],
+            initialMessagesByThread: [leadHub.id: []]
+        )
+
+        // Earlier turn received server-pushed speculative `chat:quick_actions`.
+        store.applySSEEvent(
+            .quickActionsUpdated(
+                threadId: leadHub.id,
+                actions: [
+                    ChatQuickAction(label: "确认修改范围", prompt: "确认修改范围"),
+                    ChatQuickAction(label: "要求复验结果", prompt: "要求复验结果"),
+                    ChatQuickAction(label: "核对迁移冲突", prompt: "核对迁移冲突"),
+                ]
+            )
+        )
+        XCTAssertEqual(store.quickActions(for: leadHub.id).count, 3)
+
+        // When Mika sends a new reply ending with a plain non-multi-choice confirmation question,
+        // stale quick actions from the earlier turn are cleared and no inline option prompt is extracted.
+        let reply = ChatMessageItem.agentText(
+            senderAgentId: mika.id,
+            senderName: mika.name,
+            markdown: "这次只改了逻辑文件和对应测试。\n\n要不要再对 bd4165c 做一次只读的独立复验？",
+            isStreaming: false
+        )
+        store.applySSEEvent(.messageUpserted(threadId: leadHub.id, message: reply))
+
+        XCTAssertTrue(store.quickActions(for: leadHub.id).isEmpty)
+        XCTAssertNil(AgentOptionPromptExtractor.extract(from: reply))
+        XCTAssertFalse(store.hasActiveAgentOptionPrompt(in: leadHub.id))
+    }
+
+    func testSidebarRowBadgePolicyKeepsIssueAndSelectedThreadBadgesConsistent() {
+        let issueAA16 = ChatThread(
+            id: "issue:iss-16",
+            title: "复核 P0/S0 级维护",
+            isGroup: false,
+            kind: .issue,
+            participants: [],
+            activeIssueId: "iss-16",
+            issueIdentifier: "AA-16",
+            unreadCount: 1
+        )
+        let directMika = ChatThread(
+            id: "chat:mika-hub",
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [],
+            unreadCount: 1
+        )
+
+        // Issue row already showing a status pill (`待审查` / `失败` / `阻塞`) must NOT stack a redundant `1` circle.
+        XCTAssertFalse(
+            SidebarRowBadgePolicy.shouldShowUnreadBadge(
+                for: issueAA16,
+                isSelected: false,
+                signalCategory: .reviewApproval
+            )
+        )
+        XCTAssertFalse(
+            SidebarRowBadgePolicy.shouldShowUnreadBadge(
+                for: issueAA16,
+                isSelected: false,
+                signalCategory: .failure
+            )
+        )
+
+        // Currently selected thread never displays an unread count badge.
+        XCTAssertFalse(
+            SidebarRowBadgePolicy.shouldShowUnreadBadge(
+                for: directMika,
+                isSelected: true,
+                signalCategory: nil
+            )
+        )
+
+        // Unselected direct chat with genuine unread messages still displays its unread badge.
+        XCTAssertTrue(
+            SidebarRowBadgePolicy.shouldShowUnreadBadge(
+                for: directMika,
+                isSelected: false,
+                signalCategory: nil
+            )
+        )
+    }
 }

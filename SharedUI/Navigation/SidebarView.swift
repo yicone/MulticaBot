@@ -623,6 +623,7 @@ struct ThreadRowView: View {
     let hasPendingReview: Bool
     let hasOpenBlocker: Bool
     let signalCategory: MessageSignalCategory?
+    let isSelected: Bool
     var isPinned: Bool = false
 
     @Environment(\.multicaOpenAction) private var openInMultica
@@ -649,6 +650,7 @@ struct ThreadRowView: View {
         self.hasPendingReview = chatStore.hasPendingReview(in: thread.id)
         self.hasOpenBlocker = chatStore.hasOpenBlocker(in: thread.id)
         self.signalCategory = resolvedSignal
+        self.isSelected = (chatStore.selectedThreadId == thread.id)
         self.isPinned = isPinned
     }
 
@@ -713,7 +715,8 @@ struct ThreadRowView: View {
                 thread: thread,
                 hasPendingReview: hasPendingReview,
                 hasOpenBlocker: hasOpenBlocker,
-                signalCategory: signalCategory
+                signalCategory: signalCategory,
+                isSelected: isSelected
             )
             .fixedSize(horizontal: true, vertical: false)
             .layoutPriority(1)
@@ -740,6 +743,7 @@ private struct ThreadRowBadges: View {
     let hasPendingReview: Bool
     let hasOpenBlocker: Bool
     let signalCategory: MessageSignalCategory?
+    let isSelected: Bool
 
     @Environment(\.isOnEmphasizedSelection) private var isOnEmphasizedSelection
 
@@ -767,7 +771,11 @@ private struct ThreadRowBadges: View {
                 }
             }
 
-            if thread.unreadCount > 0 {
+            if SidebarRowBadgePolicy.shouldShowUnreadBadge(
+                for: thread,
+                isSelected: isSelected || isOnEmphasizedSelection,
+                signalCategory: signalCategory
+            ) {
                 Text("\(thread.unreadCount)")
                     .font(.caption2)
                     .fontWeight(.semibold)

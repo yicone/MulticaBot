@@ -350,6 +350,11 @@ public final class ChatStore {
             if selectedThreadId == nil || !fetchedThreads.contains(where: { $0.id == selectedThreadId }) {
                 selectedThreadId = fetchedThreads.first?.id
             }
+            if let currentSelectedId = selectedThreadId,
+               let idx = threads.firstIndex(where: { $0.id == currentSelectedId }),
+               threads[idx].unreadCount != 0 {
+                threads[idx].unreadCount = 0
+            }
             isLoadingThreads = false
 
             let targetSelectedId = selectedThreadId
@@ -970,6 +975,9 @@ public final class ChatStore {
             let wasNew = !(messagesByThread[threadId]?.contains(where: { $0.id == message.id }) ?? false)
             switch message.content {
             case .agentText(_, true):
+                if wasNew {
+                    quickActionsByThread[threadId] = []
+                }
                 trackEphemeralStreamMessageId(message.id, in: threadId)
                 applyStreamUpdate(.upsertMessage(message), in: threadId)
                 updateSSEStreamingFlag(threadId: threadId, messageId: message.id, isStreaming: true)
@@ -979,6 +987,9 @@ public final class ChatStore {
 
             case .agentText(_, false):
                 let replacedEphemeral = upsertCanonicalAgentMessage(message, in: threadId)
+                if wasNew && !replacedEphemeral {
+                    quickActionsByThread[threadId] = []
+                }
                 finalizeStreamingMessages(in: threadId)
                 if wasNew && !replacedEphemeral {
                     incrementUnreadIfUnselected(threadId)
@@ -990,6 +1001,7 @@ public final class ChatStore {
                 }
 
             case .userPrompt(let incomingText, _):
+                quickActionsByThread[threadId] = []
                 pruneCompletedEphemeralStreamIds(in: threadId)
                 supersededStreamMessageIdsByThread.removeValue(forKey: threadId)
                 let reconciledOptimistic = upsertCanonicalUserMessage(
@@ -1075,6 +1087,7 @@ public final class ChatStore {
                     list[index].senderName = resolvedName
                 }
             } else {
+                quickActionsByThread[threadId] = []
                 list.append(
                     ChatMessageItem.agentText(
                         id: messageId,

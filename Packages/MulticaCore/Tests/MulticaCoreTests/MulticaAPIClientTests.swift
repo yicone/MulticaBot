@@ -211,7 +211,7 @@ final class MulticaAPIClientTests: XCTestCase {
         XCTAssertEqual(threads[0].id, "issue:iss-uuid-1")
         XCTAssertEqual(threads[0].kind, .issue)
         XCTAssertEqual(threads[0].issueIdentifier, "MUL-142")
-        XCTAssertEqual(threads[0].unreadCount, 1)
+        XCTAssertEqual(threads[0].unreadCount, 0)
 
         XCTAssertEqual(threads[1].id, "chat:sess-1")
         XCTAssertEqual(threads[1].kind, .directChat)
