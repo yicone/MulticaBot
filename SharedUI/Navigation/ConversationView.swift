@@ -17,8 +17,15 @@ struct ConversationView: View {
     let agentStore: AgentStore
     let router: MainShellRouter
 
+    @State private var isWatchtowerExpanded: Bool = true
+    @State private var leadActionNotice: String?
+
     private var isRunning: Bool {
         chatStore.isThreadRunning(thread.id)
+    }
+
+    private var isLeadSession: Bool {
+        chatStore.canFilterMessages(in: thread.id)
     }
 
     private var mentionCandidates: [MentionSuggestion] {
@@ -37,7 +44,10 @@ struct ConversationView: View {
     }
 
     var body: some View {
-        let messages = chatStore.messages(for: thread.id)
+        let rawMessages = chatStore.messages(for: thread.id)
+        // Hard invariant: Issue threads always receive 100% unfiltered raw messages.
+        let visibleMessages = chatStore.displayedMessages(for: thread.id)
+        let hiddenCount = chatStore.hiddenMessageCount(in: thread.id)
         let isLoadingMessages = chatStore.isLoadingMessages(for: thread.id)
         let pendingChangeRequest = chatStore.pendingChangeRequest(for: thread.id)
 
@@ -47,18 +57,55 @@ struct ConversationView: View {
                 agentStore: agentStore,
                 isRunning: isRunning,
                 hasPendingReview: chatStore.hasPendingReview(in: thread.id),
-                isSyncingMessages: isLoadingMessages && !messages.isEmpty
+                isSyncingMessages: isLoadingMessages && !rawMessages.isEmpty
             )
 
             Divider()
 
+            if isLeadSession {
+                LeadDispatchWatchtowerSection(
+                    chatStore: chatStore,
+                    isExpanded: $isWatchtowerExpanded,
+                    actionNotice: leadActionNotice,
+                    onExecuteAction: { action in
+                        Task {
+                            let outcome = await chatStore.executeLeadDispatchAction(action, inLeadThreadId: thread.id)
+                            if let notice = outcome.statusNotice {
+                                leadActionNotice = notice
+                            }
+                            if let targetThreadId = outcome.navigateToThreadId {
+                                router.openThread(targetThreadId, in: chatStore, focusComposer: outcome.focusComposer)
+                            }
+                        }
+                    },
+                    onDismissNotice: {
+                        leadActionNotice = nil
+                    }
+                )
+                Divider()
+            }
+
+            if isLeadSession && hiddenCount > 0 {
+                LeadFilterActiveBanner(
+                    hiddenCount: hiddenCount,
+                    totalCount: rawMessages.count
+                ) {
+                    chatStore.resetLeadSessionFilters()
+                }
+                Divider()
+            }
+
             ZStack {
-                if isLoadingMessages && messages.isEmpty {
+                if isLoadingMessages && rawMessages.isEmpty {
                     ConversationLoadingView()
+                } else if isLeadSession && visibleMessages.isEmpty && !rawMessages.isEmpty {
+                    LeadFilteredEmptyStateView(totalCount: rawMessages.count) {
+                        chatStore.resetLeadSessionFilters()
+                    }
                 } else {
                     MessageListView(
                         thread: thread,
-                        messages: messages,
+                        messages: visibleMessages,
                         chatStore: chatStore,
                         agentStore: agentStore,
                         router: router
@@ -565,6 +612,10 @@ struct ChatMessageRow: View {
         resolvedAgent?.avatarSymbol ?? "sparkles"
     }
 
+    private var classification: MessageSignalClassification {
+        chatStore.classifyMessage(item, in: thread.id)
+    }
+
     var body: some View {
         switch item.content {
         case .userPrompt(let text, let attachments):
@@ -580,18 +631,34 @@ struct ChatMessageRow: View {
                 avatarSymbol: avatarSymbol,
                 avatarUrl: resolvedAgent?.avatarUrl,
                 avatarEmoji: resolvedAgent?.avatarEmoji,
-                agent: resolvedAgent
+                agent: resolvedAgent,
+                signalTags: classification.tags,
+                requiresDecision: classification.requiresDecision
             )
 
         case .liveRunStatus(let runId, let currentStep, let elapsedSeconds, let logs, let isCompleted):
-            LiveRunPillView(
-                runId: runId,
-                currentStep: currentStep,
-                elapsedSeconds: elapsedSeconds,
-                logs: logs,
-                isCompleted: isCompleted,
-                onInspect: inspectRunAction
-            )
+            VStack(alignment: .leading, spacing: 4) {
+                if classification.primaryCategory == .failure
+                    || classification.primaryCategory == .blocked
+                    || classification.primaryCategory == .verification {
+                    HStack(spacing: 6) {
+                        MessageSignalTagPill(category: classification.primaryCategory, compact: true)
+                        if classification.requiresDecision {
+                            Text("需关注")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+                LiveRunPillView(
+                    runId: runId,
+                    currentStep: currentStep,
+                    elapsedSeconds: elapsedSeconds,
+                    logs: logs,
+                    isCompleted: isCompleted,
+                    onInspect: inspectRunAction
+                )
+            }
 
         case .reviewGate(let issueId, let title, let filesChanged, let additions, let deletions, let summary, let status):
             ReviewGateCard(
@@ -668,6 +735,395 @@ struct ChatMessageRow: View {
     private func requestChanges() {
         chatStore.beginRequestChanges(messageId: item.id, in: thread.id)
         router.openThread(thread.id, in: chatStore, focusComposer: true)
+    }
+}
+
+// MARK: - Lead Dispatch Watchtower & Non-Destructive Filter
+
+private struct LeadDispatchWatchtowerSection: View {
+    let chatStore: ChatStore
+    @Binding var isExpanded: Bool
+    let actionNotice: String?
+    let onExecuteAction: (LeadDispatchAction) -> Void
+    let onDismissNotice: () -> Void
+
+    private var allItems: [LeadDispatchItem] {
+        chatStore.leadDispatchItems
+    }
+
+    private var visibleItems: [LeadDispatchItem] {
+        chatStore.filteredLeadDispatchItems
+    }
+
+    private var pendingCount: Int {
+        chatStore.pendingDecisionCount
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Label("主调度决策台", systemImage: "scope")
+                            .font(.caption.weight(.semibold))
+                        if pendingCount > 0 {
+                            Text("\(pendingCount) 项待决策")
+                                .font(.caption2.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.orange.opacity(0.15), in: Capsule())
+                        } else {
+                            Text("已清空待决策")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 6)
+
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        chatStore.isLeadSessionDecisionsOnly.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(
+                            systemName: chatStore.isLeadSessionDecisionsOnly
+                                ? "line.3.horizontal.decrease.circle.fill"
+                                : "line.3.horizontal.decrease.circle"
+                        )
+                        Text("仅看需决策")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(chatStore.isLeadSessionDecisionsOnly ? Color.white : Color.primary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        chatStore.isLeadSessionDecisionsOnly ? Color.orange : Color.primary.opacity(0.07),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(chatStore.isLeadSessionDecisionsOnly ? "已开启主调度仅看需决策" : "开启主调度仅看需决策")
+            }
+
+            if !allItems.isEmpty {
+                categoryFilterBar
+            }
+
+            if let actionNotice, !actionNotice.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(actionNotice)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        onDismissNotice()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+            }
+
+            if isExpanded {
+                if visibleItems.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                            .font(.caption)
+                        Text(
+                            allItems.isEmpty
+                                ? "当前所有 Issue 与运行均无阻塞或待审批事项。"
+                                : "当前筛选条件下暂无匹配的高价值事件。"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        if !allItems.isEmpty && (chatStore.isLeadSessionDecisionsOnly || chatStore.selectedLeadSignalCategory != nil) {
+                            Button("显示全部") {
+                                chatStore.resetLeadSessionFilters()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: 10) {
+                            ForEach(visibleItems) { item in
+                                LeadDispatchAdvisoryCard(
+                                    item: item,
+                                    onExecuteAction: onExecuteAction
+                                )
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.03))
+    }
+
+    private var categoryFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                categoryPill(
+                    title: "全部",
+                    count: allItems.count,
+                    tint: .accentColor,
+                    isSelected: chatStore.selectedLeadSignalCategory == nil
+                ) {
+                    chatStore.selectedLeadSignalCategory = nil
+                }
+
+                ForEach(MessageSignalCategory.filterableCategories) { category in
+                    let count = allItems.filter { $0.matches(category) }.count
+                    if count > 0 || chatStore.selectedLeadSignalCategory == category {
+                        categoryPill(
+                            title: category.displayLabel,
+                            count: count,
+                            tint: category.tint,
+                            isSelected: chatStore.selectedLeadSignalCategory == category
+                        ) {
+                            if chatStore.selectedLeadSignalCategory == category {
+                                chatStore.selectedLeadSignalCategory = nil
+                            } else {
+                                chatStore.selectedLeadSignalCategory = category
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func categoryPill(
+        title: String,
+        count: Int,
+        tint: Color,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            withAnimation(.snappy(duration: 0.16)) {
+                action()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                Text("\(count)")
+                    .monospacedDigit()
+                    .opacity(isSelected ? 0.9 : 0.75)
+            }
+            .font(.caption2.weight(isSelected ? .semibold : .medium))
+            .foregroundStyle(isSelected ? Color.white : tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                isSelected ? tint : tint.opacity(0.12),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct LeadDispatchAdvisoryCard: View {
+    let item: LeadDispatchItem
+    let onExecuteAction: (LeadDispatchAction) -> Void
+
+    private var cardWidth: CGFloat {
+        #if os(macOS)
+        return 328
+        #else
+        return 296
+        #endif
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                ForEach(Array(item.tags.prefix(2))) { tag in
+                    MessageSignalTagPill(category: tag, compact: true)
+                }
+
+                if item.requiresDecision {
+                    Text("需决策")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+
+                Spacer(minLength: 4)
+
+                Text(MessageTimestampFormatter.string(for: item.createdAt))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.sourceLabel)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+
+                Text(item.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !item.recommendedNextStep.isEmpty {
+                HStack(alignment: .top, spacing: 4) {
+                    Image(systemName: "lightbulb.min.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.yellow)
+                        .padding(.top, 1)
+                    Text(item.recommendedNextStep)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(item.actions) { action in
+                        actionButton(action)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(width: cardWidth, alignment: .leading)
+        .background(.background, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(item.category.tint.opacity(0.32), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func actionButton(_ action: LeadDispatchAction) -> some View {
+        switch action.style {
+        case .primary:
+            Button {
+                onExecuteAction(action)
+            } label: {
+                Label(action.label, systemImage: action.systemImage)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(item.category.tint)
+            .controlSize(.mini)
+
+        case .destructive:
+            Button(role: .destructive) {
+                onExecuteAction(action)
+            } label: {
+                Label(action.label, systemImage: action.systemImage)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+        case .secondary:
+            Button {
+                onExecuteAction(action)
+            } label: {
+                Label(action.label, systemImage: action.systemImage)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+        case .subtle:
+            Button {
+                onExecuteAction(action)
+            } label: {
+                Label(action.label, systemImage: action.systemImage)
+            }
+            .buttonStyle(.borderless)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .controlSize(.mini)
+        }
+    }
+}
+
+private struct LeadFilterActiveBanner: View {
+    let hiddenCount: Int
+    let totalCount: Int
+    let onReset: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                .foregroundStyle(.orange)
+                .font(.caption)
+
+            Text("非破坏性筛选已隐藏 \(hiddenCount) / \(totalCount) 条消息（原始记录完整保留）")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            Button("恢复全部", action: onReset)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+        }
+        .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.08))
+    }
+}
+
+private struct LeadFilteredEmptyStateView: View {
+    let totalCount: Int
+    let onReset: () -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "line.3.horizontal.decrease.circle")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+            Text("当前筛选条件下暂无匹配消息")
+                .font(.callout.weight(.medium))
+            Text("本会话原有 \(totalCount) 条完整消息未被修改，关闭筛选即可立即恢复。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("恢复全部 \(totalCount) 条消息", action: onReset)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

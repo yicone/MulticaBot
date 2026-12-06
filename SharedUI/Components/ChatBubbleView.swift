@@ -14,6 +14,8 @@ public struct ChatBubbleView: View {
     public let avatarUrl: String?
     public let avatarEmoji: String?
     public let agent: AgentContact?
+    public let signalTags: [MessageSignalCategory]
+    public let requiresDecision: Bool
 
     public init(
         role: Role,
@@ -21,7 +23,9 @@ public struct ChatBubbleView: View {
         avatarSymbol: String = "sparkles",
         avatarUrl: String? = nil,
         avatarEmoji: String? = nil,
-        agent: AgentContact? = nil
+        agent: AgentContact? = nil,
+        signalTags: [MessageSignalCategory] = [],
+        requiresDecision: Bool = false
     ) {
         self.role = role
         self.createdAt = createdAt
@@ -29,6 +33,8 @@ public struct ChatBubbleView: View {
         self.avatarUrl = avatarUrl ?? agent?.avatarUrl
         self.avatarEmoji = avatarEmoji ?? agent?.avatarEmoji
         self.agent = agent
+        self.signalTags = signalTags
+        self.requiresDecision = requiresDecision
     }
 
     public var body: some View {
@@ -51,7 +57,9 @@ public struct ChatBubbleView: View {
                 avatarSymbol: avatarSymbol,
                 avatarUrl: avatarUrl,
                 avatarEmoji: avatarEmoji,
-                agent: agent
+                agent: agent,
+                signalTags: signalTags,
+                requiresDecision: requiresDecision
             )
         }
     }
@@ -107,6 +115,8 @@ private struct AgentReplyBubble: View {
     let avatarUrl: String?
     let avatarEmoji: String?
     let agent: AgentContact?
+    let signalTags: [MessageSignalCategory]
+    let requiresDecision: Bool
 
     @State private var isVisibleInViewport = true
     @Environment(\.scenePhase) private var scenePhase
@@ -119,6 +129,10 @@ private struct AgentReplyBubble: View {
             isSceneActive: scenePhase == .active,
             reduceMotion: reduceMotion
         )
+    }
+
+    private var visibleSignalTags: [MessageSignalCategory] {
+        Array(signalTags.filter { $0 != .general && $0 != .milestone }.prefix(2))
     }
 
     var body: some View {
@@ -143,6 +157,19 @@ private struct AgentReplyBubble: View {
                         StreamingBadge(isAnimating: shouldAnimate)
                     }
 
+                    ForEach(visibleSignalTags) { tag in
+                        MessageSignalTagPill(category: tag, compact: true)
+                    }
+
+                    if requiresDecision && !isStreaming {
+                        Text("需决策")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
+
                     Text(MessageTimestampFormatter.string(for: createdAt))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
@@ -158,7 +185,12 @@ private struct AgentReplyBubble: View {
                 .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14)
-                        .strokeBorder(Color.accentColor.opacity(isStreaming ? 0.45 : 0), lineWidth: 1)
+                        .strokeBorder(
+                            isStreaming
+                                ? Color.accentColor.opacity(0.45)
+                                : (requiresDecision ? (visibleSignalTags.first?.tint ?? .orange).opacity(0.35) : Color.clear),
+                            lineWidth: 1
+                        )
                 )
             }
 

@@ -605,17 +605,22 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         case "done", "completed":
             return [
                 .chatTurnFinished(threadId: threadId, taskId: nil),
-                .reviewGateUpdated(threadId: threadId, issueId: issueId, status: .approved)
+                .reviewGateUpdated(threadId: threadId, issueId: issueId, status: .approved),
+                .blockerResolved(threadId: threadId, issueId: issueId, selectedOption: "已完成 (Done)")
             ]
 
         case "cancelled", "canceled":
             return [
                 .chatTurnFinished(threadId: threadId, taskId: nil),
-                .reviewGateUpdated(threadId: threadId, issueId: issueId, status: .rejected)
+                .reviewGateUpdated(threadId: threadId, issueId: issueId, status: .rejected),
+                .blockerResolved(threadId: threadId, issueId: issueId, selectedOption: "取消任务")
             ]
 
         case "in_progress":
-            return [.reviewGateUpdated(threadId: threadId, issueId: issueId, status: .changesRequested)]
+            return [
+                .reviewGateUpdated(threadId: threadId, issueId: issueId, status: .changesRequested),
+                .blockerResolved(threadId: threadId, issueId: issueId, selectedOption: "已恢复执行 (In Progress)")
+            ]
 
         case "blocked":
             return [

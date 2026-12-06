@@ -47,6 +47,16 @@ public final class ChatStore {
     public private(set) var pullRequestsByIssue: [String: [MulticaPullRequest]] = [:]
     /// Suggested quick actions pushed via `chat:quick_actions` keyed by thread id.
     public private(set) var quickActionsByThread: [String: [ChatQuickAction]] = [:]
+    /// Non-destructive "仅看需决策" filter for the sidebar / mobile thread list.
+    public var isThreadListDecisionsOnly: Bool = false
+    /// Non-destructive "仅看需决策" filter inside the 「主调度」 (Lead Dispatch) session.
+    /// Strictly ignored for all Issue threads (`thread.kind == .issue`).
+    public var isLeadSessionDecisionsOnly: Bool = false
+    /// Optional high-signal category pill filter inside the 「主调度」 (Lead Dispatch) session.
+    /// Strictly ignored for all Issue threads (`thread.kind == .issue`).
+    public var selectedLeadSignalCategory: MessageSignalCategory? = nil
+    /// Locally acknowledged Lead Dispatch advisory IDs (for semantic/failure alerts without backend gates).
+    public private(set) var acknowledgedLeadItemIds: Set<String> = []
 
     public var onAgentStatusChanged: (@MainActor (String, AgentStatus) -> Void)?
     public var onSSEEvent: (@MainActor (MulticaSSEEvent) -> Void)?
@@ -109,6 +119,8 @@ public final class ChatStore {
         self.pullRequestsByIssue = [:]
         self.quickActionsByThread = [:]
         self.pendingChangeRequestByThread = [:]
+        self.acknowledgedLeadItemIds = []
+        self.selectedLeadSignalCategory = nil
         self.loadingMessageThreadIds = []
         self.streamingMessageIdsByThread = [:]
         self.ephemeralStreamMessageIdsByThread = [:]
@@ -140,6 +152,8 @@ public final class ChatStore {
                 quickActionsByThread = [:]
                 diffStateByIssue = [:]
                 pullRequestsByIssue = [:]
+                acknowledgedLeadItemIds = []
+                selectedLeadSignalCategory = nil
             }
         } else if !isLoadingThreads {
             isLoading = false
@@ -152,6 +166,15 @@ public final class ChatStore {
 
     public func pendingChangeRequest(for threadId: String) -> PendingChangeRequest? {
         pendingChangeRequestByThread[threadId]
+    }
+
+    public func hasPendingReview(in threadId: String) -> Bool {
+        messages(for: threadId).contains { item in
+            if case .reviewGate(_, _, _, _, _, _, let status) = item.content {
+                return status == .pending
+            }
+            return false
+        }
     }
 
     public func hasOpenBlocker(in threadId: String) -> Bool {
@@ -169,6 +192,14 @@ public final class ChatStore {
 
     public func quickActions(for threadId: String) -> [ChatQuickAction] {
         quickActionsByThread[threadId] ?? []
+    }
+
+    public func acknowledgeLeadDispatchItem(_ itemId: String) {
+        acknowledgedLeadItemIds.insert(itemId)
+    }
+
+    public func clearAcknowledgedLeadDispatchItems() {
+        acknowledgedLeadItemIds.removeAll()
     }
 
     public func setConnectionState(_ state: MulticaConnectionState) {
@@ -1115,8 +1146,9 @@ public final class ChatStore {
             guard var list = messagesByThread[threadId] else { return }
             var changed = false
             for index in list.indices {
-                if case .blockerQuestion(let existingIssueId, let prompt, let options, _) = list[index].content,
-                   existingIssueId == issueId {
+                if case .blockerQuestion(let existingIssueId, let prompt, let options, let existingSelection) = list[index].content,
+                   existingIssueId == issueId,
+                   existingSelection == nil {
                     list[index].content = .blockerQuestion(
                         issueId: existingIssueId,
                         prompt: prompt,

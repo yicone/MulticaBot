@@ -59,6 +59,45 @@ extension ReviewDecision {
     }
 }
 
+extension MessageSignalCategory {
+    var tint: Color {
+        switch self {
+        case .reviewApproval: return .orange
+        case .blocked: return .red
+        case .approvalRequest: return .purple
+        case .failure: return .red
+        case .verification: return .green
+        case .milestone: return .blue
+        case .general: return .secondary
+        }
+    }
+}
+
+/// Compact deterministic category pill shared across macOS & iOS rows, bubbles, and Lead cards.
+struct MessageSignalTagPill: View {
+    let category: MessageSignalCategory
+    var compact: Bool = false
+    var emphasizedOnSelection: Bool = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: category.systemImage)
+                .font(.system(size: compact ? 9 : 10, weight: .semibold))
+            Text(compact ? category.shortLabel : category.displayLabel)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(emphasizedOnSelection ? Color.white : category.tint)
+        .padding(.horizontal, compact ? 5 : 7)
+        .padding(.vertical, compact ? 1.5 : 2.5)
+        .background(
+            emphasizedOnSelection ? Color.white.opacity(0.24) : category.tint.opacity(0.14),
+            in: Capsule()
+        )
+        .accessibilityLabel(category.displayLabel)
+    }
+}
+
 enum MessageTimestampFormatter {
     /// Relative within a day, absolute beyond it, so old history does not read as "366d ago".
     static func string(for date: Date, relativeTo now: Date = Date()) -> String {

@@ -186,7 +186,14 @@ private struct CompactChatListView: View {
     @State private var isSquadsExpanded: Bool = true
 
     private func needsAttention(_ thread: ChatThread) -> Bool {
-        chatStore.hasPendingReview(in: thread.id) || chatStore.hasOpenBlocker(in: thread.id)
+        chatStore.threadRequiresDecision(thread.id)
+    }
+
+    private var decisionsOnlyBinding: Binding<Bool> {
+        Binding(
+            get: { chatStore.isThreadListDecisionsOnly },
+            set: { chatStore.isThreadListDecisionsOnly = $0 }
+        )
     }
 
     var body: some View {
@@ -194,15 +201,19 @@ private struct CompactChatListView: View {
         let allGroups = ThreadGroups(
             threads: chatStore.threads,
             agentLookup: lookup,
-            isAttentionIssue: needsAttention
+            isAttentionIssue: needsAttention,
+            requiresDecision: needsAttention
         )
         let groups = ThreadGroups(
             threads: chatStore.threads,
             searchText: searchText,
+            decisionsOnly: chatStore.isThreadListDecisionsOnly,
             agentLookup: lookup,
-            isAttentionIssue: needsAttention
+            isAttentionIssue: needsAttention,
+            requiresDecision: needsAttention
         )
         let attentionIssueCount = allGroups.issues.filter(needsAttention).count
+        let pendingDecisionCount = chatStore.pendingDecisionCount
         let showFullLoading = chatStore.isSwitchingWorkspace
             || ((chatStore.isLoading || chatStore.isLoadingThreads) && chatStore.threads.isEmpty)
 
@@ -214,6 +225,10 @@ private struct CompactChatListView: View {
                     issueCount: allGroups.issues.count,
                     attentionIssueCount: attentionIssueCount,
                     chatCount: allGroups.chatCount
+                )
+                SidebarDecisionsOnlyToggle(
+                    isEnabled: decisionsOnlyBinding,
+                    pendingDecisionCount: pendingDecisionCount
                 )
                 SidebarSearchField(text: $searchText)
             }
@@ -237,17 +252,14 @@ private struct CompactChatListView: View {
                                 }
                             }
                         } header: {
-                            if groups.leads.count > 1 {
-                                CollapsibleSidebarSectionHeader(
-                                    title: "总调度",
-                                    count: groups.leads.count,
-                                    attentionCount: 0,
-                                    isCollapsible: filter == .all,
-                                    isExpanded: $isLeadsExpanded
-                                )
-                            } else {
-                                Text("总调度")
-                            }
+                            CollapsibleSidebarSectionHeader(
+                                title: "主调度",
+                                count: groups.leads.count,
+                                attentionCount: pendingDecisionCount,
+                                attentionLabel: "待决策",
+                                isCollapsible: filter == .all && groups.leads.count > 1,
+                                isExpanded: $isLeadsExpanded
+                            )
                         }
                     }
 
@@ -317,10 +329,12 @@ private struct CompactChatListView: View {
                     if isEmptyFiltered {
                         SidebarEmptyFilterState(
                             filter: filter,
+                            decisionsOnly: chatStore.isThreadListDecisionsOnly,
                             hasSearchText: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ) {
                             searchText = ""
                             filter = .all
+                            chatStore.isThreadListDecisionsOnly = false
                         }
                     }
                 }
