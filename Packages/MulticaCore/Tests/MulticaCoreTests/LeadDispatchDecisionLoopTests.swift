@@ -896,4 +896,194 @@ final class LeadDispatchDecisionLoopTests: XCTestCase {
         XCTAssertEqual(approvalItem?.primaryDisplayTags, [.approvalRequest])
         XCTAssertEqual(approvalItem?.showsSeparateDecisionHint, false)
     }
+
+    @MainActor
+    func testLeadDispatchSnapshotCachePreventsRedundantSynthesisAcrossRepeatedSidebarReadsAndInvalidatesOnMutations() {
+        let leadAgent = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "claude",
+            model: "claude-opus-4-6",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let leadHub = ChatThread(
+            id: "chat:mika-hub",
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [leadAgent],
+            isPinned: true
+        )
+
+        let longBody = String(repeating: "这是一段包含大量上下文和常规日志分析的普通回复，无失败，无阻塞，继续推进。", count: 40)
+        var allThreads: [ChatThread] = [leadHub]
+        var initialMessages: [String: [ChatMessageItem]] = [
+            leadHub.id: [.agentText(senderAgentId: leadAgent.id, senderName: leadAgent.name, markdown: longBody)],
+        ]
+
+        for idx in 1...40 {
+            let tid = "issue:iss-\(idx)"
+            allThreads.append(
+                ChatThread(
+                    id: tid,
+                    title: "Task #\(idx)",
+                    isGroup: false,
+                    kind: .issue,
+                    participants: [],
+                    activeIssueId: "iss-\(idx)",
+                    issueIdentifier: "AA-\(idx)"
+                )
+            )
+            if idx == 1 {
+                initialMessages[tid] = [
+                    .reviewGate(
+                        issueId: "iss-1",
+                        title: "AA-1",
+                        filesChanged: 2,
+                        additions: 20,
+                        deletions: 3,
+                        summary: "等待审查",
+                        status: .pending
+                    )
+                ]
+            } else {
+                initialMessages[tid] = [
+                    .agentText(senderAgentId: "agent-worker", senderName: "Worker", markdown: longBody),
+                ]
+            }
+        }
+
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: allThreads,
+            initialMessagesByThread: initialMessages
+        )
+        let baselineCount = store.leadDispatchSynthesisCount
+
+        // Simulate repeated Sidebar sorting + row badge lookups + Watchtower queries in a single render pass.
+        for _ in 0..<5 {
+            _ = store.leadDispatchItems
+            _ = store.pendingLeadDecisionItems
+            _ = store.pendingDecisionCount
+            _ = store.leadOnlyPendingDecisionCount
+            _ = store.populatedLeadCategories
+            _ = store.shouldShowLeadCategoryFilterBar
+            for thread in allThreads {
+                _ = store.threadRequiresDecision(thread.id)
+                _ = store.primarySignalCategory(for: thread.id)
+            }
+        }
+
+        XCTAssertEqual(
+            store.leadDispatchSynthesisCount - baselineCount,
+            1,
+            "Repeated reads without underlying mutations must hit the O(1) cached LeadDispatchSnapshot."
+        )
+        XCTAssertEqual(store.pendingDecisionCount, 1)
+        XCTAssertTrue(store.threadRequiresDecision("issue:iss-1"))
+        XCTAssertEqual(store.primarySignalCategory(for: "issue:iss-1"), .reviewApproval)
+
+        // Mutating messages invalidates the cache immediately on the next read.
+        store.applySSEEvent(
+            .reviewGateOpened(
+                threadId: "issue:iss-2",
+                messageId: UUID(),
+                senderAgentId: "agent-worker",
+                senderName: "Worker",
+                issueId: "iss-2",
+                title: "AA-2",
+                filesChanged: 1,
+                additions: 5,
+                deletions: 1,
+                summary: "等待审查",
+                status: .pending
+            )
+        )
+        XCTAssertEqual(store.pendingDecisionCount, 2)
+        XCTAssertEqual(store.leadDispatchSynthesisCount - baselineCount, 2)
+    }
+
+    @MainActor
+    func testHighFrequencyStreamingChunksDoNotReSynthesizeWatchtowerUntilFinalized() {
+        let leadAgent = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "claude",
+            model: "claude-opus-4-6",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let leadHub = ChatThread(
+            id: "chat:mika-hub",
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [leadAgent],
+            isPinned: true
+        )
+
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [leadHub],
+            initialMessagesByThread: [leadHub.id: []]
+        )
+
+        let streamMsgId = UUID()
+        // First chunk creates the streaming message.
+        store.applySSEEvent(
+            .agentTextDelta(
+                threadId: leadHub.id,
+                messageId: streamMsgId,
+                senderAgentId: leadAgent.id,
+                senderName: leadAgent.name,
+                delta: "正在整理方案",
+                isStreaming: true
+            )
+        )
+        _ = store.leadDispatchItems
+        let countAfterFirstChunk = store.leadDispatchSynthesisCount
+
+        // 50 streaming continuation chunks must NOT invalidate or re-synthesize the watchtower.
+        for i in 1...50 {
+            store.applySSEEvent(
+                .agentTextDelta(
+                    threadId: leadHub.id,
+                    messageId: streamMsgId,
+                    senderAgentId: leadAgent.id,
+                    senderName: leadAgent.name,
+                    delta: "，片段\(i)",
+                    isStreaming: true
+                )
+            )
+            _ = store.leadDispatchItems
+            _ = store.threadRequiresDecision(leadHub.id)
+        }
+        XCTAssertEqual(
+            store.leadDispatchSynthesisCount,
+            countAfterFirstChunk,
+            "Streaming token continuations must not trigger repeated watchtower synthesis."
+        )
+
+        // Finalizing the message (`isStreaming: false`) immediately updates the watchtower.
+        store.applySSEEvent(
+            .agentTextDelta(
+                threadId: leadHub.id,
+                messageId: streamMsgId,
+                senderAgentId: leadAgent.id,
+                senderName: leadAgent.name,
+                delta: "，请确认方案是否立即执行？",
+                isStreaming: false
+            )
+        )
+        XCTAssertEqual(store.pendingDecisionCount, 1)
+        XCTAssertEqual(store.primarySignalCategory(for: leadHub.id), .approvalRequest)
+        XCTAssertEqual(store.leadDispatchSynthesisCount, countAfterFirstChunk + 1)
+    }
 }

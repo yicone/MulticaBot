@@ -444,13 +444,15 @@ public enum MessageSignalClassifier: Sendable {
     private static func stripNegatedFailurePhrases(_ text: String) -> String {
         var result = text
         for phrase in negatedFailurePhrases {
-            result = result.replacingOccurrences(of: phrase, with: "")
+            if result.range(of: phrase, options: .literal) != nil {
+                result = result.replacingOccurrences(of: phrase, with: "", options: .literal)
+            }
         }
         return result
     }
 
     private static func matchesAny(_ text: String, in keywords: [String]) -> Bool {
-        keywords.contains { text.contains($0) }
+        keywords.contains { text.range(of: $0, options: .literal) != nil }
     }
 
     public static func compactSnippet(_ raw: String, maxLength: Int = 110, fallback: String) -> String {

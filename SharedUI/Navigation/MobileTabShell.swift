@@ -215,15 +215,19 @@ private struct CompactChatListView: View {
             isAttentionIssue: needsAttention,
             requiresDecision: needsAttention
         )
-        let groups = ThreadGroups(
-            threads: chatStore.threads,
-            searchText: searchText,
-            decisionsOnly: chatStore.isThreadListDecisionsOnly,
-            primaryLeadThreadId: primaryLeadId,
-            agentLookup: lookup,
-            isAttentionIssue: needsAttention,
-            requiresDecision: needsAttention
-        )
+        let hasActiveQuery = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || chatStore.isThreadListDecisionsOnly
+        let groups = hasActiveQuery
+            ? ThreadGroups(
+                threads: chatStore.threads,
+                searchText: searchText,
+                decisionsOnly: chatStore.isThreadListDecisionsOnly,
+                primaryLeadThreadId: primaryLeadId,
+                agentLookup: lookup,
+                isAttentionIssue: needsAttention,
+                requiresDecision: needsAttention
+            )
+            : allGroups
         let attentionIssueCount = allGroups.issues.filter(needsAttention).count
         let pendingDecisionCount = chatStore.pendingDecisionCount
         let showFullLoading = chatStore.isSwitchingWorkspace

@@ -93,27 +93,97 @@ public extension ChatStore {
         selectedLeadSignalCategory = nil
     }
 
-    // MARK: - Lead Dispatch Watchtower Synthesis
+    // MARK: - Lead Dispatch Watchtower Synthesis (Revision-Cached)
 
-    /// Synthesized cross-Issue & Lead advisory items ordered by urgency and recency.
-    var leadDispatchItems: [LeadDispatchItem] {
-        LeadDispatchSynthesizer.synthesize(
+    internal func leadDispatchSnapshot() -> LeadDispatchSnapshot {
+        // Touch observed inputs so SwiftUI's `@Observable` tracking registers dependencies
+        // even when the cached snapshot is returned in O(1).
+        let _ = (
+            threads.count,
+            messagesByThread.count,
+            acknowledgedLeadItemIds.count,
+            designatedLeadHubThreadId
+        )
+
+        if let cached = cachedLeadDispatchSnapshot, cached.revision == leadDispatchDataRevision {
+            return cached
+        }
+
+        let resolvedPrimaryLeadId = primaryLeadThreadId
+        let items = LeadDispatchSynthesizer.synthesize(
             threads: threads,
             messagesByThread: messagesByThread,
             acknowledgedItemIds: acknowledgedLeadItemIds,
-            primaryLeadThreadId: primaryLeadThreadId,
+            primaryLeadThreadId: resolvedPrimaryLeadId,
             resolvingAgent: { self.lookupAgent(byId: $0) }
         )
+
+        var pendingItems: [LeadDispatchItem] = []
+        var pendingSourceThreadIds = Set<String>()
+        var primarySignalByThreadId: [String: MessageSignalCategory] = [:]
+        var leadPrimarySignal: MessageSignalCategory?
+        var watchtowerMilestoneKeys = Set<String>()
+        var leadOnlyPendingCount = 0
+
+        for item in items {
+            if item.requiresDecision {
+                pendingItems.append(item)
+                pendingSourceThreadIds.insert(item.sourceThreadId)
+                if item.sourceThreadId == resolvedPrimaryLeadId {
+                    leadOnlyPendingCount += 1
+                }
+            }
+            if primarySignalByThreadId[item.sourceThreadId] == nil {
+                primarySignalByThreadId[item.sourceThreadId] = item.category
+            }
+            if item.sourceThreadId == resolvedPrimaryLeadId,
+               leadPrimarySignal == nil,
+               item.category != .reviewApproval {
+                leadPrimarySignal = item.category
+            }
+
+            let cleanIssueId = ChatThread.extractResourceId(from: item.issueId ?? item.sourceThreadId)
+            switch item.category {
+            case .reviewApproval:
+                watchtowerMilestoneKeys.insert("\(cleanIssueId)::\(DerivedIssueMilestone.inReview.rawValue)")
+            case .blocked, .approvalRequest:
+                watchtowerMilestoneKeys.insert("\(cleanIssueId)::\(DerivedIssueMilestone.blocked.rawValue)")
+            case .failure:
+                watchtowerMilestoneKeys.insert("\(cleanIssueId)::\(DerivedIssueMilestone.failed.rawValue)")
+            case .verification, .milestone, .general:
+                break
+            }
+        }
+
+        let snapshot = LeadDispatchSnapshot(
+            revision: leadDispatchDataRevision,
+            primaryLeadThreadId: resolvedPrimaryLeadId,
+            items: items,
+            pendingItems: pendingItems,
+            pendingSourceThreadIds: pendingSourceThreadIds,
+            primarySignalByThreadId: primarySignalByThreadId,
+            leadPrimarySignal: leadPrimarySignal,
+            watchtowerMilestoneKeys: watchtowerMilestoneKeys,
+            leadOnlyPendingDecisionCount: leadOnlyPendingCount
+        )
+        cachedLeadDispatchSnapshot = snapshot
+        leadDispatchSynthesisCount += 1
+        return snapshot
+    }
+
+    /// Synthesized cross-Issue & Lead advisory items ordered by urgency and recency.
+    var leadDispatchItems: [LeadDispatchItem] {
+        leadDispatchSnapshot().items
     }
 
     /// Active watchtower items that currently require a human decision or intervention.
     var pendingLeadDecisionItems: [LeadDispatchItem] {
-        leadDispatchItems.filter(\.requiresDecision)
+        leadDispatchSnapshot().pendingItems
     }
 
     /// Non-destructively filtered watchtower items respecting the Lead Dispatch toggles.
     var filteredLeadDispatchItems: [LeadDispatchItem] {
-        leadDispatchItems.filter { item in
+        leadDispatchSnapshot().items.filter { item in
             if isLeadSessionDecisionsOnly && !item.requiresDecision {
                 return false
             }
@@ -126,20 +196,19 @@ public extension ChatStore {
 
     /// Total count of actionable pending decisions across all active threads/issues.
     var pendingDecisionCount: Int {
-        pendingLeadDecisionItems.count
+        leadDispatchSnapshot().pendingItems.count
     }
 
     /// Count of actionable pending decisions originating directly inside the 「主调度」 hub thread
     /// (excluding cross-Issue items already summarized under the "Issue 任务" section).
     var leadOnlyPendingDecisionCount: Int {
-        guard let hubId = primaryLeadThreadId else { return 0 }
-        return pendingLeadDecisionItems.filter { $0.sourceThreadId == hubId }.count
+        leadDispatchSnapshot().leadOnlyPendingDecisionCount
     }
 
     /// Categories currently present in the Lead Dispatch watchtower (or explicitly selected),
     /// counted by each item's primary category so pill counts partition the watchtower cleanly.
     var populatedLeadCategories: [(category: MessageSignalCategory, count: Int)] {
-        let allItems = leadDispatchItems
+        let allItems = leadDispatchSnapshot().items
         return MessageSignalCategory.filterableCategories.compactMap { category in
             let count = allItems.filter { $0.category == category }.count
             if count > 0 || selectedLeadSignalCategory == category {
@@ -163,10 +232,11 @@ public extension ChatStore {
         if hasPendingReview(in: threadId) || hasOpenBlocker(in: threadId) {
             return true
         }
-        if pendingLeadDecisionItems.contains(where: { $0.sourceThreadId == threadId }) {
+        let snapshot = leadDispatchSnapshot()
+        if snapshot.pendingSourceThreadIds.contains(threadId) {
             return true
         }
-        if isLeadThread(threadId) && !pendingLeadDecisionItems.isEmpty {
+        if snapshot.primaryLeadThreadId == threadId && !snapshot.pendingItems.isEmpty {
             return true
         }
         return false
@@ -177,12 +247,11 @@ public extension ChatStore {
     /// The 「主调度」 hub row represents the dispatch chat itself rather than an Issue under review,
     /// so it never mirrors workspace-wide Issue signals (and never displays a `待审查` badge).
     func primarySignalCategory(for threadId: String) -> MessageSignalCategory? {
-        if isLeadThread(threadId) {
-            return leadDispatchItems.first(where: {
-                $0.sourceThreadId == threadId && $0.category != .reviewApproval
-            })?.category
+        let snapshot = leadDispatchSnapshot()
+        if snapshot.primaryLeadThreadId == threadId {
+            return snapshot.leadPrimarySignal
         }
-        return leadDispatchItems.first(where: { $0.sourceThreadId == threadId })?.category
+        return snapshot.primarySignalByThreadId[threadId]
     }
 
     /// Non-destructive thread list filter combining optional text search and "仅看需决策".

@@ -290,7 +290,17 @@ private struct AgentHoverPopoverAttachment: ViewModifier {
                     }
                 }
                 .onDisappear {
-                    cancelTasks()
+                    dismissImmediately()
+                }
+                .onChange(of: agent.id) { _, _ in
+                    dismissImmediately()
+                }
+                .onChange(of: isPresented) { _, presented in
+                    if !presented {
+                        isHoveringPopover = false
+                        closeTask?.cancel()
+                        closeTask = nil
+                    }
                 }
         } else {
             content

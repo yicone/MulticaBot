@@ -27,9 +27,29 @@ public struct PendingChangeRequest: Sendable, Equatable, Hashable {
 @MainActor
 @Observable
 public final class ChatStore {
-    public private(set) var threads: [ChatThread]
+    internal struct LeadDispatchSnapshot: Sendable {
+        let revision: UInt64
+        let primaryLeadThreadId: String?
+        let items: [LeadDispatchItem]
+        let pendingItems: [LeadDispatchItem]
+        let pendingSourceThreadIds: Set<String>
+        let primarySignalByThreadId: [String: MessageSignalCategory]
+        let leadPrimarySignal: MessageSignalCategory?
+        let watchtowerMilestoneKeys: Set<String>
+        let leadOnlyPendingDecisionCount: Int
+    }
+
+    public private(set) var threads: [ChatThread] {
+        didSet { invalidateLeadDispatchCache() }
+    }
     public var selectedThreadId: String?
-    public private(set) var messagesByThread: [String: [ChatMessageItem]]
+    public private(set) var messagesByThread: [String: [ChatMessageItem]] {
+        didSet {
+            if !suppressNextLeadDispatchCacheInvalidation {
+                invalidateLeadDispatchCache()
+            }
+        }
+    }
     public private(set) var activeStreamingThreadIds: Set<String> = []
     public var composerDraftByThread: [String: String] = [:]
     /// Threads currently drafting editable `Request Changes` feedback before submitting.
@@ -49,7 +69,9 @@ public final class ChatStore {
     public private(set) var quickActionsByThread: [String: [ChatQuickAction]] = [:]
     /// Optional explicit override designating which Lead Agent thread acts as the unique 「主调度」 hub.
     /// When `nil`, defaults to `threads.primaryLeadThread(resolvingAgent:)`.
-    public var designatedLeadHubThreadId: String? = nil
+    public var designatedLeadHubThreadId: String? = nil {
+        didSet { invalidateLeadDispatchCache() }
+    }
     /// Non-destructive "仅看需决策" filter for the sidebar / mobile thread list.
     public var isThreadListDecisionsOnly: Bool = false
     /// Non-destructive "仅看需决策" filter inside the 「主调度」 (Lead Dispatch) session.
@@ -59,7 +81,9 @@ public final class ChatStore {
     /// Strictly ignored for all Issue threads (`thread.kind == .issue`).
     public var selectedLeadSignalCategory: MessageSignalCategory? = nil
     /// Locally acknowledged Lead Dispatch advisory IDs (for semantic/failure alerts without backend gates).
-    public private(set) var acknowledgedLeadItemIds: Set<String> = []
+    public private(set) var acknowledgedLeadItemIds: Set<String> = [] {
+        didSet { invalidateLeadDispatchCache() }
+    }
     /// Persistent `Thread <-> Derived Issue` associations keyed by source thread ID.
     public internal(set) var derivedIssueLinksByThread: [String: [DerivedIssueLink]] = [:]
     /// Key-milestone feed-back cards rendered inline inside the 「主调度」 stream, keyed by source thread ID.
@@ -69,7 +93,23 @@ public final class ChatStore {
 
     public var onAgentStatusChanged: (@MainActor (String, AgentStatus) -> Void)?
     public var onSSEEvent: (@MainActor (MulticaSSEEvent) -> Void)?
-    public var resolveAgent: (@MainActor (String) -> AgentContact?)?
+    public var resolveAgent: (@MainActor (String) -> AgentContact?)? {
+        didSet { invalidateLeadDispatchCache() }
+    }
+
+    @ObservationIgnored
+    internal var leadDispatchDataRevision: UInt64 = 0
+    @ObservationIgnored
+    internal var cachedLeadDispatchSnapshot: LeadDispatchSnapshot?
+    @ObservationIgnored
+    internal var leadDispatchSynthesisCount: Int = 0
+    @ObservationIgnored
+    private var suppressNextLeadDispatchCacheInvalidation: Bool = false
+
+    internal func invalidateLeadDispatchCache() {
+        leadDispatchDataRevision &+= 1
+        cachedLeadDispatchSnapshot = nil
+    }
 
     @ObservationIgnored
     private var service: any MulticaServiceProtocol
@@ -1020,8 +1060,10 @@ public final class ChatStore {
             )
 
             var list = messagesByThread[threadId] ?? []
+            var isPureStreamingContinuation = false
             if let index = list.firstIndex(where: { $0.id == messageId }),
-               case .agentText(let existingMarkdown, _) = list[index].content {
+               case .agentText(let existingMarkdown, let wasStreaming) = list[index].content {
+                isPureStreamingContinuation = wasStreaming && isStreaming
                 list[index].content = .agentText(
                     markdown: existingMarkdown + delta,
                     isStreaming: isStreaming
@@ -1044,10 +1086,16 @@ public final class ChatStore {
                 )
                 incrementUnreadIfUnselected(threadId)
             }
-            messagesByThread[threadId] = list
+            if isPureStreamingContinuation {
+                suppressNextLeadDispatchCacheInvalidation = true
+                messagesByThread[threadId] = list
+                suppressNextLeadDispatchCacheInvalidation = false
+            } else {
+                messagesByThread[threadId] = list
+            }
             trackEphemeralStreamMessageId(messageId, in: threadId)
             updateSSEStreamingFlag(threadId: threadId, messageId: messageId, isStreaming: isStreaming)
-            touchThreadActivity(threadId)
+            touchThreadActivity(threadId, throttleInterval: isPureStreamingContinuation ? 1.5 : 0)
             if !isStreaming && isLeadThread(threadId) {
                 scanAndBindReferencedIssues(in: threadId)
             }
@@ -1675,9 +1723,13 @@ public final class ChatStore {
         messagesByThread[threadId] = list
     }
 
-    private func touchThreadActivity(_ threadId: String) {
+    private func touchThreadActivity(_ threadId: String, throttleInterval: TimeInterval = 0) {
         guard let index = threads.firstIndex(where: { $0.id == threadId }) else { return }
-        threads[index].lastActivityAt = Date()
+        let now = Date()
+        if throttleInterval > 0, now.timeIntervalSince(threads[index].lastActivityAt) < throttleInterval {
+            return
+        }
+        threads[index].lastActivityAt = now
     }
 
     private func incrementUnreadIfUnselected(_ threadId: String) {

@@ -76,16 +76,16 @@ struct ThreadGroups {
         }
 
         self.leads = filtered.filter { $0.id == resolvedPrimaryLeadId }
-        self.issues = filtered
-            .filter { $0.kind == .issue }
-            .sorted { lhs, rhs in
-                let lhsAttention = isAttentionIssue(lhs)
-                let rhsAttention = isAttentionIssue(rhs)
-                if lhsAttention != rhsAttention {
-                    return lhsAttention
-                }
-                return lhs.lastActivityAt > rhs.lastActivityAt
+        let rawIssues = filtered.filter { $0.kind == .issue }
+        let attentionIssueIds = Set(rawIssues.compactMap { isAttentionIssue($0) ? $0.id : nil })
+        self.issues = rawIssues.sorted { lhs, rhs in
+            let lhsAttention = attentionIssueIds.contains(lhs.id)
+            let rhsAttention = attentionIssueIds.contains(rhs.id)
+            if lhsAttention != rhsAttention {
+                return lhsAttention
             }
+            return lhs.lastActivityAt > rhs.lastActivityAt
+        }
         self.agents = filtered
             .filter { !$0.isGroup && $0.kind != .issue && $0.id != resolvedPrimaryLeadId }
             .sorted { $0.lastActivityAt > $1.lastActivityAt }
@@ -189,15 +189,19 @@ struct SidebarView: View {
             isAttentionIssue: needsAttention,
             requiresDecision: needsAttention
         )
-        let visibleGroups = ThreadGroups(
-            threads: chatStore.threads,
-            searchText: searchText,
-            decisionsOnly: chatStore.isThreadListDecisionsOnly,
-            primaryLeadThreadId: primaryLeadId,
-            agentLookup: lookup,
-            isAttentionIssue: needsAttention,
-            requiresDecision: needsAttention
-        )
+        let hasActiveSidebarQuery = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || chatStore.isThreadListDecisionsOnly
+        let visibleGroups = hasActiveSidebarQuery
+            ? ThreadGroups(
+                threads: chatStore.threads,
+                searchText: searchText,
+                decisionsOnly: chatStore.isThreadListDecisionsOnly,
+                primaryLeadThreadId: primaryLeadId,
+                agentLookup: lookup,
+                isAttentionIssue: needsAttention,
+                requiresDecision: needsAttention
+            )
+            : allGroups
         let attentionIssueCount = allGroups.issues.filter(needsAttention).count
         let pendingDecisionCount = chatStore.pendingDecisionCount
         let showFullLoading = chatStore.isSwitchingWorkspace

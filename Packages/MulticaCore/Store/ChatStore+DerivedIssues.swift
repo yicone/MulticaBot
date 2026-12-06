@@ -112,21 +112,7 @@ public extension ChatStore {
     }
 
     private func activeWatchtowerMilestoneKeys() -> Set<String> {
-        var keys = Set<String>()
-        for item in leadDispatchItems {
-            let cleanIssueId = ChatThread.extractResourceId(from: item.issueId ?? item.sourceThreadId)
-            switch item.category {
-            case .reviewApproval:
-                keys.insert("\(cleanIssueId)::\(DerivedIssueMilestone.inReview.rawValue)")
-            case .blocked, .approvalRequest:
-                keys.insert("\(cleanIssueId)::\(DerivedIssueMilestone.blocked.rawValue)")
-            case .failure:
-                keys.insert("\(cleanIssueId)::\(DerivedIssueMilestone.failed.rawValue)")
-            case .verification, .milestone, .general:
-                break
-            }
-        }
-        return keys
+        leadDispatchSnapshot().watchtowerMilestoneKeys
     }
 
     func bindDerivedIssue(_ link: DerivedIssueLink) {

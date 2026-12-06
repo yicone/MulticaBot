@@ -455,12 +455,17 @@ public enum LeadDispatchSynthesizer: Sendable {
                 return messages[...]
             }()
 
-            if let latestSemantic = trailingMessages.last(where: { item in
-                guard case .agentText(_, false) = item.content else { return false }
+            var latestSemanticMatch: (ChatMessageItem, MessageSignalClassification)?
+            for item in trailingMessages.reversed() {
+                guard case .agentText(_, false) = item.content else { continue }
                 let classification = MessageSignalClassifier.classify(item, in: thread)
-                return classification.primaryCategory != .general && classification.primaryCategory != .milestone
-            }) {
-                let classification = MessageSignalClassifier.classify(latestSemantic, in: thread)
+                if classification.primaryCategory != .general && classification.primaryCategory != .milestone {
+                    latestSemanticMatch = (item, classification)
+                    break
+                }
+            }
+
+            if let (latestSemantic, classification) = latestSemanticMatch {
                 let signalId = "signal:\(thread.id):\(latestSemantic.id.uuidString)"
                 let alreadyCovered = coveredStructuredCategories.contains(classification.primaryCategory)
 
