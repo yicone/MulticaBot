@@ -596,7 +596,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
                     filesChanged: 0,
                     additions: 0,
                     deletions: 0,
-                    summary: "Issue 已进入 In Review，可查看关联 PR / Diff 并审批状态。",
+                    summary: "当前 Issue 已进入 In Review，可查看 Diff 并确认本轮审查。",
                     status: .pending
                 ),
                 .syncRefreshRequested(reason: "issue:in_review")

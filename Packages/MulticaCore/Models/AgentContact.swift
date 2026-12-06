@@ -38,6 +38,7 @@ public struct AgentContact: Identifiable, Codable, Sendable, Hashable {
     public var ownerId: String?
     public var ownerName: String?
     public var visibility: String?
+    public var systemKey: String?
 
     public init(
         id: String,
@@ -56,7 +57,8 @@ public struct AgentContact: Identifiable, Codable, Sendable, Hashable {
         skills: [String] = [],
         ownerId: String? = nil,
         ownerName: String? = nil,
-        visibility: String? = nil
+        visibility: String? = nil,
+        systemKey: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -75,6 +77,21 @@ public struct AgentContact: Identifiable, Codable, Sendable, Hashable {
         self.ownerId = ownerId
         self.ownerName = ownerName
         self.visibility = visibility
+        self.systemKey = systemKey
+    }
+
+    /// Returns `true` when this contact represents a workspace lead/coordinator agent
+    /// (such as Multica's product-defined `mika` agent or an explicitly named Lead agent).
+    public var isLeadAgent: Bool {
+        if let key = systemKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           key == "mika" || key.contains("lead") {
+            return true
+        }
+        return id.localizedCaseInsensitiveContains("lead")
+            || name.localizedCaseInsensitiveContains("lead")
+            || name.localizedCaseInsensitiveContains("mika")
+            || role.localizedCaseInsensitiveContains("mika")
+            || role.localizedCaseInsensitiveContains("lead")
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -95,6 +112,7 @@ public struct AgentContact: Identifiable, Codable, Sendable, Hashable {
         case ownerId
         case ownerName
         case visibility
+        case systemKey
     }
 
     public init(from decoder: any Decoder) throws {
@@ -116,6 +134,7 @@ public struct AgentContact: Identifiable, Codable, Sendable, Hashable {
         self.ownerId = try container.decodeIfPresent(String.self, forKey: .ownerId)
         self.ownerName = try container.decodeIfPresent(String.self, forKey: .ownerName)
         self.visibility = try container.decodeIfPresent(String.self, forKey: .visibility)
+        self.systemKey = try container.decodeIfPresent(String.self, forKey: .systemKey)
     }
 
     /// Parses an avatar string using Multica's contract:

@@ -3,9 +3,10 @@ import MulticaCore
 
 /// Inline review gate approval card (SPEC.md §4.2.2).
 ///
-/// The card is presentation-only: the host wires `onApprove` to `ChatStore.approveReview`
-/// (optimistic), `onViewDiff` to the iOS diff sheet or the macOS Inspector, and
-/// `onRequestChanges` to the composer prefill. `onInspect` is the card-body tap.
+/// The card is presentation-only: the host wires `onApprove` (marks Issue Done),
+/// `onConfirmPassed` (records review-passed comment while keeping `In Review`),
+/// `onViewDiff` to the iOS diff sheet or macOS Inspector, and `onRequestChanges`
+/// to the composer prefill. `onInspect` is the card-body tap.
 public struct ReviewGateCard: View {
     public let issueId: String
     public let title: String
@@ -15,9 +16,12 @@ public struct ReviewGateCard: View {
     public let summary: String
     public let status: ReviewDecision
     public var onApprove: () -> Void
+    public var onConfirmPassed: (() -> Void)?
     public var onViewDiff: () -> Void
     public var onRequestChanges: () -> Void
     public var onInspect: (() -> Void)?
+
+    @Environment(\.multicaOpenAction) private var openInMultica
 
     public init(
         issueId: String,
@@ -28,6 +32,7 @@ public struct ReviewGateCard: View {
         summary: String,
         status: ReviewDecision,
         onApprove: @escaping () -> Void = {},
+        onConfirmPassed: (() -> Void)? = nil,
         onViewDiff: @escaping () -> Void = {},
         onRequestChanges: @escaping () -> Void = {},
         onInspect: (() -> Void)? = nil
@@ -40,9 +45,18 @@ public struct ReviewGateCard: View {
         self.summary = summary
         self.status = status
         self.onApprove = onApprove
+        self.onConfirmPassed = onConfirmPassed
         self.onViewDiff = onViewDiff
         self.onRequestChanges = onRequestChanges
         self.onInspect = onInspect
+    }
+
+    private var cleanedSummary: String {
+        Self.sanitizedSummary(summary)
+    }
+
+    private var hasChangeStats: Bool {
+        filesChanged > 0 || additions > 0 || deletions > 0
     }
 
     public var body: some View {
@@ -52,22 +66,33 @@ public struct ReviewGateCard: View {
             Text(title)
                 .font(.headline)
 
-            Text(summary)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            if !cleanedSummary.isEmpty {
+                Text(cleanedSummary)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
-            ReviewChangeStats(filesChanged: filesChanged, additions: additions, deletions: deletions)
+            if hasChangeStats {
+                ReviewChangeStats(filesChanged: filesChanged, additions: additions, deletions: deletions)
+            }
 
             ReviewGateActions(
+                issueId: issueId,
                 status: status,
                 onApprove: onApprove,
+                onConfirmPassed: onConfirmPassed,
                 onViewDiff: onViewDiff,
-                onRequestChanges: onRequestChanges
+                onRequestChanges: onRequestChanges,
+                onOpenInMultica: { openInMultica(.issue(identifierOrId: issueId)) }
             )
 
-            Text("注：Approve 仅将 Multica Issue 状态标记为 Done，不会自动合并 GitHub PR。")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Image(systemName: "info.circle")
+                Text("不会自动合并 GitHub PR")
+            }
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -80,6 +105,19 @@ public struct ReviewGateCard: View {
         .onTapGesture {
             onInspect?()
         }
+    }
+
+    /// Removes legacy duplicated footer boilerplate if present in a cached or older summary.
+    static func sanitizedSummary(_ raw: String) -> String {
+        var result = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let redundantPhrases = [
+            "点击 Approve 仅将 Issue 标记为 Done，不会自动合并 GitHub PR。",
+            "注：Approve 仅将 Multica Issue 状态标记为 Done，不会自动合并 GitHub PR。"
+        ]
+        for phrase in redundantPhrases {
+            result = result.replacingOccurrences(of: phrase, with: "")
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -155,12 +193,15 @@ struct LineCountBadge: View {
 }
 
 private struct ReviewGateActions: View {
+    let issueId: String
     let status: ReviewDecision
     let onApprove: () -> Void
+    let onConfirmPassed: (() -> Void)?
     let onViewDiff: () -> Void
     let onRequestChanges: () -> Void
+    let onOpenInMultica: () -> Void
 
-    /// Approved and rejected gates are final; a changes-requested gate can still be approved.
+    /// Approved and rejected gates are final; a changes-requested gate can still be passed.
     private var isFinal: Bool {
         status == .approved || status == .rejected
     }
@@ -168,43 +209,76 @@ private struct ReviewGateActions: View {
     var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
-                approveButton
+                primaryReviewAction
                 viewDiffButton
-                requestChangesButton
+                secondaryAction
             }
             VStack(alignment: .leading, spacing: 8) {
-                approveButton
+                primaryReviewAction
                 HStack(spacing: 8) {
                     viewDiffButton
-                    requestChangesButton
+                    secondaryAction
                 }
             }
         }
         .controlSize(.small)
     }
 
-    private var approveButton: some View {
-        Button(action: onApprove) {
-            if status == .approved {
-                Label("Approved (Issue Done)", systemImage: "checkmark.circle.fill")
-            } else {
-                Text("Approve (Mark Done)")
+    @ViewBuilder
+    private var primaryReviewAction: some View {
+        if status == .approved {
+            Label("已通过审查", systemImage: "checkmark.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.green)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.green.opacity(0.14), in: Capsule())
+        } else if let onConfirmPassed {
+            Menu {
+                Button {
+                    onConfirmPassed()
+                } label: {
+                    Label("确认通过（保留 In Review）", systemImage: "checkmark.bubble")
+                }
+
+                Button {
+                    onApprove()
+                } label: {
+                    Label("通过并标记完成 (Done)", systemImage: "checkmark.circle.fill")
+                }
+            } label: {
+                Label("通过审查", systemImage: "checkmark.circle")
             }
+            .buttonStyle(.borderedProminent)
+            .disabled(isFinal)
+            .help("选择仅记录本轮审查通过（保留 In Review）或直接标记 Issue 完成")
+        } else {
+            Button(action: onApprove) {
+                Label("通过审查", systemImage: "checkmark.circle")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(isFinal)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(status == .approved ? .green : .accentColor)
-        .disabled(isFinal)
     }
 
     private var viewDiffButton: some View {
-        Button("View Diff", action: onViewDiff)
+        Button("查看 Diff", action: onViewDiff)
             .buttonStyle(.bordered)
     }
 
-    private var requestChangesButton: some View {
-        Button("Request Changes", action: onRequestChanges)
+    @ViewBuilder
+    private var secondaryAction: some View {
+        if status == .approved {
+            Button(action: onOpenInMultica) {
+                Label("在 Multica 中流转", systemImage: "arrow.up.forward.app")
+            }
             .buttonStyle(.bordered)
-            .disabled(isFinal)
+            .help("前往 Multica 桌面端处理后续流转或 PR 合并")
+        } else {
+            Button("请求修改", action: onRequestChanges)
+                .buttonStyle(.bordered)
+                .disabled(isFinal)
+        }
     }
 }
 
@@ -219,7 +293,8 @@ private struct ReviewGateActions: View {
                     additions: 124,
                     deletions: 38,
                     summary: "Adds configurable timeout guard, exponential retry backoff, and 6 new concurrency test cases.",
-                    status: status
+                    status: status,
+                    onConfirmPassed: {}
                 )
             }
         }

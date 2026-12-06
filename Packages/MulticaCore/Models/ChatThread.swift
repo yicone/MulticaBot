@@ -115,15 +115,33 @@ public struct ChatThread: Identifiable, Codable, Sendable, Hashable {
 }
 
 public extension Array where Element == ChatThread {
-    /// `ChatThread` has no lead flag, so the Lead Agent thread is inferred: the first 1:1
-    /// direct chat thread whose agent id or name mentions "lead" or "mika", else the first 1:1 thread.
+    /// Returns all 1:1 direct chat threads belonging to a Lead/Coordinator agent
+    /// (`AgentContact.isLeadAgent`, e.g. `system_key == "mika"` or Lead agent), ordered by
+    /// most recent activity first. Keeping every session of the Lead agent together ensures
+    /// the same agent is never split between "总调度" and "Agent 会话".
+    func leadThreads(resolvingAgent: ((String) -> AgentContact?)? = nil) -> [ChatThread] {
+        filter { thread in
+            guard !thread.isGroup, thread.kind != .issue, let participant = thread.primaryAgent else {
+                return false
+            }
+            let resolved = resolvingAgent?(participant.id) ?? participant
+            return resolved.isLeadAgent
+        }
+        .sorted { $0.lastActivityAt > $1.lastActivityAt }
+    }
+
+    /// All direct chat threads for a Lead agent using embedded participant metadata.
+    var leadThreads: [ChatThread] {
+        leadThreads(resolvingAgent: nil)
+    }
+
+    /// Primary quick-dispatch target thread: prefers the most recent explicit Lead Agent
+    /// direct chat thread, falling back to the first 1:1 direct chat thread when no Lead
+    /// agent is present in the workspace.
     var leadThread: ChatThread? {
-        let direct = filter { !$0.isGroup && $0.kind != .issue }
-        return direct.first { thread in
-            guard let agent = thread.primaryAgent else { return false }
-            return agent.id.localizedCaseInsensitiveContains("lead")
-                || agent.name.localizedCaseInsensitiveContains("lead")
-                || agent.name.localizedCaseInsensitiveContains("mika")
-        } ?? direct.first
+        if let lead = leadThreads.first {
+            return lead
+        }
+        return filter { !$0.isGroup && $0.kind != .issue }.first
     }
 }

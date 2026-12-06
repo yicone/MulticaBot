@@ -180,6 +180,7 @@ private struct CompactChatListView: View {
 
     @State private var filter: SidebarThreadFilter = .all
     @State private var searchText: String = ""
+    @State private var isLeadsExpanded: Bool = true
     @State private var isIssuesExpanded: Bool = true
     @State private var isAgentsExpanded: Bool = true
     @State private var isSquadsExpanded: Bool = true
@@ -189,10 +190,16 @@ private struct CompactChatListView: View {
     }
 
     var body: some View {
-        let allGroups = ThreadGroups(threads: chatStore.threads, isAttentionIssue: needsAttention)
+        let lookup: (String) -> AgentContact? = { agentStore.agent(withId: $0) }
+        let allGroups = ThreadGroups(
+            threads: chatStore.threads,
+            agentLookup: lookup,
+            isAttentionIssue: needsAttention
+        )
         let groups = ThreadGroups(
             threads: chatStore.threads,
             searchText: searchText,
+            agentLookup: lookup,
             isAttentionIssue: needsAttention
         )
         let attentionIssueCount = allGroups.issues.filter(needsAttention).count
@@ -222,9 +229,25 @@ private struct CompactChatListView: View {
                 )
             } else {
                 List {
-                    if filter != .issues, let lead = groups.lead {
-                        Section("总调度") {
-                            link(to: lead, isPinned: true)
+                    if filter != .issues, !groups.leads.isEmpty {
+                        Section {
+                            if filter == .chats || isLeadsExpanded {
+                                ForEach(groups.leads) { lead in
+                                    link(to: lead, isPinned: lead.id == groups.leads.first?.id)
+                                }
+                            }
+                        } header: {
+                            if groups.leads.count > 1 {
+                                CollapsibleSidebarSectionHeader(
+                                    title: "总调度",
+                                    count: groups.leads.count,
+                                    attentionCount: 0,
+                                    isCollapsible: filter == .all,
+                                    isExpanded: $isLeadsExpanded
+                                )
+                            } else {
+                                Text("总调度")
+                            }
                         }
                     }
 

@@ -51,8 +51,8 @@ extension ReviewDecision {
 
     var localizedLabel: String {
         switch self {
-        case .pending: return "待审批"
-        case .approved: return "已批准"
+        case .pending: return "待审查"
+        case .approved: return "已通过"
         case .changesRequested: return "已请求修改"
         case .rejected: return "已拒绝"
         }

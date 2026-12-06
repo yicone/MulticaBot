@@ -19,25 +19,33 @@ enum SidebarThreadFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Splits threads into the pinned Lead Agent thread, Active/In-Review/Blocked Issues,
-/// 1:1 Direct Chats, and Squad group chats, with optional text search filtering.
+/// Splits threads into Lead Agent threads ("总调度"), Active/In-Review/Blocked Issues,
+/// 1:1 Direct Chats ("Agent 会话"), and Squad group chats, with optional text search filtering.
+///
+/// Grouping rule:
+/// - All 1:1 direct chats whose primary agent satisfies `AgentContact.isLeadAgent`
+///   (e.g. Multica's `system_key == "mika"` or Lead Agent) stay together under "总调度",
+///   so the same Agent is never split across "总调度" and "Agent 会话".
+/// - Non-lead Agents are never arbitrarily promoted into "总调度" — all of their sessions
+///   remain together under "Agent 会话".
 struct ThreadGroups {
-    let lead: ChatThread?
+    let leads: [ChatThread]
     let issues: [ChatThread]
     let agents: [ChatThread]
     let squads: [ChatThread]
 
     var totalCount: Int {
-        (lead == nil ? 0 : 1) + issues.count + agents.count + squads.count
+        leads.count + issues.count + agents.count + squads.count
     }
 
     var chatCount: Int {
-        (lead == nil ? 0 : 1) + agents.count + squads.count
+        leads.count + agents.count + squads.count
     }
 
     init(
         threads: [ChatThread],
         searchText: String = "",
+        agentLookup: ((String) -> AgentContact?)? = nil,
         isAttentionIssue: (ChatThread) -> Bool = { $0.unreadCount > 0 }
     ) {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -50,15 +58,17 @@ struct ThreadGroups {
                     || (thread.issueIdentifier?.localizedCaseInsensitiveContains(query) ?? false)
                     || (thread.activeIssueId?.localizedCaseInsensitiveContains(query) ?? false)
                     || thread.participants.contains { agent in
-                        agent.name.localizedCaseInsensitiveContains(query)
-                            || agent.role.localizedCaseInsensitiveContains(query)
+                        let resolved = agentLookup?(agent.id) ?? agent
+                        return resolved.name.localizedCaseInsensitiveContains(query)
+                            || resolved.role.localizedCaseInsensitiveContains(query)
                     }
             }
         }
 
-        let lead = query.isEmpty ? filtered.leadThread : nil
+        let leads = filtered.leadThreads(resolvingAgent: agentLookup)
+        let leadIds = Set(leads.map(\.id))
 
-        self.lead = lead
+        self.leads = leads
         self.issues = filtered
             .filter { $0.kind == .issue }
             .sorted { lhs, rhs in
@@ -69,8 +79,12 @@ struct ThreadGroups {
                 }
                 return lhs.lastActivityAt > rhs.lastActivityAt
             }
-        self.agents = filtered.filter { !$0.isGroup && $0.kind != .issue && $0.id != lead?.id }
-        self.squads = filtered.filter(\.isGroup)
+        self.agents = filtered
+            .filter { !$0.isGroup && $0.kind != .issue && !leadIds.contains($0.id) }
+            .sorted { $0.lastActivityAt > $1.lastActivityAt }
+        self.squads = filtered
+            .filter(\.isGroup)
+            .sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
 }
 
@@ -122,6 +136,7 @@ struct SidebarView: View {
 
     @State private var filter: SidebarThreadFilter = .all
     @State private var searchText: String = ""
+    @State private var isLeadsExpanded: Bool = true
     @State private var isIssuesExpanded: Bool = true
     @State private var isAgentsExpanded: Bool = true
     @State private var isSquadsExpanded: Bool = true
@@ -142,10 +157,16 @@ struct SidebarView: View {
     }
 
     var body: some View {
-        let allGroups = ThreadGroups(threads: chatStore.threads, isAttentionIssue: needsAttention)
+        let lookup: (String) -> AgentContact? = { agentStore.agent(withId: $0) }
+        let allGroups = ThreadGroups(
+            threads: chatStore.threads,
+            agentLookup: lookup,
+            isAttentionIssue: needsAttention
+        )
         let visibleGroups = ThreadGroups(
             threads: chatStore.threads,
             searchText: searchText,
+            agentLookup: lookup,
             isAttentionIssue: needsAttention
         )
         let attentionIssueCount = allGroups.issues.filter(needsAttention).count
@@ -211,10 +232,26 @@ struct SidebarView: View {
         }()
 
         List(selection: selection) {
-            if filter != .issues, let lead = groups.lead {
-                Section("总调度") {
-                    row(for: lead, isPinned: true)
-                        .tag(lead.id)
+            if filter != .issues, !groups.leads.isEmpty {
+                Section {
+                    if filter == .chats || isLeadsExpanded {
+                        ForEach(groups.leads) { lead in
+                            row(for: lead, isPinned: lead.id == groups.leads.first?.id)
+                                .tag(lead.id)
+                        }
+                    }
+                } header: {
+                    if groups.leads.count > 1 {
+                        CollapsibleSidebarSectionHeader(
+                            title: "总调度",
+                            count: groups.leads.count,
+                            attentionCount: 0,
+                            isCollapsible: filter == .all,
+                            isExpanded: $isLeadsExpanded
+                        )
+                    } else {
+                        Text("总调度")
+                    }
                 }
             }
 

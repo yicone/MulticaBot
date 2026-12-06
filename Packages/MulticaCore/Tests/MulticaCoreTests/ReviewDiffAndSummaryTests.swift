@@ -210,4 +210,178 @@ final class ReviewDiffAndSummaryTests: XCTestCase {
         XCTAssertFalse(failed)
         XCTAssertNotNil(chatStore.lastErrorMessage)
     }
+
+    func testLeadThreadsKeepsAllSessionsOfSameLeadAgentTogetherAndNeverSplitsRegularAgents() {
+        let now = Date()
+        let mika = AgentContact(
+            id: "agent-1",
+            name: "助手小美",
+            role: "claude",
+            model: "claude-sonnet-4",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let worker = AgentContact(
+            id: "agent-2",
+            name: "全栈开发运维",
+            role: "codex",
+            model: "gpt-5-codex",
+            runtimeId: "rt-2",
+            status: .idle,
+            avatarSymbol: "terminal"
+        )
+
+        let mikaOlder = ChatThread(
+            id: "chat:m1",
+            title: "Mika 会话 1",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            lastActivityAt: now.addingTimeInterval(-300)
+        )
+        let mikaNewer = ChatThread(
+            id: "chat:m2",
+            title: "Mika 会话 2",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            lastActivityAt: now.addingTimeInterval(-30)
+        )
+        let worker1 = ChatThread(
+            id: "chat:w1",
+            title: "运维会话 1",
+            isGroup: false,
+            kind: .directChat,
+            participants: [worker],
+            lastActivityAt: now.addingTimeInterval(-100)
+        )
+        let worker2 = ChatThread(
+            id: "chat:w2",
+            title: "运维会话 2",
+            isGroup: false,
+            kind: .directChat,
+            participants: [worker],
+            lastActivityAt: now.addingTimeInterval(-200)
+        )
+
+        let mixed = [mikaOlder, worker1, mikaNewer, worker2]
+        XCTAssertEqual(mixed.leadThreads.map(\.id), ["chat:m2", "chat:m1"])
+        XCTAssertEqual(mixed.leadThread?.id, "chat:m2")
+
+        // When no Lead Agent is present, regular agent sessions are NOT split into leadThreads,
+        // while `leadThread` still provides a fallback quick-dispatch target.
+        let regularOnly = [worker1, worker2]
+        XCTAssertTrue(regularOnly.leadThreads.isEmpty)
+        XCTAssertEqual(regularOnly.leadThread?.id, "chat:w1")
+    }
+
+    @MainActor
+    func testConfirmReviewPassedPostsCommentWithoutForcingDoneAndRollsBackOnError() async throws {
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(
+            ServerProfile.cloud(name: "Cloud", workspaceId: "ws", workspaceSlug: "ws-slug"),
+            token: "mul_placeholder"
+        )
+        let recordedPaths = LockedPaths()
+        let transport = MockHTTPTransport { request in
+            let path = "\(request.httpMethod ?? "GET") \(request.url?.path ?? "")"
+            recordedPaths.append(path)
+            return (Data(#"{"id":"cmt-1"}"#.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let client = MulticaAPIClient(authManager: auth, transport: transport)
+        let reviewMessage = ChatMessageItem.reviewGate(
+            id: UUID(),
+            issueId: "iss-88",
+            title: "MUL-88: Refine review UX",
+            filesChanged: 2,
+            additions: 40,
+            deletions: 10,
+            summary: "关联 PR org/repo#88，等待本轮代码审查。",
+            status: .pending
+        )
+        let thread = ChatThread(
+            id: "issue:iss-88",
+            title: "Refine review UX",
+            isGroup: false,
+            kind: .issue,
+            participants: [],
+            activeIssueId: "iss-88",
+            issueIdentifier: "MUL-88"
+        )
+        let chatStore = ChatStore(
+            service: client,
+            mode: .live,
+            initialThreads: [thread],
+            initialMessagesByThread: [thread.id: [reviewMessage]]
+        )
+
+        await chatStore.confirmReviewPassed(messageId: reviewMessage.id, in: thread.id)
+
+        // Posts comment ONLY; does NOT force PUT /api/issues/iss-88 {status: done}
+        XCTAssertEqual(recordedPaths.snapshot(), ["POST /api/issues/iss-88/comments"])
+        if let updated = chatStore.messages(for: thread.id).first,
+           case .reviewGate(_, _, _, _, _, let summary, let status) = updated.content {
+            XCTAssertEqual(status, .approved)
+            XCTAssertTrue(summary.contains("保留 In Review"))
+        } else {
+            XCTFail("Expected reviewGate message")
+        }
+
+        // Failure case rolls back status cleanly
+        let failingMessage = ChatMessageItem.reviewGate(
+            id: UUID(),
+            issueId: "iss-89",
+            title: "MUL-89: Error rollback",
+            filesChanged: 1,
+            additions: 5,
+            deletions: 2,
+            summary: "当前 Issue 处于 In Review，等待本轮审查确认。",
+            status: .pending
+        )
+        let failingThread = ChatThread(
+            id: "issue:iss-89",
+            title: "Error rollback",
+            isGroup: false,
+            kind: .issue,
+            participants: [],
+            activeIssueId: "iss-89"
+        )
+        await transport.setHandler { request in
+            (Data(), HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
+        }
+        let rollbackStore = ChatStore(
+            service: client,
+            mode: .live,
+            initialThreads: [failingThread],
+            initialMessagesByThread: [failingThread.id: [failingMessage]]
+        )
+
+        await rollbackStore.confirmReviewPassed(messageId: failingMessage.id, in: failingThread.id)
+        if let reverted = rollbackStore.messages(for: failingThread.id).first,
+           case .reviewGate(_, _, _, _, _, _, let status) = reverted.content {
+            XCTAssertEqual(status, .pending)
+        } else {
+            XCTFail("Expected reviewGate message to roll back to pending")
+        }
+        XCTAssertNotNil(rollbackStore.lastErrorMessage)
+    }
+}
+
+private final class LockedPaths: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+
+    func append(_ value: String) {
+        lock.lock()
+        values.append(value)
+        lock.unlock()
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return values
+    }
 }

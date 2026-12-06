@@ -1133,4 +1133,63 @@ final class MulticaAPIClientTests: XCTestCase {
         XCTAssertEqual(resolved.avatarUrl, "https://self.example.com/api/avatars/sig/key.png")
         XCTAssertNil(resolved.avatarEmoji)
     }
+
+    func testInReviewIssueSummaryIsConciseWithoutDuplicatedFooterBoilerplate() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-rev", workspaceSlug: "rev")
+        let auth = AuthManager.inMemory(
+            profiles: [profile],
+            tokens: [profile.keychainAccountKey: "mul_rev"]
+        )
+        let transport = MockHTTPTransport { request in
+            let url = request.url!
+            let json: String
+            switch url.path {
+            case "/api/issues/iss-rev":
+                json = """
+                {
+                  "id": "iss-rev",
+                  "identifier": "MUL-101",
+                  "title": "Tighten review copy",
+                  "status": "in_review",
+                  "updated_at": "2026-12-06T06:00:00Z"
+                }
+                """
+            case "/api/issues/iss-rev/pull-requests":
+                json = """
+                [
+                  {
+                    "id": "pr-1",
+                    "provider": "github",
+                    "repo_owner": "acme",
+                    "repo_name": "app",
+                    "number": 101,
+                    "title": "Tighten review copy",
+                    "state": "open",
+                    "checks_rollup": "success",
+                    "changed_files": 2,
+                    "additions": 20,
+                    "deletions": 8
+                  }
+                ]
+                """
+            default:
+                json = "[]"
+            }
+            return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+        }
+
+        let client = MulticaAPIClient(authManager: auth, transport: transport)
+        let messages = try await client.fetchMessages(for: "issue:iss-rev")
+        let reviewItem = try XCTUnwrap(messages.first {
+            if case .reviewGate = $0.content { return true }
+            return false
+        })
+        if case .reviewGate(_, _, _, _, _, let summary, _) = reviewItem.content {
+            XCTAssertTrue(summary.contains("acme/app#101"))
+            XCTAssertFalse(summary.contains("不会自动合并"))
+            XCTAssertFalse(summary.contains("标记为 Done"))
+        } else {
+            XCTFail("Expected reviewGate item")
+        }
+    }
 }

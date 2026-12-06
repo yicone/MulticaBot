@@ -89,6 +89,13 @@ public protocol MulticaServiceProtocol: Sendable {
         in threadId: String,
         comment: String?
     ) async throws
+    /// Records that the current review round passed via an issue comment without forcing
+    /// the issue into terminal `done` status.
+    func confirmReviewPassed(
+        for issueId: String,
+        in threadId: String,
+        comment: String?
+    ) async throws
     func answerBlocker(
         option: String,
         for issueId: String,
@@ -139,6 +146,14 @@ public extension MulticaServiceProtocol {
         in threadId: String
     ) async throws {
         try await answerBlocker(option: reply, for: issueId, in: threadId)
+    }
+
+    func confirmReviewPassed(
+        for issueId: String,
+        in threadId: String,
+        comment: String?
+    ) async throws {
+        _ = (issueId, threadId, comment)
     }
 }
 
@@ -524,7 +539,8 @@ struct WireAgentDTO: Decodable, Sendable {
             skills: resolvedSkills,
             ownerId: resolvedOwnerId,
             ownerName: resolvedOwnerName,
-            visibility: nonEmpty(visibility)
+            visibility: nonEmpty(visibility),
+            systemKey: nonEmpty(systemKey)
         )
     }
 
@@ -1716,9 +1732,9 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             let prSummary: String
             if let firstPR = prs.first {
                 let ciSuffix = firstPR.checksSummaryText.map { "（\($0)）" } ?? ""
-                prSummary = "关联 PR \(firstPR.displayReference)\(ciSuffix)。点击 Approve 仅将 Issue 标记为 Done，不会自动合并 GitHub PR。"
+                prSummary = "关联 PR \(firstPR.displayReference)\(ciSuffix)，等待本轮代码审查。"
             } else {
-                prSummary = "Issue 处于 In Review 状态。点击 Approve 仅将 Issue 标记为 Done，不会自动合并 GitHub PR。"
+                prSummary = "当前 Issue 处于 In Review，等待本轮审查确认。"
             }
             let displayTitle = issue.identifier.map { "\($0): \(issue.title)" } ?? issue.title
             items.append(
@@ -2053,6 +2069,16 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         let targetSlug = await resolveIssueStatusSlug(preferred: "cancelled", category: "canceled")
         try await updateIssueStatus(issueId: cleanId, statusSlug: targetSlug)
         return ReviewActionResponse(issueId: cleanId, decision: .rejected, updatedAt: Date())
+    }
+
+    public func confirmReviewPassed(
+        for issueId: String,
+        in threadId: String,
+        comment: String?
+    ) async throws {
+        let cleanId = ChatThread.extractResourceId(from: issueId)
+        let note = nonEmpty(comment) ?? "本轮审查已通过，暂保留 In Review 状态等待后续流转或合并。"
+        _ = try await postIssueComment(content: note, issueId: cleanId, threadId: threadId, steerTaskIds: nil)
     }
 
     public func submitReviewDecision(

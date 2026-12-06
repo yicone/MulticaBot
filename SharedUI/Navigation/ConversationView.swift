@@ -603,6 +603,7 @@ struct ChatMessageRow: View {
                 summary: summary,
                 status: status,
                 onApprove: approve,
+                onConfirmPassed: confirmPassed,
                 onViewDiff: viewDiff,
                 onRequestChanges: requestChanges,
                 onInspect: inspectReviewAction
@@ -648,6 +649,12 @@ struct ChatMessageRow: View {
     private func approve() {
         Task {
             await chatStore.approveReview(messageId: item.id, in: thread.id)
+        }
+    }
+
+    private func confirmPassed() {
+        Task {
+            await chatStore.confirmReviewPassed(messageId: item.id, in: thread.id)
         }
     }
 

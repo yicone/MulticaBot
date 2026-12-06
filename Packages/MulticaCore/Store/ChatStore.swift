@@ -496,6 +496,60 @@ public final class ChatStore {
         )
     }
 
+    /// Confirms the current review round passed by posting an issue comment while keeping
+    /// the issue in `In Review` (without forcing terminal `Done` status).
+    public func confirmReviewPassed(
+        messageId: UUID,
+        in threadId: String,
+        comment: String? = nil
+    ) async {
+        if pendingChangeRequestByThread[threadId]?.messageId == messageId {
+            cancelRequestChanges(in: threadId, clearDraft: true)
+        }
+
+        guard var list = messagesByThread[threadId],
+              let index = list.firstIndex(where: { $0.id == messageId }),
+              case .reviewGate(let issueId, let title, let files, let additions, let deletions, _, _) = list[index].content else {
+            return
+        }
+
+        let previousContent = list[index].content
+        let primaryAgentId = threads.first(where: { $0.id == threadId })?.primaryAgent?.id
+        let previousAgentStatus = primaryAgentId.flatMap { id in
+            threads.first(where: { $0.id == threadId })?.participants.first(where: { $0.id == id })?.status
+        }
+
+        list[index].content = .reviewGate(
+            issueId: issueId,
+            title: title,
+            filesChanged: files,
+            additions: additions,
+            deletions: deletions,
+            summary: "已确认本轮审查通过（保留 In Review），可在 Multica 中继续流转或合并 PR。",
+            status: .approved
+        )
+        messagesByThread[threadId] = list
+        touchThreadActivity(threadId)
+
+        if let primaryAgentId {
+            updateParticipantStatus(agentId: primaryAgentId, status: .idle)
+        }
+
+        do {
+            try await service.confirmReviewPassed(for: issueId, in: threadId, comment: comment)
+        } catch {
+            var reverted = messagesByThread[threadId] ?? []
+            if let revertIndex = reverted.firstIndex(where: { $0.id == messageId }) {
+                reverted[revertIndex].content = previousContent
+                messagesByThread[threadId] = reverted
+            }
+            if let primaryAgentId, let previousAgentStatus {
+                updateParticipantStatus(agentId: primaryAgentId, status: previousAgentStatus)
+            }
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
     /// Enters an explicit, cancelable `Request Changes` composer draft mode without auto-sending
     /// any message or injecting sticky prefixes.
     public func beginRequestChanges(messageId: UUID, in threadId: String) {
