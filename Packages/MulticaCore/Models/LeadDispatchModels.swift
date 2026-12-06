@@ -152,16 +152,18 @@ public enum LeadDispatchSynthesizer: Sendable {
         threads: [ChatThread],
         messagesByThread: [String: [ChatMessageItem]],
         acknowledgedItemIds: Set<String> = [],
+        primaryLeadThreadId: String? = nil,
         resolvingAgent: ((String) -> AgentContact?)? = nil
     ) -> [LeadDispatchItem] {
-        let leadIds = Set(threads.leadThreads(resolvingAgent: resolvingAgent).map(\.id))
+        let resolvedPrimaryLeadId = primaryLeadThreadId
+            ?? threads.primaryLeadThread(resolvingAgent: resolvingAgent)?.id
         var items: [LeadDispatchItem] = []
 
         for thread in threads {
             let messages = messagesByThread[thread.id] ?? []
             guard !messages.isEmpty else { continue }
 
-            let isLead = leadIds.contains(thread.id)
+            let isLead = (thread.id == resolvedPrimaryLeadId)
             var coveredStructuredCategories: Set<MessageSignalCategory> = []
 
             // 1. Pending review gates (`in_review`)

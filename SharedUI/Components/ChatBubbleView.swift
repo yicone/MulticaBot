@@ -79,8 +79,9 @@ private struct UserPromptBubble: View {
             VStack(alignment: .trailing, spacing: 3) {
                 VStack(alignment: .leading, spacing: 6) {
                     if !text.isEmpty {
-                        Text(text)
+                        Text(InlineMarkdown.attributedForUserBubble(text))
                             .font(.body)
+                            .tint(.white)
                             .textSelection(.enabled)
                     }
 

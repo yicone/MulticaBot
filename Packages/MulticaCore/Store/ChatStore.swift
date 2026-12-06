@@ -47,6 +47,9 @@ public final class ChatStore {
     public private(set) var pullRequestsByIssue: [String: [MulticaPullRequest]] = [:]
     /// Suggested quick actions pushed via `chat:quick_actions` keyed by thread id.
     public private(set) var quickActionsByThread: [String: [ChatQuickAction]] = [:]
+    /// Optional explicit override designating which Lead Agent thread acts as the unique 「主调度」 hub.
+    /// When `nil`, defaults to `threads.primaryLeadThread(resolvingAgent:)`.
+    public var designatedLeadHubThreadId: String? = nil
     /// Non-destructive "仅看需决策" filter for the sidebar / mobile thread list.
     public var isThreadListDecisionsOnly: Bool = false
     /// Non-destructive "仅看需决策" filter inside the 「主调度」 (Lead Dispatch) session.
@@ -121,6 +124,7 @@ public final class ChatStore {
         self.pendingChangeRequestByThread = [:]
         self.acknowledgedLeadItemIds = []
         self.selectedLeadSignalCategory = nil
+        self.designatedLeadHubThreadId = nil
         self.loadingMessageThreadIds = []
         self.streamingMessageIdsByThread = [:]
         self.ephemeralStreamMessageIdsByThread = [:]
@@ -154,6 +158,7 @@ public final class ChatStore {
                 pullRequestsByIssue = [:]
                 acknowledgedLeadItemIds = []
                 selectedLeadSignalCategory = nil
+                designatedLeadHubThreadId = nil
             }
         } else if !isLoadingThreads {
             isLoading = false
@@ -202,6 +207,15 @@ public final class ChatStore {
         acknowledgedLeadItemIds.removeAll()
     }
 
+    public func clearError() {
+        lastErrorMessage = nil
+    }
+
+    private func recordErrorIfNeeded(_ error: Error) {
+        guard !error.isCancellationError, !Task.isCancelled else { return }
+        lastErrorMessage = error.localizedDescription
+    }
+
     public func setConnectionState(_ state: MulticaConnectionState) {
         connectionState = state
     }
@@ -245,9 +259,11 @@ public final class ChatStore {
 
     public func selectThread(_ threadId: String) {
         let previousThreadId = selectedThreadId
-        if let previousThreadId, previousThreadId != threadId,
-           pendingChangeRequestByThread[previousThreadId] != nil {
-            cancelRequestChanges(in: previousThreadId, clearDraft: true)
+        if let previousThreadId, previousThreadId != threadId {
+            lastErrorMessage = nil
+            if pendingChangeRequestByThread[previousThreadId] != nil {
+                cancelRequestChanges(in: previousThreadId, clearDraft: true)
+            }
         }
         selectedThreadId = threadId
         if let index = threads.firstIndex(where: { $0.id == threadId }) {
@@ -305,7 +321,7 @@ public final class ChatStore {
                     applyRestMessages(raw, for: firstId)
                 } catch {
                     if generation == loadGeneration {
-                        lastErrorMessage = error.localizedDescription
+                        recordErrorIfNeeded(error)
                     }
                 }
                 if generation == loadGeneration {
@@ -362,7 +378,7 @@ public final class ChatStore {
             }
         } catch {
             if generation == loadGeneration {
-                lastErrorMessage = error.localizedDescription
+                recordErrorIfNeeded(error)
             }
         }
     }
@@ -389,7 +405,7 @@ public final class ChatStore {
             applyRestMessages(fetched, for: threadId)
         } catch {
             guard generation == loadGeneration else { return }
-            lastErrorMessage = error.localizedDescription
+            recordErrorIfNeeded(error)
         }
     }
 
@@ -447,7 +463,7 @@ public final class ChatStore {
                 applyStreamUpdate(update, in: threadId)
             }
         } catch {
-            lastErrorMessage = error.localizedDescription
+            recordErrorIfNeeded(error)
         }
     }
 
@@ -503,7 +519,7 @@ public final class ChatStore {
                 applyStreamUpdate(update, in: threadId)
             }
         } catch {
-            lastErrorMessage = error.localizedDescription
+            recordErrorIfNeeded(error)
         }
     }
 
@@ -577,7 +593,7 @@ public final class ChatStore {
             if let primaryAgentId, let previousAgentStatus {
                 updateParticipantStatus(agentId: primaryAgentId, status: previousAgentStatus)
             }
-            lastErrorMessage = error.localizedDescription
+            recordErrorIfNeeded(error)
         }
     }
 
@@ -709,7 +725,7 @@ public final class ChatStore {
                 reverted[revertIndex].content = previousContent
                 messagesByThread[threadId] = reverted
             }
-            lastErrorMessage = error.localizedDescription
+            recordErrorIfNeeded(error)
         }
     }
 
@@ -752,7 +768,7 @@ public final class ChatStore {
                 reverted[revertIndex].content = previousContent
                 messagesByThread[threadId] = reverted
             }
-            lastErrorMessage = error.localizedDescription
+            recordErrorIfNeeded(error)
             return false
         }
     }
@@ -788,6 +804,8 @@ public final class ChatStore {
             } else {
                 diffStateByIssue[issueId] = .loaded([])
             }
+        } catch let error where error.isCancellationError {
+            diffStateByIssue[issueId] = .idle
         } catch {
             diffStateByIssue[issueId] = .failed(error.localizedDescription)
         }
@@ -805,7 +823,7 @@ public final class ChatStore {
             try await service.submitReviewDecision(decision, for: issueId, in: threadId, comment: comment)
             return true
         } catch {
-            lastErrorMessage = error.localizedDescription
+            recordErrorIfNeeded(error)
             return false
         }
     }
@@ -833,10 +851,10 @@ public final class ChatStore {
                 if !Task.isCancelled && self.connectionState != .disconnected {
                     self.connectionState = .disconnected
                 }
-            } catch is CancellationError {
+            } catch let error where error.isCancellationError {
                 self.connectionState = .disconnected
             } catch {
-                self.lastErrorMessage = error.localizedDescription
+                self.recordErrorIfNeeded(error)
                 self.connectionState = .failed(error.localizedDescription)
             }
         }
@@ -1253,7 +1271,7 @@ public final class ChatStore {
             if let primaryAgentId, let previousAgentStatus {
                 updateParticipantStatus(agentId: primaryAgentId, status: previousAgentStatus)
             }
-            lastErrorMessage = error.localizedDescription
+            recordErrorIfNeeded(error)
             return false
         }
     }

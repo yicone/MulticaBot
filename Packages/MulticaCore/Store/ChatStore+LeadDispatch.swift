@@ -3,18 +3,18 @@ import Foundation
 public extension ChatStore {
     // MARK: - Lead & Issue Thread Identification
 
-    /// Returns `true` when `thread` belongs to the workspace's Lead / Chief Dispatch agent.
+    /// Returns `true` when `thread` is the single unique 「主调度」 (Lead Dispatch) hub thread.
+    ///
+    /// Other direct chats belonging to the same Lead agent remain ordinary agent sessions and
+    /// do NOT mount the global Lead Dispatch watchtower or inherit workspace-wide badges.
     func isLeadThread(_ thread: ChatThread) -> Bool {
-        guard !thread.isGroup, thread.kind != .issue, let participant = thread.primaryAgent else {
-            return false
-        }
-        let resolved = lookupAgent(byId: participant.id) ?? participant
-        return resolved.isLeadAgent
+        guard let hubId = primaryLeadThreadId else { return false }
+        return thread.id == hubId
     }
 
     func isLeadThread(_ threadId: String) -> Bool {
-        guard let thread = threads.first(where: { $0.id == threadId }) else { return false }
-        return isLeadThread(thread)
+        guard let hubId = primaryLeadThreadId else { return false }
+        return threadId == hubId
     }
 
     /// Returns `true` for any Issue thread. Issue threads are strictly protected from message filtering.
@@ -25,17 +25,27 @@ public extension ChatStore {
         return threads.first(where: { $0.id == threadId })?.kind == .issue
     }
 
-    /// Only 「主调度」 (Lead Dispatch) sessions support non-destructive message-level filtering.
-    /// Issue threads ALWAYS return `false` so context is never hidden or truncated.
+    /// Only the single unique 「主调度」 (Lead Dispatch) hub session supports non-destructive
+    /// message-level filtering. Issue threads ALWAYS return `false` so context is never truncated.
     func canFilterMessages(in threadId: String) -> Bool {
         guard !isIssueThread(threadId) else { return false }
         return isLeadThread(threadId)
     }
 
-    /// Primary 「主调度」 thread, resolving agent metadata through `AgentStore`.
+    /// The single unique 「主调度」 hub thread, preferring `designatedLeadHubThreadId` if explicitly
+    /// configured, then pinned Lead Agent direct chats, then the most recently active Lead chat.
+    /// Returns `nil` when the workspace has no explicit Lead Agent.
     var primaryLeadThread: ChatThread? {
         let explicitLeads = threads.leadThreads(resolvingAgent: { self.lookupAgent(byId: $0) })
-        return explicitLeads.first ?? threads.leadThread
+        if let designatedId = designatedLeadHubThreadId,
+           let designated = explicitLeads.first(where: { $0.id == designatedId }) {
+            return designated
+        }
+        return explicitLeads.first
+    }
+
+    var primaryLeadThreadId: String? {
+        primaryLeadThread?.id
     }
 
     // MARK: - Local Deterministic Message Classification & Non-Destructive Filtering
@@ -91,6 +101,7 @@ public extension ChatStore {
             threads: threads,
             messagesByThread: messagesByThread,
             acknowledgedItemIds: acknowledgedLeadItemIds,
+            primaryLeadThreadId: primaryLeadThreadId,
             resolvingAgent: { self.lookupAgent(byId: $0) }
         )
     }

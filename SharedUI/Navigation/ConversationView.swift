@@ -113,9 +113,12 @@ struct ConversationView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
 
             if let errorMessage = chatStore.lastErrorMessage {
-                ConversationErrorBanner(message: errorMessage)
+                ConversationErrorBanner(message: errorMessage) {
+                    chatStore.clearError()
+                }
             }
 
             if let pendingChangeRequest {
@@ -405,16 +408,32 @@ private struct RequestChangesDraftBanner: View {
 
 private struct ConversationErrorBanner: View {
     let message: String
+    let onDismiss: () -> Void
 
     var body: some View {
-        Label(message, systemImage: "exclamationmark.triangle.fill")
-            .font(.caption)
-            .foregroundStyle(.red)
-            .lineLimit(2)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8) {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭错误提示")
+            }
             .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
-            .padding(.vertical, 6)
+            .padding(.vertical, 8)
             .background(Color.red.opacity(0.08))
+            .background(.bar)
+        }
     }
 }
 
@@ -513,7 +532,7 @@ private struct MessageListView: View {
                     }
 
                     Color.clear
-                        .frame(height: 1)
+                        .frame(height: 6)
                         .id(Self.bottomAnchor)
                         .onGeometryChange(for: Bool.self) { sentinel in
                             let space = NamedCoordinateSpace.scrollView(axis: .vertical)
@@ -528,7 +547,8 @@ private struct MessageListView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
-                .padding(.vertical, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 16)
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
@@ -804,7 +824,8 @@ private struct LeadDispatchWatchtowerSection: View {
                                 ? "line.3.horizontal.decrease.circle.fill"
                                 : "line.3.horizontal.decrease.circle"
                         )
-                        Text("仅看需决策")
+                        Text(chatStore.isLeadSessionDecisionsOnly ? "已仅看决策消息" : "只看决策消息")
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(chatStore.isLeadSessionDecisionsOnly ? Color.white : Color.primary)
@@ -816,7 +837,8 @@ private struct LeadDispatchWatchtowerSection: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(chatStore.isLeadSessionDecisionsOnly ? "已开启主调度仅看需决策" : "开启主调度仅看需决策")
+                .help("非破坏性筛选当前主调度会话消息，隐藏常规闲聊，不影响任何 Issue 会话")
+                .accessibilityLabel(chatStore.isLeadSessionDecisionsOnly ? "已开启主调度只看决策消息" : "开启主调度只看决策消息")
             }
 
             if !allItems.isEmpty {
@@ -959,14 +981,28 @@ private struct LeadDispatchAdvisoryCard: View {
 
     private var cardWidth: CGFloat {
         #if os(macOS)
-        return 328
+        return 340
         #else
-        return 296
+        return 304
         #endif
     }
 
+    private var jumpAction: LeadDispatchAction? {
+        item.actions.first {
+            if case .jumpToSourceThread = $0.kind { return true }
+            return false
+        }
+    }
+
+    private var primaryFlowActions: [LeadDispatchAction] {
+        item.actions.filter {
+            if case .jumpToSourceThread = $0.kind { return false }
+            return true
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 ForEach(Array(item.tags.prefix(2))) { tag in
                     MessageSignalTagPill(category: tag, compact: true)
@@ -975,6 +1011,7 @@ private struct LeadDispatchAdvisoryCard: View {
                 if item.requiresDecision {
                     Text("需决策")
                         .font(.caption2.weight(.semibold))
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(.orange)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
@@ -983,15 +1020,41 @@ private struct LeadDispatchAdvisoryCard: View {
 
                 Spacer(minLength: 4)
 
-                Text(MessageTimestampFormatter.string(for: item.createdAt))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                if let jumpAction {
+                    Button {
+                        onExecuteAction(jumpAction)
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text(jumpAction.label)
+                            Image(systemName: "arrow.up.forward")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.caption2.weight(.medium))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .help("跳转到源会话查看完整上下文")
+                } else {
+                    Text(MessageTimestampFormatter.string(for: item.createdAt))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(item.sourceLabel)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(item.sourceLabel)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    if jumpAction != nil {
+                        Spacer(minLength: 4)
+                        Text(MessageTimestampFormatter.string(for: item.createdAt))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
 
                 Text(item.summary)
                     .font(.caption)
@@ -1013,10 +1076,11 @@ private struct LeadDispatchAdvisoryCard: View {
                 }
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(item.actions) { action in
+            if !primaryFlowActions.isEmpty {
+                WrappingActionFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    ForEach(primaryFlowActions) { action in
                         actionButton(action)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
@@ -1038,6 +1102,7 @@ private struct LeadDispatchAdvisoryCard: View {
                 onExecuteAction(action)
             } label: {
                 Label(action.label, systemImage: action.systemImage)
+                    .lineLimit(1)
             }
             .buttonStyle(.borderedProminent)
             .tint(item.category.tint)
@@ -1048,6 +1113,7 @@ private struct LeadDispatchAdvisoryCard: View {
                 onExecuteAction(action)
             } label: {
                 Label(action.label, systemImage: action.systemImage)
+                    .lineLimit(1)
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
@@ -1057,6 +1123,7 @@ private struct LeadDispatchAdvisoryCard: View {
                 onExecuteAction(action)
             } label: {
                 Label(action.label, systemImage: action.systemImage)
+                    .lineLimit(1)
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
@@ -1066,11 +1133,75 @@ private struct LeadDispatchAdvisoryCard: View {
                 onExecuteAction(action)
             } label: {
                 Label(action.label, systemImage: action.systemImage)
+                    .lineLimit(1)
             }
             .buttonStyle(.borderless)
             .font(.caption2)
             .foregroundStyle(.secondary)
             .controlSize(.mini)
+        }
+    }
+}
+
+/// Zero-dependency native SwiftUI flow layout so advisory action buttons wrap onto additional
+/// lines cleanly instead of clipping button labels mid-character.
+private struct WrappingActionFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += lineHeight + verticalSpacing
+                lineHeight = 0
+            }
+            usedWidth = max(usedWidth, currentX + size.width)
+            currentX += size.width + horizontalSpacing
+            lineHeight = max(lineHeight, size.height)
+        }
+
+        return CGSize(
+            width: proposal.width ?? usedWidth,
+            height: currentY + lineHeight
+        )
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += lineHeight + verticalSpacing
+                lineHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(size)
+            )
+            currentX += size.width + horizontalSpacing
+            lineHeight = max(lineHeight, size.height)
         }
     }
 }

@@ -1,5 +1,29 @@
 import Foundation
 
+public extension Error {
+    /// Returns `true` for Swift structured-concurrency cancellation and Foundation `URLSession`
+    /// request cancellation (`URLError.cancelled` / `NSURLErrorCancelled`), which are normal
+    /// control-flow events (for example switching threads mid-fetch) rather than user-facing errors.
+    var isCancellationError: Bool {
+        if self is CancellationError {
+            return true
+        }
+        if let urlError = self as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        let nsError = self as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return true
+        }
+        if let apiError = self as? MulticaAPIError,
+           case .networkFailure(let detail) = apiError {
+            let normalized = detail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return normalized == "cancelled" || normalized == "canceled"
+        }
+        return false
+    }
+}
+
 public enum MulticaAPIError: Error, Sendable, Equatable, LocalizedError {
     case notImplemented
     case noActiveProfile
@@ -736,6 +760,7 @@ struct WireChatSessionDTO: Decodable, Sendable {
     let title: String?
     let status: String?
     let unreadCount: Int?
+    let pinned: Bool?
     let createdAt: Date?
     let updatedAt: Date?
     let lastMessageAt: Date?
@@ -1530,7 +1555,8 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                         activeIssueId: nil,
                         issueIdentifier: nil,
                         unreadCount: session.unreadCount ?? 0,
-                        lastActivityAt: lastActivity
+                        lastActivityAt: lastActivity,
+                        isPinned: session.pinned ?? false
                     )
                 )
             }
@@ -2649,7 +2675,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             (data, response) = try await transport.data(for: request)
         } catch let apiError as MulticaAPIError {
             throw apiError
-        } catch is CancellationError {
+        } catch let error where error.isCancellationError {
             throw CancellationError()
         } catch {
             throw MulticaAPIError.networkFailure(error.localizedDescription)

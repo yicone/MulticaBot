@@ -189,17 +189,28 @@ private struct CompactChatListView: View {
         chatStore.threadRequiresDecision(thread.id)
     }
 
-    private var decisionsOnlyBinding: Binding<Bool> {
+    private var activeFilterBinding: Binding<SidebarThreadFilter> {
         Binding(
-            get: { chatStore.isThreadListDecisionsOnly },
-            set: { chatStore.isThreadListDecisionsOnly = $0 }
+            get: { chatStore.isThreadListDecisionsOnly ? .decisions : filter },
+            set: { newValue in
+                if newValue == .decisions {
+                    chatStore.isThreadListDecisionsOnly = true
+                    filter = .decisions
+                } else {
+                    chatStore.isThreadListDecisionsOnly = false
+                    filter = newValue
+                }
+            }
         )
     }
 
     var body: some View {
         let lookup: (String) -> AgentContact? = { agentStore.agent(withId: $0) }
+        let primaryLeadId = chatStore.primaryLeadThreadId
+        let activeFilter = chatStore.isThreadListDecisionsOnly ? SidebarThreadFilter.decisions : filter
         let allGroups = ThreadGroups(
             threads: chatStore.threads,
+            primaryLeadThreadId: primaryLeadId,
             agentLookup: lookup,
             isAttentionIssue: needsAttention,
             requiresDecision: needsAttention
@@ -208,6 +219,7 @@ private struct CompactChatListView: View {
             threads: chatStore.threads,
             searchText: searchText,
             decisionsOnly: chatStore.isThreadListDecisionsOnly,
+            primaryLeadThreadId: primaryLeadId,
             agentLookup: lookup,
             isAttentionIssue: needsAttention,
             requiresDecision: needsAttention
@@ -220,15 +232,12 @@ private struct CompactChatListView: View {
         VStack(spacing: 0) {
             VStack(spacing: 8) {
                 SidebarFilterBar(
-                    selection: $filter,
+                    selection: activeFilterBinding,
                     totalCount: allGroups.totalCount,
+                    pendingDecisionCount: pendingDecisionCount,
                     issueCount: allGroups.issues.count,
                     attentionIssueCount: attentionIssueCount,
                     chatCount: allGroups.chatCount
-                )
-                SidebarDecisionsOnlyToggle(
-                    isEnabled: decisionsOnlyBinding,
-                    pendingDecisionCount: pendingDecisionCount
                 )
                 SidebarSearchField(text: $searchText)
             }
@@ -244,11 +253,11 @@ private struct CompactChatListView: View {
                 )
             } else {
                 List {
-                    if filter != .issues, !groups.leads.isEmpty {
+                    if activeFilter != .issues, !groups.leads.isEmpty {
                         Section {
-                            if filter == .chats || isLeadsExpanded {
+                            if activeFilter == .chats || activeFilter == .decisions || isLeadsExpanded {
                                 ForEach(groups.leads) { lead in
-                                    link(to: lead, isPinned: lead.id == groups.leads.first?.id)
+                                    link(to: lead, isPinned: true)
                                 }
                             }
                         } header: {
@@ -257,15 +266,15 @@ private struct CompactChatListView: View {
                                 count: groups.leads.count,
                                 attentionCount: pendingDecisionCount,
                                 attentionLabel: "待决策",
-                                isCollapsible: filter == .all && groups.leads.count > 1,
+                                isCollapsible: activeFilter == .all && groups.leads.count > 1,
                                 isExpanded: $isLeadsExpanded
                             )
                         }
                     }
 
-                    if filter != .chats, !groups.issues.isEmpty {
+                    if activeFilter != .chats, !groups.issues.isEmpty {
                         Section {
-                            if filter == .issues || isIssuesExpanded {
+                            if activeFilter == .issues || activeFilter == .decisions || isIssuesExpanded {
                                 ForEach(groups.issues) { thread in
                                     link(to: thread)
                                 }
@@ -275,15 +284,15 @@ private struct CompactChatListView: View {
                                 title: "Issue 任务",
                                 count: groups.issues.count,
                                 attentionCount: attentionIssueCount,
-                                isCollapsible: filter == .all,
+                                isCollapsible: activeFilter == .all,
                                 isExpanded: $isIssuesExpanded
                             )
                         }
                     }
 
-                    if filter != .issues, !groups.agents.isEmpty {
+                    if activeFilter != .issues, !groups.agents.isEmpty {
                         Section {
-                            if filter == .chats || isAgentsExpanded {
+                            if activeFilter == .chats || activeFilter == .decisions || isAgentsExpanded {
                                 ForEach(groups.agents) { thread in
                                     link(to: thread)
                                 }
@@ -293,15 +302,15 @@ private struct CompactChatListView: View {
                                 title: "Agent 会话",
                                 count: groups.agents.count,
                                 attentionCount: 0,
-                                isCollapsible: filter == .all,
+                                isCollapsible: activeFilter == .all,
                                 isExpanded: $isAgentsExpanded
                             )
                         }
                     }
 
-                    if filter != .issues, !groups.squads.isEmpty {
+                    if activeFilter != .issues, !groups.squads.isEmpty {
                         Section {
-                            if filter == .chats || isSquadsExpanded {
+                            if activeFilter == .chats || activeFilter == .decisions || isSquadsExpanded {
                                 ForEach(groups.squads) { thread in
                                     link(to: thread)
                                 }
@@ -311,7 +320,7 @@ private struct CompactChatListView: View {
                                 title: "Squad 群聊",
                                 count: groups.squads.count,
                                 attentionCount: 0,
-                                isCollapsible: filter == .all,
+                                isCollapsible: activeFilter == .all,
                                 isExpanded: $isSquadsExpanded
                             )
                         }
@@ -320,15 +329,15 @@ private struct CompactChatListView: View {
                 .clipped()
                 .overlay {
                     let isEmptyFiltered: Bool = {
-                        switch filter {
-                        case .all: return groups.totalCount == 0
+                        switch activeFilter {
+                        case .all, .decisions: return groups.totalCount == 0
                         case .issues: return groups.issues.isEmpty
                         case .chats: return groups.chatCount == 0
                         }
                     }()
                     if isEmptyFiltered {
                         SidebarEmptyFilterState(
-                            filter: filter,
+                            filter: activeFilter,
                             decisionsOnly: chatStore.isThreadListDecisionsOnly,
                             hasSearchText: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ) {

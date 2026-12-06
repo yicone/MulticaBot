@@ -87,6 +87,7 @@ struct MessageSignalTagPill: View {
                 .font(.caption2.weight(.semibold))
                 .lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .foregroundStyle(emphasizedOnSelection ? Color.white : category.tint)
         .padding(.horizontal, compact ? 5 : 7)
         .padding(.vertical, compact ? 1.5 : 2.5)
@@ -111,11 +112,25 @@ enum MessageTimestampFormatter {
 
 enum InlineMarkdown {
     /// Inline-only Markdown (bold, code, links) that keeps the author's line breaks.
-    /// Falls back to plain text for partial Markdown, which is normal mid-stream.
+    /// Falls back to clean text (stripping redundant `[email](mailto:email)` wrappers) for partial Markdown.
     static func attributed(_ source: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
-        return (try? AttributedString(markdown: source, options: options)) ?? AttributedString(source)
+        if let parsed = try? AttributedString(markdown: source, options: options) {
+            return parsed
+        }
+        return AttributedString(MessageTextSanitizer.normalizeRedundantMailtoLinks(source))
+    }
+
+    /// Inline Markdown for the accent-colored user bubble, ensuring clickable links
+    /// (including `mailto:` addresses) render in high-contrast underlined white rather than blue-on-blue.
+    static func attributedForUserBubble(_ source: String) -> AttributedString {
+        var result = attributed(source)
+        for run in result.runs where run.link != nil {
+            result[run.range].foregroundColor = .white
+            result[run.range].underlineStyle = .single
+        }
+        return result
     }
 }

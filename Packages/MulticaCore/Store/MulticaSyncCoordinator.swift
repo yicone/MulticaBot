@@ -233,7 +233,7 @@ public final class MulticaSyncCoordinator {
                     self.connectionState = .disconnected
                     self.chatStore.setConnectionState(.disconnected)
                 }
-            } catch is CancellationError {
+            } catch let error where error.isCancellationError {
                 self.connectionState = .disconnected
                 self.chatStore.setConnectionState(.disconnected)
             } catch {

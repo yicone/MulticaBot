@@ -459,3 +459,55 @@ public enum MessageSignalClassifier: Sendable {
         return String(singleLine.prefix(maxLength)) + "…"
     }
 }
+
+/// Pure deterministic text helpers for user message link normalization and sidebar preview cleanup.
+public enum MessageTextSanitizer: Sendable {
+    /// Replaces redundant Markdown mailto links `[user@example.com](mailto:user@example.com)`
+    /// (case-insensitive) with clean `user@example.com` text when raw Markdown would otherwise leak.
+    public static func normalizeRedundantMailtoLinks(_ text: String) -> String {
+        guard text.localizedCaseInsensitiveContains("](mailto:") else { return text }
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\[([^\[\]\n]+)\]\(mailto:([^)\s]+)\)"#,
+            options: [.caseInsensitive]
+        ) else {
+            return text
+        }
+
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        guard !matches.isEmpty else { return text }
+
+        var mutable = text
+        for match in matches.reversed() {
+            guard match.numberOfRanges == 3,
+                  let fullRange = Range(match.range(at: 0), in: mutable),
+                  let labelRange = Range(match.range(at: 1), in: mutable),
+                  let addressRange = Range(match.range(at: 2), in: mutable) else {
+                continue
+            }
+            let label = String(mutable[labelRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let address = String(mutable[addressRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if label.caseInsensitiveCompare(address) == .orderedSame {
+                mutable.replaceSubrange(fullRange, with: label)
+            }
+        }
+        return mutable
+    }
+
+    /// Removes redundant leading status bracket tags (e.g. `[待审查] `, `[待审批] `, `[需要决定] `)
+    /// from sidebar subtitle previews when a dedicated right-side signal badge is already visible.
+    public static func stripLeadingStatusBracket(_ text: String) -> String {
+        let prefixes = [
+            "[待审查] ", "[待审批] ", "[需要决定] ", "[已通过] ", "[已请求修改] ", "[已拒绝] ", "[已回复] ",
+            "[待审查]", "[待审批]", "[需要决定]",
+        ]
+        var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in prefixes {
+            if result.hasPrefix(prefix) {
+                result = String(result.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        return result
+    }
+}

@@ -1,10 +1,11 @@
 import SwiftUI
 import MulticaCore
 
-/// Quick filter tabs at the top of the sidebar so active/in-review Issues are always
-/// reachable even when there are dozens of Direct Chats.
+/// Quick filter tabs at the top of the sidebar so pending decisions and active Issues are
+/// always one click away without duplicating the Lead Dispatch session filter.
 enum SidebarThreadFilter: String, CaseIterable, Identifiable, Sendable {
     case all
+    case decisions
     case issues
     case chats
 
@@ -13,21 +14,21 @@ enum SidebarThreadFilter: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .all: return "全部"
+        case .decisions: return "待决策"
         case .issues: return "Issue"
         case .chats: return "对话"
         }
     }
 }
 
-/// Splits threads into Lead Agent threads ("总调度"), Active/In-Review/Blocked Issues,
-/// 1:1 Direct Chats ("Agent 会话"), and Squad group chats, with optional text search filtering.
+/// Splits threads into the single unique 「主调度」 hub thread, Active/In-Review/Blocked Issues,
+/// 1:1 Direct Chats ("Agent 会话"), and Squad group chats, with optional search & decision filtering.
 ///
 /// Grouping rule:
-/// - All 1:1 direct chats whose primary agent satisfies `AgentContact.isLeadAgent`
-///   (e.g. Multica's `system_key == "mika"` or Lead Agent) stay together under "总调度",
-///   so the same Agent is never split across "总调度" and "Agent 会话".
-/// - Non-lead Agents are never arbitrarily promoted into "总调度" — all of their sessions
-///   remain together under "Agent 会话".
+/// - Only the single unique Lead Dispatch hub (`primaryLeadThreadId`, preferring a pinned Lead
+///   session, otherwise the most recently active Lead direct chat) appears under "主调度".
+/// - Secondary direct chats of the same Lead Agent (e.g. extra Mika sessions) belong cleanly
+///   under "Agent 会话" so they never duplicate the global watchtower or inherit global badges.
 struct ThreadGroups {
     let leads: [ChatThread]
     let issues: [ChatThread]
@@ -46,10 +47,14 @@ struct ThreadGroups {
         threads: [ChatThread],
         searchText: String = "",
         decisionsOnly: Bool = false,
+        primaryLeadThreadId: String? = nil,
         agentLookup: ((String) -> AgentContact?)? = nil,
         isAttentionIssue: (ChatThread) -> Bool = { $0.unreadCount > 0 },
         requiresDecision: (ChatThread) -> Bool = { _ in false }
     ) {
+        let resolvedPrimaryLeadId = primaryLeadThreadId
+            ?? threads.primaryLeadThread(resolvingAgent: agentLookup)?.id
+
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let decisionScoped: [ChatThread] = decisionsOnly
             ? threads.filter(requiresDecision)
@@ -70,10 +75,7 @@ struct ThreadGroups {
             }
         }
 
-        let leads = filtered.leadThreads(resolvingAgent: agentLookup)
-        let leadIds = Set(leads.map(\.id))
-
-        self.leads = leads
+        self.leads = filtered.filter { $0.id == resolvedPrimaryLeadId }
         self.issues = filtered
             .filter { $0.kind == .issue }
             .sorted { lhs, rhs in
@@ -85,7 +87,7 @@ struct ThreadGroups {
                 return lhs.lastActivityAt > rhs.lastActivityAt
             }
         self.agents = filtered
-            .filter { !$0.isGroup && $0.kind != .issue && !leadIds.contains($0.id) }
+            .filter { !$0.isGroup && $0.kind != .issue && $0.id != resolvedPrimaryLeadId }
             .sorted { $0.lastActivityAt > $1.lastActivityAt }
         self.squads = filtered
             .filter(\.isGroup)
@@ -161,17 +163,28 @@ struct SidebarView: View {
         chatStore.threadRequiresDecision(thread.id)
     }
 
-    private var decisionsOnlyBinding: Binding<Bool> {
+    private var activeFilterBinding: Binding<SidebarThreadFilter> {
         Binding(
-            get: { chatStore.isThreadListDecisionsOnly },
-            set: { chatStore.isThreadListDecisionsOnly = $0 }
+            get: { chatStore.isThreadListDecisionsOnly ? .decisions : filter },
+            set: { newValue in
+                if newValue == .decisions {
+                    chatStore.isThreadListDecisionsOnly = true
+                    filter = .decisions
+                } else {
+                    chatStore.isThreadListDecisionsOnly = false
+                    filter = newValue
+                }
+            }
         )
     }
 
     var body: some View {
         let lookup: (String) -> AgentContact? = { agentStore.agent(withId: $0) }
+        let primaryLeadId = chatStore.primaryLeadThreadId
+        let activeFilter = chatStore.isThreadListDecisionsOnly ? SidebarThreadFilter.decisions : filter
         let allGroups = ThreadGroups(
             threads: chatStore.threads,
+            primaryLeadThreadId: primaryLeadId,
             agentLookup: lookup,
             isAttentionIssue: needsAttention,
             requiresDecision: needsAttention
@@ -180,6 +193,7 @@ struct SidebarView: View {
             threads: chatStore.threads,
             searchText: searchText,
             decisionsOnly: chatStore.isThreadListDecisionsOnly,
+            primaryLeadThreadId: primaryLeadId,
             agentLookup: lookup,
             isAttentionIssue: needsAttention,
             requiresDecision: needsAttention
@@ -198,16 +212,12 @@ struct SidebarView: View {
                 )
 
                 SidebarFilterBar(
-                    selection: $filter,
+                    selection: activeFilterBinding,
                     totalCount: allGroups.totalCount,
+                    pendingDecisionCount: pendingDecisionCount,
                     issueCount: allGroups.issues.count,
                     attentionIssueCount: attentionIssueCount,
                     chatCount: allGroups.chatCount
-                )
-
-                SidebarDecisionsOnlyToggle(
-                    isEnabled: decisionsOnlyBinding,
-                    pendingDecisionCount: pendingDecisionCount
                 )
 
                 SidebarSearchField(text: $searchText)
@@ -227,6 +237,7 @@ struct SidebarView: View {
                 } else {
                     sidebarList(
                         groups: visibleGroups,
+                        activeFilter: activeFilter,
                         attentionIssueCount: attentionIssueCount,
                         pendingDecisionCount: pendingDecisionCount
                     )
@@ -246,12 +257,13 @@ struct SidebarView: View {
     @ViewBuilder
     private func sidebarList(
         groups: ThreadGroups,
+        activeFilter: SidebarThreadFilter,
         attentionIssueCount: Int,
         pendingDecisionCount: Int
     ) -> some View {
         let isEmptyFiltered: Bool = {
-            switch filter {
-            case .all:
+            switch activeFilter {
+            case .all, .decisions:
                 return groups.totalCount == 0
             case .issues:
                 return groups.issues.isEmpty
@@ -261,11 +273,11 @@ struct SidebarView: View {
         }()
 
         List(selection: selection) {
-            if filter != .issues, !groups.leads.isEmpty {
+            if activeFilter != .issues, !groups.leads.isEmpty {
                 Section {
-                    if filter == .chats || isLeadsExpanded {
+                    if activeFilter == .chats || activeFilter == .decisions || isLeadsExpanded {
                         ForEach(groups.leads) { lead in
-                            row(for: lead, isPinned: lead.id == groups.leads.first?.id)
+                            row(for: lead, isPinned: true)
                                 .tag(lead.id)
                         }
                     }
@@ -275,15 +287,15 @@ struct SidebarView: View {
                         count: groups.leads.count,
                         attentionCount: pendingDecisionCount,
                         attentionLabel: "待决策",
-                        isCollapsible: filter == .all && groups.leads.count > 1,
+                        isCollapsible: activeFilter == .all && groups.leads.count > 1,
                         isExpanded: $isLeadsExpanded
                     )
                 }
             }
 
-            if filter != .chats, !groups.issues.isEmpty {
+            if activeFilter != .chats, !groups.issues.isEmpty {
                 Section {
-                    if filter == .issues || isIssuesExpanded {
+                    if activeFilter == .issues || activeFilter == .decisions || isIssuesExpanded {
                         ForEach(groups.issues) { thread in
                             row(for: thread)
                                 .tag(thread.id)
@@ -294,15 +306,15 @@ struct SidebarView: View {
                         title: "Issue 任务",
                         count: groups.issues.count,
                         attentionCount: attentionIssueCount,
-                        isCollapsible: filter == .all,
+                        isCollapsible: activeFilter == .all,
                         isExpanded: $isIssuesExpanded
                     )
                 }
             }
 
-            if filter != .issues, !groups.agents.isEmpty {
+            if activeFilter != .issues, !groups.agents.isEmpty {
                 Section {
-                    if filter == .chats || isAgentsExpanded {
+                    if activeFilter == .chats || activeFilter == .decisions || isAgentsExpanded {
                         ForEach(groups.agents) { thread in
                             row(for: thread)
                                 .tag(thread.id)
@@ -313,15 +325,15 @@ struct SidebarView: View {
                         title: "Agent 会话",
                         count: groups.agents.count,
                         attentionCount: 0,
-                        isCollapsible: filter == .all,
+                        isCollapsible: activeFilter == .all,
                         isExpanded: $isAgentsExpanded
                     )
                 }
             }
 
-            if filter != .issues, !groups.squads.isEmpty {
+            if activeFilter != .issues, !groups.squads.isEmpty {
                 Section {
-                    if filter == .chats || isSquadsExpanded {
+                    if activeFilter == .chats || activeFilter == .decisions || isSquadsExpanded {
                         ForEach(groups.squads) { thread in
                             row(for: thread)
                                 .tag(thread.id)
@@ -332,7 +344,7 @@ struct SidebarView: View {
                         title: "Squad 群聊",
                         count: groups.squads.count,
                         attentionCount: 0,
-                        isCollapsible: filter == .all,
+                        isCollapsible: activeFilter == .all,
                         isExpanded: $isSquadsExpanded
                     )
                 }
@@ -342,7 +354,7 @@ struct SidebarView: View {
         .overlay {
             if isEmptyFiltered {
                 SidebarEmptyFilterState(
-                    filter: filter,
+                    filter: activeFilter,
                     decisionsOnly: chatStore.isThreadListDecisionsOnly,
                     hasSearchText: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ) {
@@ -364,40 +376,50 @@ struct SidebarView: View {
 struct SidebarFilterBar: View {
     @Binding var selection: SidebarThreadFilter
     let totalCount: Int
+    let pendingDecisionCount: Int
     let issueCount: Int
     let attentionIssueCount: Int
     let chatCount: Int
 
     var body: some View {
-        HStack(spacing: 4) {
-            pill(.all, count: totalCount, highlightBadge: false)
-            pill(.issues, count: issueCount, highlightBadge: attentionIssueCount > 0)
-            pill(.chats, count: chatCount, highlightBadge: false)
+        HStack(spacing: 3) {
+            pill(.all, count: totalCount, showCount: false, highlightBadge: false)
+            pill(.decisions, count: pendingDecisionCount, showCount: pendingDecisionCount > 0, highlightBadge: true)
+            pill(.issues, count: issueCount, showCount: issueCount > 0, highlightBadge: attentionIssueCount > 0)
+            pill(.chats, count: chatCount, showCount: false, highlightBadge: false)
         }
         .padding(3)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func pill(_ tab: SidebarThreadFilter, count: Int, highlightBadge: Bool) -> some View {
+    private func pill(
+        _ tab: SidebarThreadFilter,
+        count: Int,
+        showCount: Bool,
+        highlightBadge: Bool
+    ) -> some View {
         let isSelected = selection == tab
+        let selectedFill: Color = (tab == .decisions) ? .orange : .accentColor
 
         return Button {
             withAnimation(.snappy(duration: 0.18)) {
                 selection = tab
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Text(tab.title)
-                    .font(.caption)
+                    .font(.caption2)
                     .fontWeight(isSelected ? .semibold : .medium)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
-                if count > 0 {
+                if showCount && count > 0 {
                     Text("\(count)")
-                        .font(.caption2.weight(.semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .monospacedDigit()
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 0.5)
                         .foregroundStyle(
                             isSelected
                                 ? Color.white
@@ -413,64 +435,16 @@ struct SidebarFilterBar: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 4)
             .foregroundStyle(isSelected ? Color.white : Color.primary)
             .background(
-                isSelected ? Color.accentColor : Color.clear,
+                isSelected ? selectedFill : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(tab.title)，\(count) 项")
-    }
-}
-
-struct SidebarDecisionsOnlyToggle: View {
-    @Binding var isEnabled: Bool
-    let pendingDecisionCount: Int
-
-    var body: some View {
-        Button {
-            withAnimation(.snappy(duration: 0.18)) {
-                isEnabled.toggle()
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: isEnabled ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                    .font(.caption)
-                Text("仅看需决策")
-                    .font(.caption.weight(isEnabled ? .semibold : .medium))
-                Spacer(minLength: 4)
-                if pendingDecisionCount > 0 {
-                    Text("\(pendingDecisionCount) 项待决策")
-                        .font(.caption2.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(isEnabled ? Color.white : Color.orange)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            isEnabled ? Color.white.opacity(0.24) : Color.orange.opacity(0.15),
-                            in: Capsule()
-                        )
-                } else {
-                    Text(isEnabled ? "已开启" : "全部已处理")
-                        .font(.caption2)
-                        .foregroundStyle(isEnabled ? Color.white.opacity(0.85) : Color.secondary)
-                }
-            }
-            .foregroundStyle(isEnabled ? Color.white : Color.primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                isEnabled ? Color.orange : Color.primary.opacity(0.05),
-                in: RoundedRectangle(cornerRadius: 7)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 7))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(isEnabled ? "已开启仅看需决策筛选" : "仅看需决策筛选")
-        .accessibilityValue("\(pendingDecisionCount) 项待决策")
     }
 }
 
@@ -663,10 +637,16 @@ struct ThreadRowView: View {
         } else {
             self.resolvedPrimaryAgent = nil
         }
-        self.preview = chatStore.messages(for: thread.id).last?.previewText ?? thread.activeIssueId ?? ""
+        let rawPreview = chatStore.messages(for: thread.id).last?.previewText ?? thread.activeIssueId ?? ""
+        let normalizedPreview = MessageTextSanitizer.normalizeRedundantMailtoLinks(rawPreview)
+        let resolvedSignal = chatStore.primarySignalCategory(for: thread.id)
+        let showsRightSignalPill = resolvedSignal.map { $0 != .general && $0 != .milestone } ?? false
+        self.preview = showsRightSignalPill
+            ? MessageTextSanitizer.stripLeadingStatusBracket(normalizedPreview)
+            : normalizedPreview
         self.hasPendingReview = chatStore.hasPendingReview(in: thread.id)
         self.hasOpenBlocker = chatStore.hasOpenBlocker(in: thread.id)
-        self.signalCategory = chatStore.primarySignalCategory(for: thread.id)
+        self.signalCategory = resolvedSignal
         self.isPinned = isPinned
     }
 
@@ -703,6 +683,7 @@ struct ThreadRowView: View {
                             .font(.caption2.monospaced())
                             .fontWeight(.semibold)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
                     Text(thread.title)
@@ -714,6 +695,7 @@ struct ThreadRowView: View {
                         Image(systemName: "pin.fill")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .fixedSize()
                             .accessibilityLabel("置顶")
                     }
                 }
@@ -723,8 +705,7 @@ struct ThreadRowView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-
-            Spacer(minLength: 4)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             ThreadRowBadges(
                 thread: thread,
@@ -732,6 +713,8 @@ struct ThreadRowView: View {
                 hasOpenBlocker: hasOpenBlocker,
                 signalCategory: signalCategory
             )
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
         }
         .padding(.vertical, 2)
         .contextMenu {

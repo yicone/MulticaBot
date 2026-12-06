@@ -533,4 +533,187 @@ final class LeadDispatchDecisionLoopTests: XCTestCase {
         XCTAssertEqual(store.jumpToIssue("MUL-77"), issueThread.id)
         XCTAssertEqual(store.selectedThreadId, issueThread.id)
     }
+
+    // MARK: - 4. Single Unique Lead Hub Convergence & Secondary Mika Sessions
+
+    @MainActor
+    func testSinglePrimaryLeadHubPrefersPinnedAndExcludesSecondaryMikaChatsFromGlobalWatchtower() {
+        let now = Date()
+        let mika = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "claude",
+            model: "claude-opus-4-6",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let worker = AgentContact(
+            id: "agent-worker",
+            name: "Codex Worker",
+            role: "codex",
+            model: "gpt-5-codex",
+            runtimeId: "rt-1",
+            status: .waitingReview,
+            avatarSymbol: "terminal"
+        )
+
+        let mikaPinned = ChatThread(
+            id: "chat:mika-hub",
+            title: "Mika 主调度",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            lastActivityAt: now.addingTimeInterval(-600),
+            isPinned: true
+        )
+        let mikaSecondary1 = ChatThread(
+            id: "chat:mika-extra-1",
+            title: "Mika 临时问答",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            lastActivityAt: now.addingTimeInterval(-30),
+            isPinned: false
+        )
+        let mikaSecondary2 = ChatThread(
+            id: "chat:mika-extra-2",
+            title: "Mika 调研记录",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            lastActivityAt: now.addingTimeInterval(-120),
+            isPinned: false
+        )
+        let reviewIssue = ChatThread(
+            id: "issue:iss-aa32",
+            title: "支持语音输入",
+            isGroup: false,
+            kind: .issue,
+            participants: [worker],
+            activeIssueId: "iss-aa32",
+            issueIdentifier: "AA-32",
+            lastActivityAt: now.addingTimeInterval(-10)
+        )
+
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [mikaSecondary1, mikaSecondary2, mikaPinned, reviewIssue],
+            initialMessagesByThread: [
+                mikaPinned.id: [.agentText(senderAgentId: "agent-mika", senderName: "Mika", markdown: "主调度在线。")],
+                mikaSecondary1.id: [.agentText(senderAgentId: "agent-mika", senderName: "Mika", markdown: "好的，收到。")],
+                mikaSecondary2.id: [.agentText(senderAgentId: "agent-mika", senderName: "Mika", markdown: "这是调研记录。")],
+                reviewIssue.id: [
+                    .reviewGate(
+                        issueId: "iss-aa32",
+                        title: "AA-32: 支持语音输入",
+                        filesChanged: 2,
+                        additions: 40,
+                        deletions: 5,
+                        summary: "等待本轮审查确认",
+                        status: .pending
+                    )
+                ],
+            ]
+        )
+
+        // 1. Pinned Mika session is the single unique primary Lead hub.
+        XCTAssertEqual(store.primaryLeadThreadId, mikaPinned.id)
+        XCTAssertTrue(store.isLeadThread(mikaPinned.id))
+        XCTAssertTrue(store.canFilterMessages(in: mikaPinned.id))
+
+        // 2. Secondary Mika chats do NOT mount global watchtower or inherit workspace-wide 待审查 badges.
+        XCTAssertFalse(store.isLeadThread(mikaSecondary1.id))
+        XCTAssertFalse(store.isLeadThread(mikaSecondary2.id))
+        XCTAssertFalse(store.canFilterMessages(in: mikaSecondary1.id))
+        XCTAssertFalse(store.canFilterMessages(in: mikaSecondary2.id))
+        XCTAssertEqual(store.primarySignalCategory(for: mikaPinned.id), .reviewApproval)
+        XCTAssertNil(store.primarySignalCategory(for: mikaSecondary1.id))
+        XCTAssertNil(store.primarySignalCategory(for: mikaSecondary2.id))
+
+        // 3. Under "待决策" thread list filter, only the unique hub + pending Issue appear;
+        //    secondary quiet Mika chats are excluded.
+        store.isThreadListDecisionsOnly = true
+        let filteredIds = Set(store.visibleThreads().map(\.id))
+        XCTAssertEqual(filteredIds, [mikaPinned.id, reviewIssue.id])
+
+        // 4. Explicit designatedLeadHubThreadId override shifts hub ownership cleanly.
+        store.designatedLeadHubThreadId = mikaSecondary1.id
+        XCTAssertEqual(store.primaryLeadThreadId, mikaSecondary1.id)
+        XCTAssertTrue(store.isLeadThread(mikaSecondary1.id))
+        XCTAssertFalse(store.isLeadThread(mikaPinned.id))
+    }
+
+    // MARK: - 5. Cancellation Error Suppression & Text/Preview Sanitization
+
+    @MainActor
+    func testCancelledNetworkRequestsNeverPopulateErrorBanner() async throws {
+        XCTAssertTrue(CancellationError().isCancellationError)
+        XCTAssertTrue(URLError(.cancelled).isCancellationError)
+        XCTAssertTrue(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled).isCancellationError)
+        XCTAssertTrue(MulticaAPIError.networkFailure("cancelled").isCancellationError)
+        XCTAssertFalse(URLError(.cannotFindHost).isCancellationError)
+
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(
+            ServerProfile.cloud(name: "Cloud", workspaceId: "ws-1", workspaceSlug: "ws-slug"),
+            token: "mul_placeholder"
+        )
+        let transport = MockHTTPTransport { _ in
+            throw URLError(.cancelled)
+        }
+        let client = MulticaAPIClient(authManager: auth, transport: transport)
+        let thread = ChatThread(
+            id: "chat:s-1",
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: []
+        )
+        let store = ChatStore(service: client, mode: .live, initialThreads: [thread])
+
+        await store.loadMessages(for: thread.id, force: true)
+        XCTAssertNil(store.lastErrorMessage)
+
+        // Genuine network failure still surfaces a user-visible error and clears on dismiss/switch.
+        await transport.setHandler { _ in
+            throw URLError(.cannotFindHost)
+        }
+        await store.loadMessages(for: thread.id, force: true)
+        XCTAssertNotNil(store.lastErrorMessage)
+
+        store.clearError()
+        XCTAssertNil(store.lastErrorMessage)
+    }
+
+    func testMailtoLinkNormalizationAndSidebarBracketStripping() {
+        XCTAssertEqual(
+            MessageTextSanitizer.normalizeRedundantMailtoLinks("请发邮件到 [demo@qq.com](mailto:demo@qq.com) 确认"),
+            "请发邮件到 demo@qq.com 确认"
+        )
+        XCTAssertEqual(
+            MessageTextSanitizer.normalizeRedundantMailtoLinks("[Admin@Example.com](mailto:admin@example.com)"),
+            "Admin@Example.com"
+        )
+        // Distinct label links remain intact for Markdown link rendering.
+        XCTAssertEqual(
+            MessageTextSanitizer.normalizeRedundantMailtoLinks("[联系支持](mailto:support@example.com)"),
+            "[联系支持](mailto:support@example.com)"
+        )
+
+        XCTAssertEqual(
+            MessageTextSanitizer.stripLeadingStatusBracket("[待审查] AA-32: 优化流程"),
+            "AA-32: 优化流程"
+        )
+        XCTAssertEqual(
+            MessageTextSanitizer.stripLeadingStatusBracket("[待审批] 修复登录"),
+            "修复登录"
+        )
+        XCTAssertEqual(
+            MessageTextSanitizer.stripLeadingStatusBracket("[需要决定] 请选择索引方案"),
+            "请选择索引方案"
+        )
+    }
 }
