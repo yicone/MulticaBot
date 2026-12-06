@@ -65,7 +65,7 @@ public struct AgentOptionPrompt: Identifiable, Codable, Sendable, Equatable, Has
 /// Pure local, deterministic extractor for lightweight Agent confirmation/choice prompts.
 public enum AgentOptionPromptExtractor: Sendable {
     private static let decisionQuestionCues: [String] = [
-        "如何", "怎么", "哪种", "哪个", "哪一个", "选择", "请选择", "请确认", "确认",
+        "如何", "怎么", "哪种", "哪个", "哪一个", "选一个", "请选一个", "选哪", "选择", "请选择", "请确认", "确认",
         "拍板", "决定", "倾向", "偏好", "开工", "建单", "方案", "回复字母", "回复编号",
         "回个字母", "选哪个", "要哪", "是否", "要不要",
         "which option", "choose", "prefer", "proceed", "confirm", "how would you like",
@@ -307,19 +307,39 @@ public enum AgentOptionPromptExtractor: Sendable {
         let lower = rawBody.lowercased()
         let isRecommended = lower.contains("推荐") || lower.contains("建议") || lower.contains("recommended")
 
-        let plain = cleanMarkdownInline(rawBody)
+        let plain = stripLeadingDuplicateKey(key, from: cleanMarkdownInline(rawBody))
         let (shortLabel, detail) = splitLabelAndDetail(from: plain)
-        let conciseLabel = clampText(shortLabel, maxLength: 36)
+        let conciseLabel = clampText(shortLabel, maxLength: 22)
         let replyText = "选择 \(key)：\(shortLabel)"
 
         return AgentOptionChoice(
             id: "\(messageId.uuidString):\(key)",
             key: key,
             label: conciseLabel,
-            detail: detail,
+            detail: detail ?? (plain == conciseLabel ? nil : plain),
             replyText: replyText,
             isRecommended: isRecommended
         )
+    }
+
+    private static func stripLeadingDuplicateKey(_ key: String, from text: String) -> String {
+        var current = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let escapedKey = NSRegularExpression.escapedPattern(for: key)
+        let pattern = #"^(?:(?:选项|方案|Option)\s*)?"# + escapedKey + #"(?:\s*[\.\)、:：\-—]|\s+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return current
+        }
+        while true {
+            let ns = current as NSString
+            guard let match = regex.firstMatch(in: current, range: NSRange(location: 0, length: ns.length)),
+                  match.range.location == 0 else {
+                break
+            }
+            let remainder = ns.substring(from: match.range.length).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !remainder.isEmpty else { break }
+            current = remainder
+        }
+        return current
     }
 
     private static func splitLabelAndDetail(from text: String) -> (String, String?) {
@@ -332,25 +352,38 @@ public enum AgentOptionPromptExtractor: Sendable {
             .replacingOccurrences(of: "(Recommended)", with: "", options: .caseInsensitive)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let separators = [" — ", " —— ", " - ", "：", ": "]
-        for sep in separators {
+        let primarySeparators = [" — ", " —— ", " - ", "：", ": "]
+        for sep in primarySeparators {
             if let range = working.range(of: sep) {
                 let head = String(working[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let tail = String(working[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if head.count >= 2 && head.count <= 40 {
+                if head.count >= 2 && head.count <= 26 {
                     return (head, tail.isEmpty ? nil : tail)
                 }
             }
         }
-        // Also strip long trailing parenthetical explanation for concise pill text.
-        if let parenStart = working.range(of: "（"), parenStart.lowerBound > working.index(working.startIndex, offsetBy: 2, limitedBy: working.endIndex) ?? working.startIndex {
+        // Strip parenthetical sub-explanations for concise pill text.
+        if let parenStart = working.range(of: "（"),
+           let minIndex = working.index(working.startIndex, offsetBy: 2, limitedBy: working.endIndex),
+           parenStart.lowerBound >= minIndex {
             let head = String(working[..<parenStart.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             let tail = String(working[parenStart.lowerBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "（）() "))
-            if head.count >= 2 {
-                working = head
-                return (working, tail.isEmpty ? nil : tail)
+            if head.count >= 2 && head.count <= 26 {
+                return (head, tail.isEmpty ? nil : tail)
             }
         }
+        // Split long comma/semicolon-separated option descriptions after the first concise clause.
+        let clauseSeparators = ["，", "；", "; "]
+        for sep in clauseSeparators {
+            if let range = working.range(of: sep) {
+                let head = String(working[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = String(working[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if head.count >= 4 && head.count <= 22 {
+                    return (head, tail.isEmpty ? nil : tail)
+                }
+            }
+        }
+        working = working.trimmingCharacters(in: CharacterSet(charactersIn: "。.!！"))
         return (working, nil)
     }
 
@@ -412,7 +445,8 @@ public enum AgentOptionPromptExtractor: Sendable {
     }
 
     private static func cleanDisplayText(_ raw: String, maxLength: Int) -> String {
-        clampText(cleanMarkdownInline(raw), maxLength: maxLength)
+        let cleaned = cleanMarkdownInline(raw).trimmingCharacters(in: CharacterSet(charactersIn: ":："))
+        return clampText(cleaned, maxLength: maxLength)
     }
 
     private static func clampText(_ text: String, maxLength: Int) -> String {
@@ -643,6 +677,14 @@ public enum DerivedIssueReferenceExtractor: Sendable {
     private static let ignoredIdentifierPrefixes: [String] = [
         "UTF-", "ISO-", "SHA-", "HTTP-", "TLS-", "SSL-", "GPT-", "ES-", "IOS-", "MACOS-", "X86-", "ARM-",
     ]
+
+    /// Strictly extracts Issue identifiers ONLY from completed Agent replies — never from user prompts.
+    public static func extractReferencedIssueIdentifiers(from message: ChatMessageItem) -> [String] {
+        guard case .agentText(let markdown, false) = message.content else {
+            return []
+        }
+        return extractReferencedIssueIdentifiers(from: markdown)
+    }
 
     /// Extracts deduplicated Issue identifier tokens from text.
     /// Callers MUST verify extracted identifiers against real workspace Issue threads before binding.

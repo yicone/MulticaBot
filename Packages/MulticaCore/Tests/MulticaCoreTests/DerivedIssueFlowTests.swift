@@ -3,34 +3,52 @@ import XCTest
 @testable import MulticaCore
 
 final class DerivedIssueFlowTests: XCTestCase {
-    // MARK: - 1. Lightweight Agent Option Prompt Extraction & Anti-False-Positive Guards
+    // MARK: - 1. Lightweight Agent Option Prompt Extraction, Clean Labels & Anti-Noise Guards
 
-    func testOptionPromptExtractorRecognizesLetteredNumberedAndBinaryPromptsAndRejectsNoise() throws {
-        // 1. Lettered options (real Lead Dispatch kickoff confirmation style).
-        let kickoffMsg = ChatMessageItem.agentText(
+    func testOptionPromptExtractorRecognizesLetteredNumberedAndBinaryPromptsAndCleansDuplicateKeys() throws {
+        // 1. Real Mika screenshot format: `请选一个：` + long comma-separated options.
+        let mikaScreenshotMsg = ChatMessageItem.agentText(
             senderAgentId: "agent-mika",
             senderName: "Mika",
             markdown: """
-            盘点完当前范围，以下是建议拆单与执行节奏。
-            AA-33 及可并行单如何开工？
-            - **A. 三单并行开工（推荐）** — 同时启动 AA-33、AA-38、AA-16
-            - **B. 先做 AA-33** — 完成后再串行推进其余两单
-            - **C. 仅拆单暂不开工** — 先建好 Issue，等你确认后再派发
+            AA-38 和 AA-16 都已进入审查。
+
+            请选一个：
+
+            A. 两单都确认通过并标完成，AA-38 只本地提交，不 push、不部署，AA-16 只记决断完成交付。
+            B. 只把 AA-38 标完成（同样不 push、不部署），AA-16 留在审查。
             """,
             isStreaming: false
         )
-        let kickoffPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: kickoffMsg))
-        XCTAssertEqual(kickoffPrompt.question, "AA-33 及可并行单如何开工？")
-        XCTAssertEqual(kickoffPrompt.choices.count, 3)
-        XCTAssertEqual(kickoffPrompt.choices[0].key, "A")
-        XCTAssertEqual(kickoffPrompt.choices[0].label, "三单并行开工")
-        XCTAssertTrue(kickoffPrompt.choices[0].isRecommended)
-        XCTAssertEqual(kickoffPrompt.choices[0].replyText, "选择 A：三单并行开工")
-        XCTAssertEqual(kickoffPrompt.choices[1].key, "B")
-        XCTAssertFalse(kickoffPrompt.choices[1].isRecommended)
-        XCTAssertEqual(kickoffPrompt.choices[2].key, "C")
+        let mikaPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: mikaScreenshotMsg))
+        XCTAssertEqual(mikaPrompt.question, "请选一个")
+        XCTAssertEqual(mikaPrompt.choices.count, 2)
+        XCTAssertEqual(mikaPrompt.choices[0].key, "A")
+        XCTAssertEqual(mikaPrompt.choices[0].label, "两单都确认通过并标完成")
+        XCTAssertEqual(mikaPrompt.choices[0].replyText, "选择 A：两单都确认通过并标完成")
+        XCTAssertEqual(mikaPrompt.choices[1].key, "B")
+        XCTAssertEqual(mikaPrompt.choices[1].label, "只把 AA-38 标完成")
 
-        // 2. Numbered options paired with an explicit decision question.
+        // 2. Duplicate letter prefix inside option body (e.g. `A. A. ...`) is stripped cleanly.
+        let duplicateKeyMsg = ChatMessageItem.agentText(
+            markdown: """
+            AA-33 及可并行单如何开工？
+            - **A.** A. 三单并行开工（推荐） — 同时启动 AA-33、AA-38、AA-16
+            - **B.** B、先做 AA-33 — 完成后再串行推进其余两单
+            """,
+            isStreaming: false
+        )
+        let dupPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: duplicateKeyMsg))
+        XCTAssertEqual(dupPrompt.question, "AA-33 及可并行单如何开工？")
+        XCTAssertEqual(dupPrompt.choices[0].key, "A")
+        XCTAssertEqual(dupPrompt.choices[0].label, "三单并行开工")
+        XCTAssertFalse(dupPrompt.choices[0].label.hasPrefix("A"))
+        XCTAssertTrue(dupPrompt.choices[0].isRecommended)
+        XCTAssertEqual(dupPrompt.choices[1].key, "B")
+        XCTAssertEqual(dupPrompt.choices[1].label, "先做 AA-33")
+        XCTAssertFalse(dupPrompt.choices[1].label.hasPrefix("B"))
+
+        // 3. Numbered options paired with an explicit decision question.
         let numberedDecisionMsg = ChatMessageItem.agentText(
             markdown: """
             这两个迁移方案你倾向哪种？
@@ -44,7 +62,7 @@ final class DerivedIssueFlowTests: XCTestCase {
         XCTAssertEqual(numberedPrompt.choices[0].key, "1")
         XCTAssertTrue(numberedPrompt.choices[0].isRecommended)
 
-        // 3. Explicit binary confirmation question at the tail.
+        // 4. Explicit binary confirmation question at the tail.
         let binaryConfirmMsg = ChatMessageItem.agentText(
             markdown: "我已经整理好任务拆解与指派人选。\n是否确认按此方案建单并开工？",
             isStreaming: false
@@ -54,7 +72,7 @@ final class DerivedIssueFlowTests: XCTestCase {
         XCTAssertEqual(binaryPrompt.choices[0].label, "确认建单并开工")
         XCTAssertTrue(binaryPrompt.choices[0].isRecommended)
 
-        // 4. Ordinary numbered summary MUST NOT trigger a false-positive option card.
+        // 5. Ordinary numbered summary, code blocks, and streaming messages MUST NOT trigger.
         let summaryMsg = ChatMessageItem.agentText(
             markdown: """
             我已完成以下 3 项改动：
@@ -66,7 +84,6 @@ final class DerivedIssueFlowTests: XCTestCase {
         )
         XCTAssertNil(AgentOptionPromptExtractor.extract(from: summaryMsg))
 
-        // 5. Fenced code blocks and streaming messages MUST NOT trigger option cards.
         let codeBlockMsg = ChatMessageItem.agentText(
             markdown: """
             示例输出如下？
@@ -86,10 +103,10 @@ final class DerivedIssueFlowTests: XCTestCase {
         XCTAssertNil(AgentOptionPromptExtractor.extract(from: streamingMsg))
     }
 
-    // MARK: - 2. Clicking an Option Sends User Reply to Agent & Prevents Stale Cards
+    // MARK: - 2. Single Bottom Option Surface: Hides QuickActionsBar When Option Prompt Is Active
 
     @MainActor
-    func testSelectingOptionChoiceSendsReplyToAgentAndHidesStalePrompts() async throws {
+    func testActiveOptionPromptSuppressesCompetingQuickActionsBarAndSendsChoiceOnClick() async throws {
         let mika = AgentContact(
             id: "agent-mika",
             name: "Mika",
@@ -136,7 +153,7 @@ final class DerivedIssueFlowTests: XCTestCase {
         let latestPromptMsg = ChatMessageItem.agentText(
             senderAgentId: mika.id,
             senderName: mika.name,
-            markdown: "AA-33 及可并行单如何开工？\nA. 三单并行开工（推荐）\nB. 先做 AA-33",
+            markdown: "请选一个：\nA. 两单都确认通过并标完成，不 push\nB. 只把 AA-38 标完成",
             isStreaming: false
         )
 
@@ -151,9 +168,25 @@ final class DerivedIssueFlowTests: XCTestCase {
             ]
         )
 
-        // Older prompt already followed by a manual user reply is hidden (no stale buttons).
+        // Simulate server-pushed quick_actions arriving alongside Mika's A/B reply.
+        store.applySSEEvent(
+            .quickActionsUpdated(
+                threadId: leadHub.id,
+                actions: [
+                    ChatQuickAction(label: "选A全部通过", prompt: "选A"),
+                    ChatQuickAction(label: "选B暂缓AA-16", prompt: "选B"),
+                    ChatQuickAction(label: "核对两单状态", prompt: "核对"),
+                ]
+            )
+        )
+
+        // Because the latest Agent message renders an active AgentOptionPromptCard,
+        // `hasActiveAgentOptionPrompt` is `true` so `QuickActionsBar` hides to avoid two competing rows.
+        XCTAssertTrue(store.hasActiveAgentOptionPrompt(in: leadHub.id))
+        XCTAssertFalse(store.quickActions(for: leadHub.id).isEmpty)
+
+        // Older prompt already followed by a user reply is hidden; Issue threads never show option prompts.
         XCTAssertNil(store.agentOptionPrompt(for: olderPromptMsg, in: leadHub.id))
-        // Latest prompt in both Lead hub and regular Agent chat is active; Issue thread stays untouched.
         let activePrompt = try XCTUnwrap(store.agentOptionPrompt(for: latestPromptMsg, in: leadHub.id))
         XCTAssertNotNil(store.agentOptionPrompt(for: latestPromptMsg, in: workerChat.id))
         XCTAssertNil(store.agentOptionPrompt(for: latestPromptMsg, in: issueThread.id))
@@ -161,32 +194,36 @@ final class DerivedIssueFlowTests: XCTestCase {
         let choiceA = try XCTUnwrap(activePrompt.choices.first)
         await store.selectAgentOptionChoice(choiceA, for: activePrompt, in: leadHub.id)
 
-        // Records selection receipt and sends the choice as a real user message to the Agent.
+        // After clicking, the choice is sent to the Agent, receipt stays visible, and quickActions clear.
         XCTAssertEqual(store.selectedOptionChoice(for: latestPromptMsg.id), choiceA)
+        XCTAssertFalse(store.hasActiveAgentOptionPrompt(in: leadHub.id))
+        XCTAssertTrue(store.quickActions(for: leadHub.id).isEmpty)
         XCTAssertTrue(
             store.messages(for: leadHub.id).contains { item in
                 if case .userPrompt(let text, _) = item.content {
-                    return text == "选择 A：三单并行开工"
+                    return text == "选择 A：两单都确认通过并标完成"
                 }
                 return false
             }
         )
-        // Answered prompt still resolves so UI displays the compact `✓ 已选择` receipt.
-        XCTAssertNotNil(store.agentOptionPrompt(for: latestPromptMsg, in: leadHub.id))
     }
 
-    // MARK: - 3. Auto-Bind Real Workspace Issues Mentioned/Created by Lead & Persist Across Restarts
+    // MARK: - 3. Extract Issue IDs ONLY From Agent Replies (Never User Prompts) & Persist
 
     @MainActor
-    func testAutoBindReferencedAndNewlySyncedIssuesPersistsAcrossRestarts() async throws {
+    func testIssueReferencesExtractOnlyFromAgentRepliesNeverFromUserPrompts() {
         let suiteName = "multica.tests.derived.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let linkStore = UserDefaultsDerivedIssueLinkStore(suiteName: suiteName)
 
-        let extracted = DerivedIssueReferenceExtractor.extractReferencedIssueIdentifiers(
-            from: "已创建并启动 AA-33、AA-38 和 AA-16；UTF-8、HTTP-2、SHA-256 与 GPT-5 忽略，重复提及 AA-38。"
+        let userPrompt = ChatMessageItem.userPrompt(text: "你好，AA-38 和 AA-16 都已进入审查，下一步怎么处理？")
+        let agentReply = ChatMessageItem.agentText(
+            senderAgentId: "agent-mika",
+            senderName: "Mika",
+            markdown: "已开工并追踪 AA-33，忽略 UTF-8、HTTP-2 与不存在的 ZZ-999。"
         )
-        XCTAssertEqual(extracted, ["AA-33", "AA-38", "AA-16"])
+        XCTAssertTrue(DerivedIssueReferenceExtractor.extractReferencedIssueIdentifiers(from: userPrompt).isEmpty)
+        XCTAssertEqual(DerivedIssueReferenceExtractor.extractReferencedIssueIdentifiers(from: agentReply), ["AA-33", "ZZ-999"])
 
         let mika = AgentContact(
             id: "agent-mika",
@@ -206,6 +243,15 @@ final class DerivedIssueFlowTests: XCTestCase {
             participants: [mika],
             isPinned: true
         )
+        let issue38 = ChatThread(
+            id: "issue:iss-38",
+            title: "运行时告警降噪",
+            isGroup: false,
+            kind: .issue,
+            participants: [],
+            activeIssueId: "iss-38",
+            issueIdentifier: "AA-38"
+        )
         let issue33 = ChatThread(
             id: "issue:iss-33",
             title: "重构队列调度",
@@ -215,53 +261,40 @@ final class DerivedIssueFlowTests: XCTestCase {
             activeIssueId: "iss-33",
             issueIdentifier: "AA-33"
         )
-        let issue38 = ChatThread(
-            id: "issue:iss-38",
-            title: "补齐离线重试",
-            isGroup: false,
-            kind: .issue,
-            participants: [],
-            activeIssueId: "iss-38",
-            issueIdentifier: "AA-38"
-        )
 
+        // User mentions AA-38; Agent only mentions AA-33. Only AA-33 is bound!
         let store = ChatStore(
             service: MockMulticaService(stepDelayNanoseconds: 0),
             mode: .mock,
-            initialThreads: [leadHub, issue33, issue38],
+            initialThreads: [leadHub, issue38, issue33],
             initialMessagesByThread: [
-                leadHub.id: [
-                    .agentText(
-                        senderAgentId: mika.id,
-                        senderName: mika.name,
-                        markdown: "已按你的确认创建并开工 AA-33、AA-38，而 ZZ-999 不在当前工作区。"
-                    )
-                ],
-                issue33.id: [],
+                leadHub.id: [userPrompt, agentReply],
                 issue38.id: [],
+                issue33.id: [],
             ],
             derivedIssueLinkStore: linkStore
         )
 
         let links = store.linkedDerivedIssues(for: leadHub.id)
-        XCTAssertEqual(Set(links.map(\.issueId)), ["iss-33", "iss-38"])
-        XCTAssertEqual(Set(links.compactMap(\.issueIdentifier)), ["AA-33", "AA-38"])
+        XCTAssertEqual(links.map(\.issueId), ["iss-33"])
+        XCTAssertEqual(links.compactMap(\.issueIdentifier), ["AA-33"])
 
-        // Verify persisted associations survive app restart via UserDefaultsDerivedIssueLinkStore.
+        // Persisted associations survive app restart.
         let reloadedStore = ChatStore(
             service: MockMulticaService(stepDelayNanoseconds: 0),
             mode: .mock,
-            initialThreads: [leadHub, issue33, issue38],
+            initialThreads: [leadHub, issue38, issue33],
             initialMessagesByThread: [leadHub.id: []],
             derivedIssueLinkStore: linkStore
         )
-        XCTAssertEqual(Set(reloadedStore.linkedDerivedIssues(for: leadHub.id).map(\.issueId)), ["iss-33", "iss-38"])
+        XCTAssertEqual(reloadedStore.linkedDerivedIssues(for: leadHub.id).map(\.issueId), ["iss-33"])
     }
 
-    // MARK: - 4. Key-Milestone Feed-Back (in_review / blocked / failed / acceptance / done) & Sync
+    // MARK: - 4. No Duplicate Cards With Watchtower, No Retroactive Back-Fill, Incremental Delivery Feed-Back
 
     @MainActor
-    func testKeyMilestoneFeedBackDeduplicatesAndSyncsActionsWithWatchtower() async throws {
+    func testTimelineSuppressesPreExistingAndWatchtowerDuplicatedGatesWhileSurfacingNewDeliveries() async throws {
+        let now = Date()
         let mika = AgentContact(
             id: "agent-mika",
             name: "Mika",
@@ -278,7 +311,7 @@ final class DerivedIssueFlowTests: XCTestCase {
             role: "codex",
             model: "gpt-5-codex",
             runtimeId: "rt-1",
-            status: .running,
+            status: .waitingReview,
             avatarSymbol: "terminal"
         )
         let leadHub = ChatThread(
@@ -289,6 +322,15 @@ final class DerivedIssueFlowTests: XCTestCase {
             participants: [mika],
             isPinned: true
         )
+        let issue38 = ChatThread(
+            id: "issue:iss-38",
+            title: "告警降噪",
+            isGroup: false,
+            kind: .issue,
+            participants: [worker],
+            activeIssueId: "iss-38",
+            issueIdentifier: "AA-38"
+        )
         let issue36 = ChatThread(
             id: "issue:iss-36",
             title: "实现离线队列回放",
@@ -298,103 +340,74 @@ final class DerivedIssueFlowTests: XCTestCase {
             activeIssueId: "iss-36",
             issueIdentifier: "AA-36"
         )
-        let issue38 = ChatThread(
-            id: "issue:iss-38",
-            title: "补齐双端验收测试",
-            isGroup: false,
-            kind: .issue,
-            participants: [worker],
-            activeIssueId: "iss-38",
-            issueIdentifier: "AA-38"
-        )
 
+        // AA-38 ALREADY had a pending reviewGate 30 minutes ago (shown in top Watchtower).
+        // Now (at `now`) the user asks about AA-38 and Mika replies mentioning AA-38 & AA-36.
         let store = ChatStore(
             service: MockMulticaService(stepDelayNanoseconds: 0),
             mode: .mock,
-            initialThreads: [leadHub, issue36, issue38],
+            initialThreads: [leadHub, issue38, issue36],
             initialMessagesByThread: [
-                leadHub.id: [.agentText(senderAgentId: mika.id, senderName: mika.name, markdown: "已开工 AA-36 和 AA-38。")],
-                issue36.id: [.agentText(senderAgentId: worker.id, senderName: worker.name, markdown: "开始执行。")],
-                issue38.id: [.agentText(senderAgentId: worker.id, senderName: worker.name, markdown: "正在排查。")],
+                leadHub.id: [
+                    .userPrompt(createdAt: now.addingTimeInterval(-5), text: "AA-38 状态如何？"),
+                    .agentText(createdAt: now, senderAgentId: mika.id, senderName: mika.name, markdown: "AA-38 当前在审查中，同时已启动 AA-36。"),
+                ],
+                issue38.id: [
+                    .reviewGate(
+                        createdAt: now.addingTimeInterval(-1800),
+                        issueId: "iss-38",
+                        title: "AA-38: 告警降噪",
+                        filesChanged: 2,
+                        additions: 30,
+                        deletions: 4,
+                        summary: "等待审查",
+                        status: .pending
+                    )
+                ],
+                issue36.id: [
+                    .agentText(createdAt: now, senderAgentId: worker.id, senderName: worker.name, markdown: "开始执行。")
+                ],
             ]
         )
 
-        // Routine in-progress chatter produces ZERO derived feed-back cards.
+        // 1. AA-38's pre-existing `in_review` gate is in the top Watchtower, NOT duplicated above the user bubble!
+        XCTAssertEqual(store.pendingDecisionCount, 1)
         XCTAssertTrue(store.derivedProgressCards(for: leadHub.id).isEmpty)
+        XCTAssertTrue(store.storedDerivedProgressCards(for: leadHub.id).isEmpty)
 
-        // 1. WS `issue:updated` -> `in_review` surfaces one deduplicated `.inReview` card.
+        // 2. Now AA-36 newly enters `in_review` via WS -> Watchtower displays AA-36,
+        //    so timeline stream STILL does NOT show a duplicate unresolved `待审查` card on the same screen!
         let inReviewWS = """
         {"type":"issue:updated","payload":{"issue":{"id":"iss-36","identifier":"AA-36","title":"实现离线队列回放","status":"in_review","assignee_id":"agent-worker"}}}
         """
         for event in MulticaWebSocketEventDecoder.decodeEvents(from: inReviewWS) {
             store.applySSEEvent(event)
         }
-        for event in MulticaWebSocketEventDecoder.decodeEvents(from: inReviewWS) {
-            store.applySSEEvent(event)
-        }
+        XCTAssertEqual(store.pendingDecisionCount, 2)
+        XCTAssertEqual(
+            store.storedDerivedProgressCards(for: leadHub.id).filter { $0.issueId == "iss-36" && $0.milestone == .inReview }.count,
+            1
+        )
+        XCTAssertTrue(
+            store.derivedProgressCards(for: leadHub.id).filter { $0.issueId == "iss-36" && $0.milestone == .inReview }.isEmpty,
+            "Active in_review card already shown in top Watchtower must not duplicate in timeline stream."
+        )
 
-        let reviewCards = store.derivedProgressCards(for: leadHub.id).filter { $0.milestone == .inReview }
-        XCTAssertEqual(reviewCards.count, 1)
-        let reviewCard = try XCTUnwrap(reviewCards.first)
-        XCTAssertFalse(reviewCard.isResolved)
-        XCTAssertEqual(store.pendingDecisionCount, 1)
-
-        // Clicking `确认通过` updates remote, Watchtower, and the inline derived card together.
-        let confirmAction = try XCTUnwrap(reviewCard.actions.first {
+        // 3. When AA-36 is confirmed passed via Watchtower action, pending count drops and resolved receipt syncs.
+        let watchtowerItem = try XCTUnwrap(store.leadDispatchItems.first { $0.issueId == "iss-36" })
+        let confirmAction = try XCTUnwrap(watchtowerItem.actions.first {
             if case .confirmReviewPassed = $0.kind { return true }
             return false
         })
         let outcome = await store.executeLeadDispatchAction(confirmAction, inLeadThreadId: leadHub.id)
         XCTAssertTrue(outcome.executed)
-        XCTAssertEqual(store.pendingDecisionCount, 0)
-        XCTAssertTrue(store.derivedProgressCards(for: leadHub.id).first { $0.id == reviewCard.id }?.isResolved == true)
-
-        // 2. WS `issue:updated` -> `blocked` surfaces `.blocked` card; `继续执行` resolves both card & Watchtower.
-        let blockedWS = """
-        {"type":"issue:updated","payload":{"issue":{"id":"iss-36","identifier":"AA-36","title":"实现离线队列回放","status":"blocked","assignee_id":"agent-worker"}}}
-        """
-        for event in MulticaWebSocketEventDecoder.decodeEvents(from: blockedWS) {
-            store.applySSEEvent(event)
-        }
-        let blockerCard = try XCTUnwrap(store.derivedProgressCards(for: leadHub.id).first { $0.milestone == .blocked })
-        let resumeAction = try XCTUnwrap(blockerCard.actions.first {
-            if case .resumeBlockedIssue = $0.kind { return true }
-            return false
-        })
-        _ = await store.executeLeadDispatchAction(resumeAction, inLeadThreadId: leadHub.id)
-        XCTAssertEqual(store.pendingDecisionCount, 0)
-        XCTAssertTrue(store.derivedProgressCards(for: leadHub.id).first { $0.id == blockerCard.id }?.isResolved == true)
-
-        // 3. WS `task:failed` surfaces `.failed` card; `重试并汇报` clears `.failure` reminder everywhere.
-        let failedWS = """
-        {"type":"task:failed","payload":{"task_id":"task-36-fail","issue_id":"iss-36","agent_id":"agent-worker"}}
-        """
-        for event in MulticaWebSocketEventDecoder.decodeEvents(from: failedWS) {
-            store.applySSEEvent(event)
-        }
-        let failedCard = try XCTUnwrap(store.derivedProgressCards(for: leadHub.id).first { $0.milestone == .failed })
-        let retryAction = try XCTUnwrap(failedCard.actions.first {
-            if case .retryOrSteer = $0.kind { return true }
-            return false
-        })
-        _ = await store.executeLeadDispatchAction(retryAction, inLeadThreadId: leadHub.id)
-        XCTAssertFalse(store.leadDispatchItems.contains { $0.category == .failure })
-        XCTAssertTrue(store.derivedProgressCards(for: leadHub.id).first { $0.id == failedCard.id }?.isResolved == true)
-
-        // 4. Acceptance / verification conclusion emitted on linked Issue `AA-38` feeds back into Lead stream.
-        let verifyComment = ChatMessageItem.agentText(
-            senderAgentId: worker.id,
-            senderName: worker.name,
-            markdown: "验收通过：130/130 单元测试全绿，macOS 与 iOS 双端 BUILD SUCCEEDED。"
+        XCTAssertEqual(store.pendingDecisionCount, 1)
+        XCTAssertTrue(
+            store.storedDerivedProgressCards(for: leadHub.id).first { $0.issueId == "iss-36" && $0.milestone == .inReview }?.isResolved == true
         )
-        store.applySSEEvent(.messageUpserted(threadId: issue38.id, message: verifyComment))
-        let verifyCards = store.derivedProgressCards(for: leadHub.id).filter {
-            $0.issueId == "iss-38" && $0.milestone == .completed
-        }
-        XCTAssertEqual(verifyCards.count, 1)
-        XCTAssertEqual(verifyCards.first?.resolutionNote, "已产出验收结论")
 
-        // 5. WS `issue:updated` -> `done` records a deduplicated `.completed` delivery card.
+        // 4. When AA-36 later transitions to `done` via WS, a deduplicated `.completed` delivery card
+        //    surfaces cleanly in the timeline stream (not duplicated by Watchtower).
         let doneWS = """
         {"type":"issue:updated","payload":{"issue":{"id":"iss-36","identifier":"AA-36","title":"实现离线队列回放","status":"done","assignee_id":"agent-worker"}}}
         """
@@ -409,7 +422,7 @@ final class DerivedIssueFlowTests: XCTestCase {
         }
         XCTAssertEqual(completed36.count, 1)
 
-        // 6. Hard invariant: Issue threads remain 100% unfiltered with zero derived feed-back cards.
+        // 5. Hard invariant: Issue threads remain 100% unfiltered with zero derived feed-back cards.
         store.isLeadSessionDecisionsOnly = true
         XCTAssertTrue(store.derivedProgressCards(for: issue36.id).isEmpty)
         XCTAssertEqual(

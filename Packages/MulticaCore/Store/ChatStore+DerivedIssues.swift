@@ -34,6 +34,24 @@ public extension ChatStore {
         selectedOptionChoiceByMessageId[messageId]
     }
 
+    /// Returns `true` when the latest completed Agent reply in `threadId` currently displays
+    /// an active (unanswered) `AgentOptionPromptCard`, so generic composer quick-action pills
+    /// can hide to prevent two competing option bars from appearing simultaneously.
+    func hasActiveAgentOptionPrompt(in threadId: String) -> Bool {
+        guard !isIssueThread(threadId) else { return false }
+        let threadMessages = messages(for: threadId)
+        for item in threadMessages.reversed() {
+            if case .userPrompt = item.content {
+                return false
+            }
+            if case .agentText(_, false) = item.content {
+                guard selectedOptionChoiceByMessageId[item.id] == nil else { return false }
+                return agentOptionPrompt(for: item, in: threadId) != nil
+            }
+        }
+        return false
+    }
+
     /// Sends the user's selected option directly as a reply to the Agent so the Agent itself
     /// executes Issue creation, assignment, or parallel kickoff using Multica's native tools.
     func selectAgentOptionChoice(
@@ -57,9 +75,22 @@ public extension ChatStore {
     }
 
     /// Progress feed-back cards displayed inside the 「主调度」 stream (always empty for Issue threads).
+    ///
+    /// Automatically suppresses unresolved `in_review` / `blocked` / `failed` timeline cards whose
+    /// exact state is already shown in the top `主调度决策台`, preventing on-screen duplication.
     func derivedProgressCards(for threadId: String) -> [DerivedIssueProgressCard] {
         guard isLeadThread(threadId) else { return [] }
-        let cards = derivedProgressCardsByThread[threadId] ?? []
+        let activeWatchtowerKeys = activeWatchtowerMilestoneKeys()
+        let cards = (derivedProgressCardsByThread[threadId] ?? []).filter { card in
+            if !card.isResolved,
+               card.milestone == .inReview || card.milestone == .blocked || card.milestone == .failed {
+                let key = "\(card.issueId)::\(card.milestone.rawValue)"
+                if activeWatchtowerKeys.contains(key) {
+                    return false
+                }
+            }
+            return true
+        }
         if isLeadSessionDecisionsOnly || selectedLeadSignalCategory != nil {
             return cards.filter { card in
                 if isLeadSessionDecisionsOnly {
@@ -72,6 +103,30 @@ public extension ChatStore {
             }
         }
         return cards
+    }
+
+    /// Raw (non-watchtower-suppressed) derived milestone cards stored for `threadId`.
+    func storedDerivedProgressCards(for threadId: String) -> [DerivedIssueProgressCard] {
+        guard isLeadThread(threadId) else { return [] }
+        return derivedProgressCardsByThread[threadId] ?? []
+    }
+
+    private func activeWatchtowerMilestoneKeys() -> Set<String> {
+        var keys = Set<String>()
+        for item in leadDispatchItems {
+            let cleanIssueId = ChatThread.extractResourceId(from: item.issueId ?? item.sourceThreadId)
+            switch item.category {
+            case .reviewApproval:
+                keys.insert("\(cleanIssueId)::\(DerivedIssueMilestone.inReview.rawValue)")
+            case .blocked, .approvalRequest:
+                keys.insert("\(cleanIssueId)::\(DerivedIssueMilestone.blocked.rawValue)")
+            case .failure:
+                keys.insert("\(cleanIssueId)::\(DerivedIssueMilestone.failed.rawValue)")
+            case .verification, .milestone, .general:
+                break
+            }
+        }
+        return keys
     }
 
     func bindDerivedIssue(_ link: DerivedIssueLink) {
@@ -114,8 +169,9 @@ public extension ChatStore {
         var newlyBoundIssueThreadIds: [String] = []
         let threadMessages = messages(for: threadId)
         for item in threadMessages {
-            guard case .agentText(let markdown, false) = item.content else { continue }
-            let refs = DerivedIssueReferenceExtractor.extractReferencedIssueIdentifiers(from: markdown)
+            // Strictly extract only from completed Agent replies, never from user prompts.
+            let refs = DerivedIssueReferenceExtractor.extractReferencedIssueIdentifiers(from: item)
+            guard !refs.isEmpty else { continue }
             for ref in refs {
                 guard let matchedThread = issueByIdentifier[ref.uppercased()] else { continue }
                 let issueId = matchedThread.activeIssueId ?? ChatThread.extractResourceId(from: matchedThread.id)
@@ -211,6 +267,9 @@ public extension ChatStore {
                     : "\(MessageSignalClassifier.compactSnippet(cleanSummary, fallback: "已进入待审查"))\(statsText)"
 
                 for link in matchingLinks {
+                    // Only record incremental transitions occurring at/after this thread linked the Issue
+                    // (never retroactively back-fill pre-existing review gates above the user's message).
+                    guard msg.createdAt >= link.createdAt else { continue }
                     let actions: [LeadDispatchAction] = [
                         LeadDispatchAction(
                             id: "confirm:\(msg.id.uuidString)",
@@ -308,6 +367,7 @@ public extension ChatStore {
                 }) ?? (isAppRequest ? "Approve" : "直接继续执行 (In Progress)")
 
                 for link in matchingLinks {
+                    guard msg.createdAt >= link.createdAt else { continue }
                     let actions: [LeadDispatchAction] = [
                         LeadDispatchAction(
                             id: "resume:\(msg.id.uuidString)",
@@ -368,6 +428,7 @@ public extension ChatStore {
                     hasActiveDecisionCard = true
                 }
                 for link in matchingLinks {
+                    guard latestRun.createdAt >= link.createdAt else { continue }
                     let retryPrompt = "请基于最近一次失败日志分析根因并重试修复，完成后汇报验证结果。"
                     let actions: [LeadDispatchAction] = alreadyAcked
                         ? [jumpAction(forIssueThreadId: issueThreadId)]
@@ -518,6 +579,7 @@ public extension ChatStore {
         })
 
         for link in matchingLinks {
+            guard createdAt >= link.createdAt else { continue }
             upsertDerivedProgressCard(
                 DerivedIssueProgressCard(
                     id: DerivedIssueProgressCard.dedupeId(

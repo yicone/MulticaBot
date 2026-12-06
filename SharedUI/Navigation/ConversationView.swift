@@ -143,7 +143,8 @@ struct ConversationView: View {
             }
 
             let quickActions = chatStore.quickActions(for: thread.id)
-            if !quickActions.isEmpty && pendingChangeRequest == nil {
+            let hasActiveOptionPrompt = chatStore.hasActiveAgentOptionPrompt(in: thread.id)
+            if !quickActions.isEmpty && pendingChangeRequest == nil && !hasActiveOptionPrompt {
                 QuickActionsBar(actions: quickActions) { action in
                     Task {
                         await chatStore.sendPrompt(action.prompt, in: thread.id)
