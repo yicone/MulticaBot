@@ -322,6 +322,9 @@ public extension ChatStore {
 
         case .retryOrSteer(let threadId, let prompt):
             await sendPrompt(prompt, in: threadId)
+            if lastErrorMessage == nil {
+                acknowledgeDerivedFailures(forIssueThreadId: threadId)
+            }
             return LeadDispatchActionOutcome(
                 executed: lastErrorMessage == nil,
                 statusNotice: lastErrorMessage == nil ? "已发送重试/排查指令" : nil

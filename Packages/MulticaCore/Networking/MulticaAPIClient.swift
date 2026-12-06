@@ -136,9 +136,15 @@ public protocol MulticaServiceProtocol: Sendable {
     func fetchPullRequests(forIssueId issueId: String) async throws -> [MulticaPullRequest]
     /// PR summary + optional GitHub unified diff (`pr_plus_github_diff` strategy).
     func fetchIssueDiff(forIssueId issueId: String, in threadId: String) async throws -> IssueDiffResult
+    /// Creates a new Issue (`POST /api/issues`) after explicit user confirmation.
+    func createIssue(_ input: CreateIssueInput) async throws -> CreatedIssueResult
 }
 
 public extension MulticaServiceProtocol {
+    func createIssue(_ input: CreateIssueInput) async throws -> CreatedIssueResult {
+        _ = input
+        throw MulticaAPIError.notImplemented
+    }
     func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String {
         _ = (issueId, threadId)
         throw MulticaAPIError.notImplemented
@@ -1192,6 +1198,14 @@ private struct IssueStatusUpdateBody: Encodable, Sendable {
     let status: String
 }
 
+private struct IssueCreatePostBody: Encodable, Sendable {
+    let title: String
+    let description: String?
+    let status: String
+    let assigneeType: String?
+    let assigneeId: String?
+}
+
 private struct WireErrorPayload: Decodable, Sendable {
     struct NestedError: Decodable, Sendable {
         let code: String?
@@ -1233,6 +1247,7 @@ private struct GenericEnvelope<T: Decodable>: Decodable {
     let runtimes: T?
     let threads: T?
     let issues: T?
+    let issue: T?
     let messages: T?
     let workspaces: T?
     let statuses: T?
@@ -1245,6 +1260,7 @@ private struct GenericEnvelope<T: Decodable>: Decodable {
         if let v = runtimes { return v }
         if let v = threads { return v }
         if let v = issues { return v }
+        if let v = issue { return v }
         if let v = messages { return v }
         if let v = workspaces { return v }
         if let v = statuses { return v }
@@ -2047,6 +2063,41 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             runId: steerTaskIds?.first,
             issueId: issueId,
             agentId: nil
+        )
+    }
+
+    // MARK: - Issue Creation (`POST /api/issues`)
+
+    public func createIssue(_ input: CreateIssueInput) async throws -> CreatedIssueResult {
+        let trimmedTitle = input.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else {
+            throw MulticaAPIError.httpError(statusCode: 400, code: "invalid_title", message: "Issue 标题不能为空。")
+        }
+        let cleanDescription = nonEmpty(input.description)
+        let cleanAssigneeId = AgentContact.normalizedAgentId(input.assigneeAgentId)
+        let statusSlug = nonEmpty(input.status) ?? "todo"
+
+        let request = try await buildRequest(
+            method: "POST",
+            relativePath: "issues",
+            body: IssueCreatePostBody(
+                title: trimmedTitle,
+                description: cleanDescription,
+                status: statusSlug,
+                assigneeType: cleanAssigneeId != nil ? "agent" : nil,
+                assigneeId: cleanAssigneeId
+            )
+        )
+        let data = try await execute(request)
+        let dto = try decodeObject(WireIssueDTO.self, from: data)
+        return CreatedIssueResult(
+            issueId: dto.id,
+            identifier: nonEmpty(dto.identifier),
+            title: nonEmpty(dto.title) ?? trimmedTitle,
+            description: dto.description ?? cleanDescription ?? "",
+            status: nonEmpty(dto.status) ?? statusSlug,
+            assigneeAgentId: AgentContact.normalizedAgentId(dto.assigneeId) ?? cleanAssigneeId,
+            createdAt: dto.createdAt ?? Date()
         )
     }
 

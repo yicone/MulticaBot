@@ -40,7 +40,7 @@ public final class ChatStore {
     public private(set) var isLoadingThreads: Bool = false
     public private(set) var isSwitchingWorkspace: Bool = false
     public private(set) var loadingMessageThreadIds: Set<String> = []
-    public private(set) var lastErrorMessage: String?
+    public internal(set) var lastErrorMessage: String?
     /// Parsed review diffs keyed by issue id, loaded on demand by `loadDiff`.
     public private(set) var diffStateByIssue: [String: DiffLoadState] = [:]
     /// Linked pull requests keyed by issue id (`GET /api/issues/{id}/pull-requests`).
@@ -60,6 +60,18 @@ public final class ChatStore {
     public var selectedLeadSignalCategory: MessageSignalCategory? = nil
     /// Locally acknowledged Lead Dispatch advisory IDs (for semantic/failure alerts without backend gates).
     public private(set) var acknowledgedLeadItemIds: Set<String> = []
+    /// Persistent `Thread <-> Derived Issue` associations keyed by source thread ID.
+    public internal(set) var derivedIssueLinksByThread: [String: [DerivedIssueLink]] = [:]
+    /// Key-milestone feed-back cards rendered inline inside the 「主调度」 stream, keyed by source thread ID.
+    public internal(set) var derivedProgressCardsByThread: [String: [DerivedIssueProgressCard]] = [:]
+    /// Active manually opened "从当前讨论建单" draft editor per thread.
+    public internal(set) var activeManualIssueDraftByThread: [String: ChatIssueDraft] = [:]
+    /// Auto-extracted suggestion draft IDs explicitly dismissed by the user.
+    public internal(set) var dismissedIssueDraftIds: Set<String> = []
+    /// Draft IDs currently submitting `POST /api/issues`.
+    public internal(set) var creatingIssueDraftIds: Set<String> = []
+    /// Created Issue results keyed by draft ID.
+    public internal(set) var createdIssueByDraftId: [String: CreatedIssueResult] = [:]
 
     public var onAgentStatusChanged: (@MainActor (String, AgentStatus) -> Void)?
     public var onSSEEvent: (@MainActor (MulticaSSEEvent) -> Void)?
@@ -67,6 +79,8 @@ public final class ChatStore {
 
     @ObservationIgnored
     private var service: any MulticaServiceProtocol
+    @ObservationIgnored
+    internal let derivedIssueLinkStore: any DerivedIssueLinkStoring
     @ObservationIgnored
     private var activeStreamCountByThread: [String: Int] = [:]
     @ObservationIgnored
@@ -86,13 +100,19 @@ public final class ChatStore {
         service: any MulticaServiceProtocol = MockMulticaService(),
         mode: MulticaDataSourceMode? = nil,
         initialThreads: [ChatThread] = [],
-        initialMessagesByThread: [String: [ChatMessageItem]] = [:]
+        initialMessagesByThread: [String: [ChatMessageItem]] = [:],
+        derivedIssueLinkStore: any DerivedIssueLinkStoring = InMemoryDerivedIssueLinkStore()
     ) {
         self.service = service
+        self.derivedIssueLinkStore = derivedIssueLinkStore
         self.mode = mode ?? (service is MockMulticaService ? .mock : .live)
         self.threads = initialThreads
         self.messagesByThread = initialMessagesByThread
         self.selectedThreadId = initialThreads.first?.id
+        self.derivedIssueLinksByThread = derivedIssueLinkStore.loadLinks()
+        if !initialThreads.isEmpty {
+            self.syncAllDerivedIssues()
+        }
     }
 
     public var selectedThread: ChatThread? {
@@ -123,6 +143,11 @@ public final class ChatStore {
         self.quickActionsByThread = [:]
         self.pendingChangeRequestByThread = [:]
         self.acknowledgedLeadItemIds = []
+        self.derivedProgressCardsByThread = [:]
+        self.activeManualIssueDraftByThread = [:]
+        self.dismissedIssueDraftIds = []
+        self.creatingIssueDraftIds = []
+        self.createdIssueByDraftId = [:]
         self.selectedLeadSignalCategory = nil
         self.designatedLeadHubThreadId = nil
         self.loadingMessageThreadIds = []
@@ -157,6 +182,11 @@ public final class ChatStore {
                 diffStateByIssue = [:]
                 pullRequestsByIssue = [:]
                 acknowledgedLeadItemIds = []
+                derivedProgressCardsByThread = [:]
+                activeManualIssueDraftByThread = [:]
+                dismissedIssueDraftIds = []
+                creatingIssueDraftIds = []
+                createdIssueByDraftId = [:]
                 selectedLeadSignalCategory = nil
                 designatedLeadHubThreadId = nil
             }
@@ -211,7 +241,7 @@ public final class ChatStore {
         lastErrorMessage = nil
     }
 
-    private func recordErrorIfNeeded(_ error: Error) {
+    internal func recordErrorIfNeeded(_ error: Error) {
         guard !error.isCancellationError, !Task.isCancelled else { return }
         lastErrorMessage = error.localizedDescription
     }
@@ -376,6 +406,7 @@ public final class ChatStore {
                 activeStreamingThreadIds.remove(staleId)
                 pendingChangeRequestByThread.removeValue(forKey: staleId)
             }
+            syncAllDerivedIssues()
         } catch {
             if generation == loadGeneration {
                 recordErrorIfNeeded(error)
@@ -584,6 +615,7 @@ public final class ChatStore {
 
         do {
             try await service.confirmReviewPassed(for: issueId, in: threadId, comment: comment)
+            syncDerivedProgressCards(forIssueThreadId: threadId)
         } catch {
             var reverted = messagesByThread[threadId] ?? []
             if let revertIndex = reverted.firstIndex(where: { $0.id == messageId }) {
@@ -719,6 +751,7 @@ public final class ChatStore {
 
         do {
             try await service.answerBlocker(option: option, for: issueId, in: threadId)
+            syncDerivedProgressCards(forIssueThreadId: threadId)
         } catch {
             var reverted = messagesByThread[threadId] ?? []
             if let revertIndex = reverted.firstIndex(where: { $0.id == messageId }) {
@@ -758,6 +791,7 @@ public final class ChatStore {
 
         do {
             try await service.replyAndResumeBlocker(reply: trimmed, for: issueId, in: threadId)
+            syncDerivedProgressCards(forIssueThreadId: threadId)
             if mode == .mock {
                 appendMessage(ChatMessageItem.userPrompt(text: trimmed), to: threadId)
             }
@@ -921,6 +955,9 @@ public final class ChatStore {
                 if wasNew && !replacedEphemeral {
                     incrementUnreadIfUnselected(threadId)
                 }
+                if isLeadThread(threadId) {
+                    scanAndBindReferencedIssues(in: threadId)
+                }
 
             case .userPrompt(let incomingText, _):
                 pruneCompletedEphemeralStreamIds(in: threadId)
@@ -940,12 +977,18 @@ public final class ChatStore {
                 if wasNew {
                     incrementUnreadIfUnselected(threadId)
                 }
+                if isIssueThread(threadId) {
+                    syncDerivedProgressCards(forIssueThreadId: threadId)
+                }
 
             case .liveRunStatus(let runId, _, _, _, true):
                 applyStreamUpdate(.upsertMessage(message), in: threadId)
                 finalizeStreamingMessages(in: threadId, completingRunId: runId)
                 if wasNew {
                     incrementUnreadIfUnselected(threadId)
+                }
+                if isIssueThread(threadId) {
+                    syncDerivedProgressCards(forIssueThreadId: threadId)
                 }
 
             case .liveRunStatus(_, _, _, _, false):
@@ -1015,6 +1058,9 @@ public final class ChatStore {
             trackEphemeralStreamMessageId(messageId, in: threadId)
             updateSSEStreamingFlag(threadId: threadId, messageId: messageId, isStreaming: isStreaming)
             touchThreadActivity(threadId)
+            if !isStreaming && isLeadThread(threadId) {
+                scanAndBindReferencedIssues(in: threadId)
+            }
 
         case .runStatusUpdated(
             let threadId,
@@ -1038,6 +1084,9 @@ public final class ChatStore {
                 logLine: logLine,
                 isCompleted: isCompleted
             )
+            if isCompleted && isIssueThread(threadId) {
+                syncDerivedProgressCards(forIssueThreadId: threadId)
+            }
 
         case .reviewGateOpened(
             let threadId,
@@ -1087,40 +1136,49 @@ public final class ChatStore {
             if let agentId = senderAgentId ?? threads.first(where: { $0.id == threadId })?.primaryAgent?.id {
                 updateParticipantStatus(agentId: agentId, status: status == .pending ? .waitingReview : .idle)
             }
+            if isIssueThread(threadId) {
+                syncDerivedProgressCards(forIssueThreadId: threadId)
+            }
 
         case .reviewGateUpdated(let threadId, let issueId, let status):
             finalizeStreamingMessages(in: threadId)
-            guard var list = messagesByThread[threadId] else { return }
-            var changed = false
-            for index in list.indices {
-                if case .reviewGate(
-                    let existingIssueId,
-                    let title,
-                    let filesChanged,
-                    let additions,
-                    let deletions,
-                    let summary,
-                    _
-                ) = list[index].content, existingIssueId == issueId {
-                    list[index].content = .reviewGate(
-                        issueId: existingIssueId,
-                        title: title,
-                        filesChanged: filesChanged,
-                        additions: additions,
-                        deletions: deletions,
-                        summary: summary,
-                        status: status
-                    )
-                    changed = true
+            if var list = messagesByThread[threadId] {
+                var changed = false
+                for index in list.indices {
+                    if case .reviewGate(
+                        let existingIssueId,
+                        let title,
+                        let filesChanged,
+                        let additions,
+                        let deletions,
+                        let summary,
+                        _
+                    ) = list[index].content, existingIssueId == issueId {
+                        list[index].content = .reviewGate(
+                            issueId: existingIssueId,
+                            title: title,
+                            filesChanged: filesChanged,
+                            additions: additions,
+                            deletions: deletions,
+                            summary: summary,
+                            status: status
+                        )
+                        changed = true
+                    }
+                }
+                if changed {
+                    messagesByThread[threadId] = list
+                    touchThreadActivity(threadId)
+                    if let primaryAgentId = threads.first(where: { $0.id == threadId })?.primaryAgent?.id {
+                        updateParticipantStatus(agentId: primaryAgentId, status: status == .pending ? .waitingReview : .idle)
+                    }
                 }
             }
-            if changed {
-                messagesByThread[threadId] = list
-                touchThreadActivity(threadId)
-                if let primaryAgentId = threads.first(where: { $0.id == threadId })?.primaryAgent?.id {
-                    updateParticipantStatus(agentId: primaryAgentId, status: status == .pending ? .waitingReview : .idle)
-                }
-            }
+            handleDerivedIssueStatusTransition(
+                issueId: issueId,
+                issueThreadId: threadId,
+                reviewDecision: status
+            )
 
         case .blockerRaised(
             let threadId,
@@ -1159,27 +1217,32 @@ public final class ChatStore {
             messagesByThread[threadId] = list
             finalizeStreamingMessages(in: threadId)
             touchThreadActivity(threadId)
+            if isIssueThread(threadId) {
+                syncDerivedProgressCards(forIssueThreadId: threadId)
+            }
 
         case .blockerResolved(let threadId, let issueId, let selectedOption):
-            guard var list = messagesByThread[threadId] else { return }
-            var changed = false
-            for index in list.indices {
-                if case .blockerQuestion(let existingIssueId, let prompt, let options, let existingSelection) = list[index].content,
-                   existingIssueId == issueId,
-                   existingSelection == nil {
-                    list[index].content = .blockerQuestion(
-                        issueId: existingIssueId,
-                        prompt: prompt,
-                        options: options,
-                        selectedOption: selectedOption
-                    )
-                    changed = true
+            if var list = messagesByThread[threadId] {
+                var changed = false
+                for index in list.indices {
+                    if case .blockerQuestion(let existingIssueId, let prompt, let options, let existingSelection) = list[index].content,
+                       existingIssueId == issueId,
+                       existingSelection == nil {
+                        list[index].content = .blockerQuestion(
+                            issueId: existingIssueId,
+                            prompt: prompt,
+                            options: options,
+                            selectedOption: selectedOption
+                        )
+                        changed = true
+                    }
+                }
+                if changed {
+                    messagesByThread[threadId] = list
+                    touchThreadActivity(threadId)
                 }
             }
-            if changed {
-                messagesByThread[threadId] = list
-                touchThreadActivity(threadId)
-            }
+            handleDerivedBlockerResolved(issueId: issueId, selectedOption: selectedOption)
 
         case .agentStatusUpdated(let agentId, let status, let threadId):
             updateParticipantStatus(agentId: agentId, status: status)
@@ -1261,6 +1324,7 @@ public final class ChatStore {
 
         do {
             try await service.submitReviewDecision(decision, for: issueId, in: threadId, comment: comment)
+            syncDerivedProgressCards(forIssueThreadId: threadId)
             return true
         } catch {
             var reverted = messagesByThread[threadId] ?? []
@@ -1507,6 +1571,45 @@ public final class ChatStore {
             supersededStreamMessageIdsByThread.removeValue(forKey: threadId)
         }
         syncActiveStreamingThreads(for: threadId)
+        if isLeadThread(threadId) {
+            scanAndBindReferencedIssues(in: threadId)
+        } else if isIssueThread(threadId) {
+            syncDerivedProgressCards(forIssueThreadId: threadId)
+        }
+    }
+
+    internal func performCreateIssue(_ input: CreateIssueInput) async throws -> CreatedIssueResult {
+        try await service.createIssue(input)
+    }
+
+    internal func upsertCreatedIssueThread(_ result: CreatedIssueResult) {
+        let assignedAgent = result.assigneeAgentId.flatMap { lookupAgent(byId: $0) }
+        let newThread = ChatThread(
+            id: result.threadId,
+            title: result.title,
+            isGroup: false,
+            kind: .issue,
+            participants: assignedAgent.map { [$0] } ?? [],
+            activeIssueId: result.issueId,
+            issueIdentifier: result.identifier,
+            unreadCount: 0,
+            lastActivityAt: result.createdAt
+        )
+        if let existingIndex = threads.firstIndex(where: { $0.id == newThread.id || $0.activeIssueId == result.issueId }) {
+            threads[existingIndex] = newThread
+        } else {
+            threads.insert(newThread, at: 0)
+        }
+        if messagesByThread[newThread.id] == nil {
+            let desc = result.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !desc.isEmpty {
+                messagesByThread[newThread.id] = [
+                    ChatMessageItem.userPrompt(createdAt: result.createdAt, text: desc)
+                ]
+            } else {
+                messagesByThread[newThread.id] = []
+            }
+        }
     }
 
     /// Clears `isStreaming = true` on agent text bubbles in `threadId` (optionally scoped to

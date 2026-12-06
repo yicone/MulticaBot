@@ -75,7 +75,11 @@ public final class MulticaSyncCoordinator {
         self.sseStream = resolvedStream
         self.modePreferenceStore = modePreferenceStore
 
-        self.chatStore = ChatStore(service: activeService, mode: mode)
+        self.chatStore = ChatStore(
+            service: activeService,
+            mode: mode,
+            derivedIssueLinkStore: UserDefaultsDerivedIssueLinkStore()
+        )
         self.agentStore = AgentStore(service: activeService, mode: mode)
         self.runtimeStore = RuntimeStore(service: activeService, mode: mode)
 

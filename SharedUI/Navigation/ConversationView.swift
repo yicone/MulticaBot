@@ -34,6 +34,23 @@ struct ConversationView: View {
         return agents.map(MentionSuggestion.agent) + MentionSuggestion.placeholderSkills
     }
 
+    private var availableIssueAssignees: [AgentContact] {
+        var seen = Set<String>()
+        return (agentStore.agents + thread.participants).filter { seen.insert($0.id).inserted }
+    }
+
+    private func executeLeadAction(_ action: LeadDispatchAction) {
+        Task {
+            let outcome = await chatStore.executeLeadDispatchAction(action, inLeadThreadId: thread.id)
+            if let notice = outcome.statusNotice {
+                leadActionNotice = notice
+            }
+            if let targetThreadId = outcome.navigateToThreadId {
+                router.openThread(targetThreadId, in: chatStore, focusComposer: outcome.focusComposer)
+            }
+        }
+    }
+
     /// Mock mode attaches a labelled stand-in file so the attachment path can be exercised.
     /// Live mode passes nil, which keeps the composer's placeholder notice.
     private var attachmentPicker: (@MainActor (ComposerAttachmentSource) async -> [URL])? {
@@ -47,6 +64,9 @@ struct ConversationView: View {
         let rawMessages = chatStore.messages(for: thread.id)
         // Hard invariant: Issue threads always receive 100% unfiltered raw messages.
         let visibleMessages = chatStore.displayedMessages(for: thread.id)
+        let derivedCards = chatStore.derivedProgressCards(for: thread.id)
+        let linkedDerivedIssues = isLeadSession ? chatStore.linkedDerivedIssues(for: thread.id) : []
+        let manualDraft = isLeadSession ? chatStore.activeManualIssueDraft(for: thread.id) : nil
         let hiddenCount = chatStore.hiddenMessageCount(in: thread.id)
         let isLoadingMessages = chatStore.isLoadingMessages(for: thread.id)
         let pendingChangeRequest = chatStore.pendingChangeRequest(for: thread.id)
@@ -67,17 +87,7 @@ struct ConversationView: View {
                     chatStore: chatStore,
                     isExpanded: $isWatchtowerExpanded,
                     actionNotice: leadActionNotice,
-                    onExecuteAction: { action in
-                        Task {
-                            let outcome = await chatStore.executeLeadDispatchAction(action, inLeadThreadId: thread.id)
-                            if let notice = outcome.statusNotice {
-                                leadActionNotice = notice
-                            }
-                            if let targetThreadId = outcome.navigateToThreadId {
-                                router.openThread(targetThreadId, in: chatStore, focusComposer: outcome.focusComposer)
-                            }
-                        }
-                    },
+                    onExecuteAction: executeLeadAction,
                     onDismissNotice: {
                         leadActionNotice = nil
                     }
@@ -98,7 +108,7 @@ struct ConversationView: View {
             ZStack {
                 if isLoadingMessages && rawMessages.isEmpty {
                     ConversationLoadingView()
-                } else if isLeadSession && visibleMessages.isEmpty && !rawMessages.isEmpty {
+                } else if isLeadSession && visibleMessages.isEmpty && derivedCards.isEmpty && !rawMessages.isEmpty {
                     LeadFilteredEmptyStateView(totalCount: rawMessages.count) {
                         chatStore.resetLeadSessionFilters()
                     }
@@ -106,9 +116,14 @@ struct ConversationView: View {
                     MessageListView(
                         thread: thread,
                         messages: visibleMessages,
+                        derivedCards: derivedCards,
                         chatStore: chatStore,
                         agentStore: agentStore,
-                        router: router
+                        router: router,
+                        onExecuteLeadAction: executeLeadAction,
+                        onIssueCreated: { created in
+                            leadActionNotice = "已创建派生 Issue：\(created.displayLabel)"
+                        }
                     )
                 }
             }
@@ -127,8 +142,50 @@ struct ConversationView: View {
                 }
             }
 
+            if let manualDraft, pendingChangeRequest == nil {
+                Divider()
+                ChatIssueDraftCard(
+                    draft: manualDraft,
+                    availableAgents: availableIssueAssignees,
+                    isCreating: chatStore.isCreatingIssue(forDraftId: manualDraft.id),
+                    onConfirm: { title, description, assigneeId in
+                        Task {
+                            if let created = await chatStore.confirmCreateIssue(
+                                from: manualDraft,
+                                title: title,
+                                description: description,
+                                assigneeAgentId: assigneeId
+                            ) {
+                                leadActionNotice = "已创建派生 Issue：\(created.displayLabel)"
+                            }
+                        }
+                    },
+                    onDismiss: {
+                        chatStore.dismissIssueDraft(manualDraft)
+                    }
+                )
+                .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+                .padding(.vertical, 8)
+                .background(.bar)
+            } else if isLeadSession && pendingChangeRequest == nil {
+                LeadComposerUtilityBar(
+                    linkedIssues: linkedDerivedIssues,
+                    onCreateDraft: {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            _ = chatStore.openManualIssueDraft(
+                                in: thread.id,
+                                availableAgents: availableIssueAssignees
+                            )
+                        }
+                    },
+                    onJumpToIssue: { issueThreadId in
+                        router.openThread(issueThreadId, in: chatStore)
+                    }
+                )
+            }
+
             let quickActions = chatStore.quickActions(for: thread.id)
-            if !quickActions.isEmpty && pendingChangeRequest == nil {
+            if !quickActions.isEmpty && pendingChangeRequest == nil && manualDraft == nil {
                 QuickActionsBar(actions: quickActions) { action in
                     Task {
                         await chatStore.sendPrompt(action.prompt, in: thread.id)
@@ -478,12 +535,34 @@ private struct QuickActionsBar: View {
 /// stack's own machinery, which places rows from size estimates around a bottom-anchored
 /// offset. A stack whose rows are all built and measured has none of it.
 /// `MessageWindow` bounds how many rows there are.
+private enum ConversationTimelineEntry: Identifiable {
+    case message(ChatMessageItem)
+    case derivedProgress(DerivedIssueProgressCard)
+
+    var id: String {
+        switch self {
+        case .message(let item): return "msg:\(item.id.uuidString)"
+        case .derivedProgress(let card): return "derived:\(card.id)"
+        }
+    }
+
+    var createdAt: Date {
+        switch self {
+        case .message(let item): return item.createdAt
+        case .derivedProgress(let card): return card.createdAt
+        }
+    }
+}
+
 private struct MessageListView: View {
     let thread: ChatThread
     let messages: [ChatMessageItem]
+    let derivedCards: [DerivedIssueProgressCard]
     let chatStore: ChatStore
     let agentStore: AgentStore
     let router: MainShellRouter
+    let onExecuteLeadAction: (LeadDispatchAction) -> Void
+    let onIssueCreated: (CreatedIssueResult) -> Void
 
     private static let bottomAnchor = "conversation-bottom"
 
@@ -496,11 +575,37 @@ private struct MessageListView: View {
         messages[window.visibleRange(of: messages.count)]
     }
 
-    /// Changes when a message is appended or the last one mutates (streaming, log lines).
+    private var timelineEntries: [ConversationTimelineEntry] {
+        guard !derivedCards.isEmpty else {
+            return visibleMessages.map { .message($0) }
+        }
+        var combined: [(order: Int, entry: ConversationTimelineEntry)] = []
+        var order = 0
+        for item in visibleMessages {
+            combined.append((order, .message(item)))
+            order += 1
+        }
+        for card in derivedCards {
+            combined.append((order, .derivedProgress(card)))
+            order += 1
+        }
+        return combined
+            .sorted { lhs, rhs in
+                if lhs.entry.createdAt != rhs.entry.createdAt {
+                    return lhs.entry.createdAt < rhs.entry.createdAt
+                }
+                return lhs.order < rhs.order
+            }
+            .map(\.entry)
+    }
+
+    /// Changes when a message or derived progress card is appended/mutated (streaming, log lines, milestones).
     private var scrollToken: Int {
         var hasher = Hasher()
         hasher.combine(messages.count)
         hasher.combine(messages.last)
+        hasher.combine(derivedCards.count)
+        hasher.combine(derivedCards.last)
         return hasher.finalize()
     }
 
@@ -520,15 +625,26 @@ private struct MessageListView: View {
                         }
                     }
 
-                    ForEach(visibleMessages) { item in
-                        ChatMessageRow(
-                            item: item,
-                            thread: thread,
-                            chatStore: chatStore,
-                            agentStore: agentStore,
-                            router: router
-                        )
-                        .id(item.id)
+                    ForEach(timelineEntries) { entry in
+                        switch entry {
+                        case .message(let item):
+                            ChatMessageRow(
+                                item: item,
+                                thread: thread,
+                                chatStore: chatStore,
+                                agentStore: agentStore,
+                                router: router,
+                                onIssueCreated: onIssueCreated
+                            )
+                            .id(entry.id)
+
+                        case .derivedProgress(let card):
+                            DerivedIssueProgressCardView(
+                                card: card,
+                                onExecuteAction: onExecuteLeadAction
+                            )
+                            .id(entry.id)
+                        }
                     }
 
                     Color.clear
@@ -577,7 +693,7 @@ private struct MessageListView: View {
 
     /// Reveals a page of earlier messages and keeps the reader on the message they were at.
     private func showEarlier(with proxy: ScrollViewProxy) {
-        let firstVisibleId = visibleMessages.first?.id
+        let firstVisibleId = visibleMessages.first.map { "msg:\($0.id.uuidString)" }
         window.showEarlier()
         guard let firstVisibleId else { return }
         // The revealed rows are laid out after this action returns. Scrolling before that
@@ -610,6 +726,12 @@ struct ChatMessageRow: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
     let router: MainShellRouter
+    var onIssueCreated: ((CreatedIssueResult) -> Void)? = nil
+
+    private var candidateAgents: [AgentContact] {
+        var seen = Set<String>()
+        return (agentStore.agents + thread.participants).filter { seen.insert($0.id).inserted }
+    }
 
     private var resolvedAgent: AgentContact? {
         AgentContact.resolveAgent(
@@ -645,16 +767,47 @@ struct ChatMessageRow: View {
             )
 
         case .agentText(let markdown, let isStreaming):
-            ChatBubbleView(
-                role: .agent(senderName: resolvedSenderName, markdown: markdown, isStreaming: isStreaming),
-                createdAt: item.createdAt,
-                avatarSymbol: avatarSymbol,
-                avatarUrl: resolvedAgent?.avatarUrl,
-                avatarEmoji: resolvedAgent?.avatarEmoji,
-                agent: resolvedAgent,
-                signalTags: classification.tags,
-                requiresDecision: classification.requiresDecision
-            )
+            VStack(alignment: .leading, spacing: 6) {
+                ChatBubbleView(
+                    role: .agent(senderName: resolvedSenderName, markdown: markdown, isStreaming: isStreaming),
+                    createdAt: item.createdAt,
+                    avatarSymbol: avatarSymbol,
+                    avatarUrl: resolvedAgent?.avatarUrl,
+                    avatarEmoji: resolvedAgent?.avatarEmoji,
+                    agent: resolvedAgent,
+                    signalTags: classification.tags,
+                    requiresDecision: classification.requiresDecision
+                )
+
+                if !isStreaming,
+                   let draft = chatStore.suggestedIssueDraft(
+                       for: item,
+                       in: thread.id,
+                       availableAgents: candidateAgents
+                   ) {
+                    ChatIssueDraftCard(
+                        draft: draft,
+                        availableAgents: candidateAgents,
+                        isCreating: chatStore.isCreatingIssue(forDraftId: draft.id),
+                        onConfirm: { title, description, assigneeId in
+                            Task {
+                                if let created = await chatStore.confirmCreateIssue(
+                                    from: draft,
+                                    title: title,
+                                    description: description,
+                                    assigneeAgentId: assigneeId
+                                ) {
+                                    onIssueCreated?(created)
+                                }
+                            }
+                        },
+                        onDismiss: {
+                            chatStore.dismissIssueDraft(draft)
+                        }
+                    )
+                    .padding(.leading, 34)
+                }
+            }
 
         case .liveRunStatus(let runId, let currentStep, let elapsedSeconds, let logs, let isCompleted):
             VStack(alignment: .leading, spacing: 4) {
@@ -1253,6 +1406,371 @@ private struct LeadFilteredEmptyStateView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Chat-to-Issue Draft Card, Composer Bar & Derived Progress Feed-Back Cards
+
+private struct LeadComposerUtilityBar: View {
+    let linkedIssues: [DerivedIssueLink]
+    let onCreateDraft: () -> Void
+    let onJumpToIssue: (String) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onCreateDraft) {
+                Label("从当前讨论建单", systemImage: "doc.badge.plus")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            if !linkedIssues.isEmpty {
+                Menu {
+                    ForEach(linkedIssues) { link in
+                        Button {
+                            onJumpToIssue(link.issueThreadId)
+                        } label: {
+                            let prefix = link.issueIdentifier.map { "\($0) · " } ?? ""
+                            Label("\(prefix)\(link.issueTitle)", systemImage: "arrow.up.forward.square")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "link")
+                        Text("已关联 \(linkedIssues.count) 个 Issue")
+                            .monospacedDigit()
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.025))
+    }
+}
+
+private struct ChatIssueDraftCard: View {
+    let draft: ChatIssueDraft
+    let availableAgents: [AgentContact]
+    let isCreating: Bool
+    let onConfirm: (_ title: String, _ description: String, _ assigneeAgentId: String?) -> Void
+    let onDismiss: () -> Void
+
+    @State private var title: String
+    @State private var description: String
+    @State private var selectedAgentId: String
+
+    init(
+        draft: ChatIssueDraft,
+        availableAgents: [AgentContact],
+        isCreating: Bool,
+        onConfirm: @escaping (_ title: String, _ description: String, _ assigneeAgentId: String?) -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.draft = draft
+        self.availableAgents = availableAgents
+        self.isCreating = isCreating
+        self.onConfirm = onConfirm
+        self.onDismiss = onDismiss
+        self._title = State(initialValue: draft.title)
+        self._description = State(initialValue: draft.description)
+        self._selectedAgentId = State(initialValue: draft.recommendedAgentId ?? "")
+    }
+
+    private var canSubmit: Bool {
+        !isCreating && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label("创建 Issue 草稿", systemImage: "doc.badge.plus")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+
+                Text("确认后创建")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+
+                Spacer(minLength: 4)
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .disabled(isCreating)
+                .accessibilityLabel("关闭草稿卡")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("Issue 标题", text: $title)
+                    .font(.callout.weight(.medium))
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(isCreating)
+
+                TextField("简要说明或验收标准（可选）", text: $description, axis: .vertical)
+                    .font(.caption)
+                    .lineLimit(2...4)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(isCreating)
+            }
+
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    Image(systemName: "person.crop.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("指派 Agent", selection: $selectedAgentId) {
+                        Text("未指派").tag("")
+                        ForEach(availableAgents) { agent in
+                            Text(agent.role.isEmpty ? agent.name : "\(agent.name) (\(agent.role))")
+                                .tag(agent.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .disabled(isCreating)
+                }
+
+                Spacer(minLength: 8)
+
+                Button("取消", action: onDismiss)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isCreating)
+
+                Button {
+                    onConfirm(
+                        title,
+                        description,
+                        selectedAgentId.isEmpty ? nil : selectedAgentId
+                    )
+                } label: {
+                    HStack(spacing: 4) {
+                        if isCreating {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text(isCreating ? "创建中…" : "确认创建")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!canSubmit)
+            }
+        }
+        .padding(10)
+        .background(.background, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 1)
+        )
+    }
+}
+
+private struct DerivedIssueProgressCardView: View {
+    let card: DerivedIssueProgressCard
+    let onExecuteAction: (LeadDispatchAction) -> Void
+
+    private var jumpAction: LeadDispatchAction? {
+        card.actions.first {
+            if case .jumpToSourceThread = $0.kind { return true }
+            return false
+        }
+    }
+
+    private var primaryFlowActions: [LeadDispatchAction] {
+        guard !card.isResolved else { return [] }
+        return card.actions.filter {
+            if case .jumpToSourceThread = $0.kind { return false }
+            return true
+        }
+    }
+
+    private var accentTint: Color {
+        if card.isResolved {
+            return .green
+        }
+        switch card.milestone {
+        case .created: return .accentColor
+        case .inReview: return .orange
+        case .blocked: return .orange
+        case .failed: return .red
+        case .completed: return .green
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                if card.milestone == .created {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 10))
+                        Text("已建单")
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                } else {
+                    MessageSignalTagPill(category: card.milestone.signalCategory, compact: true)
+                }
+
+                if card.milestone == .failed && !card.isResolved {
+                    Text("待决策")
+                        .font(.caption2.weight(.semibold))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+
+                if card.isResolved {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption2)
+                        Text(card.resolutionNote ?? "已处理")
+                            .lineLimit(1)
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.green)
+                }
+
+                Spacer(minLength: 4)
+
+                if let jumpAction {
+                    Button {
+                        onExecuteAction(jumpAction)
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text(jumpAction.label)
+                            Image(systemName: "arrow.up.forward")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.caption2.weight(.medium))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(card.displayHeaderTitle)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(MessageTimestampFormatter.string(for: card.createdAt))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Text(card.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !card.isResolved && !card.recommendedNextStep.isEmpty {
+                HStack(alignment: .top, spacing: 4) {
+                    Image(systemName: "lightbulb.min.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.yellow)
+                        .padding(.top, 1)
+                    Text(card.recommendedNextStep)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            if !primaryFlowActions.isEmpty {
+                WrappingActionFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    ForEach(primaryFlowActions) { action in
+                        actionButton(action)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(accentTint.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(accentTint.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func actionButton(_ action: LeadDispatchAction) -> some View {
+        switch action.style {
+        case .primary:
+            Button {
+                onExecuteAction(action)
+            } label: {
+                Label(action.label, systemImage: action.systemImage)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(accentTint)
+            .controlSize(.mini)
+
+        case .destructive:
+            Button(role: .destructive) {
+                onExecuteAction(action)
+            } label: {
+                Label(action.label, systemImage: action.systemImage)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+        case .secondary:
+            Button {
+                onExecuteAction(action)
+            } label: {
+                Label(action.label, systemImage: action.systemImage)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+        case .subtle:
+            Button {
+                onExecuteAction(action)
+            } label: {
+                Label(action.label, systemImage: action.systemImage)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.borderless)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .controlSize(.mini)
+        }
     }
 }
 
