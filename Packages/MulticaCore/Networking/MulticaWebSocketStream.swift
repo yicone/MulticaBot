@@ -116,14 +116,18 @@ public enum MulticaWebSocketEventDecoder: Sendable {
     public static func extractTaskContext(from text: String) -> (taskId: String, context: TaskStreamContext)? {
         let rawData = Data(text.utf8)
         guard let envelope = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
-              let payload = envelope["payload"] as? [String: Any],
-              let taskId = stringValue(payload["task_id"]),
-              let threadId = resolveThreadId(from: payload) else {
+              let payload = envelope["payload"] as? [String: Any] else {
+            return nil
+        }
+        let taskDict = payload["task"] as? [String: Any]
+        guard let taskId = stringValue(payload["task_id"] ?? taskDict?["id"]),
+              let threadId = resolveThreadId(from: payload) ?? taskDict.flatMap(resolveThreadId(from:)) else {
             return nil
         }
         let actorId = envelope["actor_id"] as? String
-        let actorType = envelope["actor_type"] as? String
-        let agentId = stringValue(payload["agent_id"]) ?? (actorType == "agent" ? actorId : nil)
+        let actorType = (envelope["actor_type"] as? String)?.lowercased()
+        let agentId = agentIdValue(payload["agent_id"] ?? taskDict?["agent_id"])
+            ?? (actorType == "agent" ? agentIdValue(actorId) : nil)
         return (taskId, TaskStreamContext(threadId: threadId, agentId: agentId))
     }
 
@@ -158,7 +162,12 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             return []
 
         case "task:message":
-            return decodeTaskMessage(payload: payload, actorId: actorId, taskContext: taskContext)
+            return decodeTaskMessage(
+                payload: payload,
+                actorId: actorId,
+                actorType: actorType,
+                taskContext: taskContext
+            )
 
         case "task:queued", "task:coalesced", "task:dispatch", "task:running",
              "task:waiting_local_directory", "task:progress",
@@ -167,11 +176,17 @@ public enum MulticaWebSocketEventDecoder: Sendable {
                 eventType: eventType,
                 payload: payload,
                 actorId: actorId,
+                actorType: actorType,
                 taskContext: taskContext
             )
 
         case "chat:message":
-            return decodeChatMessage(payload: payload, actorId: actorId)
+            return decodeChatMessage(
+                payload: payload,
+                actorId: actorId,
+                actorType: actorType,
+                taskContext: taskContext
+            )
 
         case "chat:done", "chat:cancel_finalized":
             guard let sessionId = stringValue(payload["session_id"] ?? payload["chat_session_id"]) else {
@@ -179,20 +194,20 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             }
             let threadId = ChatThread.directChatThreadId(sessionId: sessionId)
             let taskId = stringValue(payload["task_id"])
-            let resolvedAgentId = stringValue(payload["agent_id"])
+            let resolvedAgentId = agentIdValue(payload["agent_id"])
                 ?? taskId.flatMap { taskContext[$0]?.agentId }
-                ?? (actorType == "agent" ? actorId : nil)
+                ?? (actorType?.lowercased() == "agent" ? agentIdValue(actorId) : nil)
             var events: [MulticaSSEEvent] = []
             if let finalContent = stringValue(payload["content"]) {
                 let msgIdRaw = stringValue(payload["message_id"] ?? payload["id"])
-                    ?? taskId.map { "chat-done-\($0)" }
+                    ?? taskId.map { "task-text-\($0)" }
                     ?? UUID().uuidString
                 let createdAt = stringValue(payload["created_at"]).flatMap(MulticaJSONCoding.parseISO8601) ?? Date()
                 let assistantMessage = ChatMessageItem.agentText(
                     id: MulticaIdentifierNormalizer.uuid(from: msgIdRaw),
                     createdAt: createdAt,
                     senderAgentId: resolvedAgentId,
-                    senderName: stringValue(payload["sender_name"]),
+                    senderName: nonGenericAgentName(stringValue(payload["sender_name"] ?? payload["agent_name"])),
                     markdown: finalContent,
                     isStreaming: false
                 )
@@ -212,7 +227,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             return [.syncRefreshRequested(reason: eventType)]
 
         case "issue:updated":
-            return decodeIssueUpdated(payload: payload, actorId: actorId)
+            return decodeIssueUpdated(payload: payload, actorId: actorId, actorType: actorType)
 
         case "issue:created", "issue:deleted":
             return [.syncRefreshRequested(reason: eventType)]
@@ -281,6 +296,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
     private static func decodeTaskMessage(
         payload: [String: Any],
         actorId: String?,
+        actorType: String?,
         taskContext: [String: TaskStreamContext] = [:]
     ) -> [MulticaSSEEvent] {
         let taskId = stringValue(payload["task_id"]) ?? "task-unknown"
@@ -291,7 +307,9 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         let messageType = (stringValue(payload["type"]) ?? "text").lowercased()
         let content = stringValue(payload["content"]) ?? ""
         let tool = stringValue(payload["tool"])
-        let senderAgentId = stringValue(payload["agent_id"]) ?? mappedContext?.agentId ?? actorId
+        let senderAgentId = agentIdValue(payload["agent_id"])
+            ?? mappedContext?.agentId
+            ?? (actorType?.lowercased() == "agent" ? agentIdValue(actorId) : nil)
 
         switch messageType {
         case "text":
@@ -385,11 +403,14 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         eventType: String,
         payload: [String: Any],
         actorId: String?,
+        actorType: String?,
         taskContext: [String: TaskStreamContext] = [:]
     ) -> [MulticaSSEEvent] {
         let taskId = stringValue(payload["task_id"] ?? payload["id"]) ?? "task-unknown"
         let mappedContext = taskContext[taskId]
-        let agentId = stringValue(payload["agent_id"]) ?? mappedContext?.agentId ?? actorId
+        let agentId = agentIdValue(payload["agent_id"])
+            ?? mappedContext?.agentId
+            ?? (actorType?.lowercased() == "agent" ? agentIdValue(actorId) : nil)
         let threadId = resolveThreadId(from: payload) ?? mappedContext?.threadId
         var events: [MulticaSSEEvent] = []
 
@@ -478,7 +499,12 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         return events
     }
 
-    private static func decodeChatMessage(payload: [String: Any], actorId: String?) -> [MulticaSSEEvent] {
+    private static func decodeChatMessage(
+        payload: [String: Any],
+        actorId: String?,
+        actorType: String?,
+        taskContext: [String: TaskStreamContext] = [:]
+    ) -> [MulticaSSEEvent] {
         let messageDict = (payload["message"] as? [String: Any]) ?? payload
         guard let sessionId = stringValue(payload["session_id"] ?? payload["chat_session_id"] ?? messageDict["session_id"] ?? messageDict["chat_session_id"]) else {
             return []
@@ -488,8 +514,11 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         let role = (stringValue(messageDict["role"]) ?? "assistant").lowercased()
         let content = stringValue(messageDict["content"]) ?? ""
         let createdAt = stringValue(messageDict["created_at"]).flatMap(MulticaJSONCoding.parseISO8601) ?? Date()
-        let senderAgentId = stringValue(messageDict["agent_id"] ?? payload["agent_id"]) ?? actorId
-        let senderName = stringValue(messageDict["sender_name"])
+        let taskId = stringValue(payload["task_id"] ?? messageDict["task_id"])
+        let senderAgentId = agentIdValue(messageDict["agent_id"] ?? payload["agent_id"])
+            ?? taskId.flatMap { taskContext[$0]?.agentId }
+            ?? (actorType?.lowercased() == "agent" ? agentIdValue(actorId) : nil)
+        let senderName = nonGenericAgentName(stringValue(messageDict["sender_name"] ?? payload["sender_name"]))
 
         let item: ChatMessageItem
         if role == "user" || role == "member" {
@@ -535,7 +564,11 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         ]
     }
 
-    private static func decodeIssueUpdated(payload: [String: Any], actorId: String?) -> [MulticaSSEEvent] {
+    private static func decodeIssueUpdated(
+        payload: [String: Any],
+        actorId: String?,
+        actorType: String?
+    ) -> [MulticaSSEEvent] {
         let issueDict = (payload["issue"] as? [String: Any]) ?? payload
         guard let issueId = stringValue(issueDict["id"] ?? payload["issue_id"]) else {
             return [.syncRefreshRequested(reason: "issue:updated")]
@@ -545,7 +578,8 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         let status = (stringValue(issueDict["status"]) ?? "").lowercased()
         let title = stringValue(issueDict["title"]) ?? "Issue \(issueId)"
         let identifier = stringValue(issueDict["identifier"]) ?? issueId
-        let assigneeId = stringValue(issueDict["assignee_id"]) ?? actorId
+        let assigneeId = agentIdValue(issueDict["assignee_id"])
+            ?? (actorType?.lowercased() == "agent" ? agentIdValue(actorId) : nil)
 
         switch status {
         case "in_review":
@@ -613,9 +647,19 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         let threadId = ChatThread.issueThreadId(issueId: issueId)
         let commentId = stringValue(commentDict["id"]) ?? UUID().uuidString
         let content = stringValue(commentDict["content"]) ?? ""
-        let authorType = (stringValue(commentDict["author_type"]) ?? actorType ?? "member").lowercased()
-        let authorId = stringValue(commentDict["author_id"]) ?? actorId
-        let authorName = stringValue(commentDict["author_name"])
+        let authorDict = commentDict["author"] as? [String: Any]
+        let authorType = (stringValue(commentDict["author_type"] ?? authorDict?["type"] ?? payload["author_type"]) ?? actorType ?? "member").lowercased()
+        let authorId = agentIdValue(
+            commentDict["author_id"]
+                ?? commentDict["agent_id"]
+                ?? authorDict?["id"]
+                ?? payload["author_id"]
+                ?? payload["agent_id"]
+                ?? (actorType?.lowercased() == "agent" ? actorId : nil)
+        )
+        let authorName = nonGenericAgentName(
+            stringValue(commentDict["author_name"] ?? authorDict?["name"] ?? payload["author_name"])
+        )
         let createdAt = stringValue(commentDict["created_at"]).flatMap(MulticaJSONCoding.parseISO8601) ?? Date()
 
         let item: ChatMessageItem
@@ -716,6 +760,15 @@ public enum MulticaWebSocketEventDecoder: Sendable {
     private static func stringValue(_ raw: Any?) -> String? {
         if let s = raw as? String, !s.isEmpty { return s }
         return nil
+    }
+
+    private static func agentIdValue(_ raw: Any?) -> String? {
+        AgentContact.normalizedAgentId(stringValue(raw))
+    }
+
+    private static func nonGenericAgentName(_ raw: String?) -> String? {
+        guard let raw, !AgentContact.isGenericDisplayName(raw) else { return nil }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func intValue(_ raw: Any?) -> Int? {
@@ -922,10 +975,15 @@ public final class MulticaWebSocketStream: SSEEventStreaming, Sendable {
                                 let text = Self.extractText(from: incoming)
                                 guard !text.isEmpty else { continue }
                                 if let extracted = MulticaWebSocketEventDecoder.extractTaskContext(from: text) {
-                                    taskContextById[extracted.taskId] = extracted.context
+                                    let existing = taskContextById[extracted.taskId]
+                                    let merged = MulticaWebSocketEventDecoder.TaskStreamContext(
+                                        threadId: extracted.context.threadId,
+                                        agentId: extracted.context.agentId ?? existing?.agentId
+                                    )
+                                    taskContextById[extracted.taskId] = merged
                                     if taskContextById.count > 256 {
                                         taskContextById.removeAll(keepingCapacity: true)
-                                        taskContextById[extracted.taskId] = extracted.context
+                                        taskContextById[extracted.taskId] = merged
                                     }
                                 }
                                 let decoded = MulticaWebSocketEventDecoder.decodeEvents(

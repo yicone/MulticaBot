@@ -908,4 +908,115 @@ final class MulticaAPIClientTests: XCTestCase {
         XCTAssertEqual(posted.runId, "task-flat-1")
         XCTAssertEqual(posted.message?.id, MulticaIdentifierNormalizer.uuid(from: "msg-flat-1"))
     }
+
+    func testAgentAvatarMetadataAndDirectChatAndIssueCommentAuthorResolution() async throws {
+        let agentId = "ag-ops-uuid"
+        let profile = ServerProfile.cloud(workspaceId: "ws-auth", workspaceSlug: "ops")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_ops_auth")
+
+        let transport = MockHTTPTransport { request in
+            let url = request.url!
+            let json: String
+            switch url.path {
+            case "/api/agents":
+                json = """
+                [
+                  {
+                    "id": "\(agentId)",
+                    "name": "全栈开发运维",
+                    "runtime_provider": "claude_code",
+                    "model": "claude-sonnet-4",
+                    "status": "idle",
+                    "emoji": "🛠️",
+                    "avatar_url": "https://cdn.example.com/agents/fullstack.png"
+                  }
+                ]
+                """
+            case "/api/chat/sessions":
+                json = """
+                [
+                  {
+                    "id": "sess-ops",
+                    "agent_id": "\(agentId)",
+                    "title": "运维对话",
+                    "status": "active",
+                    "updated_at": "2026-12-06T01:00:00Z"
+                  }
+                ]
+                """
+            case "/api/issues":
+                json = #"{"issues":[],"total":0}"#
+            case "/api/chat/sessions/sess-ops/messages":
+                // Assistant message omits both `agent_id` and `sender_name`
+                json = """
+                [
+                  {
+                    "id": "cm-ops-1",
+                    "chat_session_id": "sess-ops",
+                    "role": "assistant",
+                    "content": "服务健康检查正常。",
+                    "created_at": "2026-12-06T01:00:05Z"
+                  }
+                ]
+                """
+            case "/api/chat/sessions/sess-ops/pending-task":
+                json = ""
+            case "/api/issues/iss-ops":
+                json = """
+                {
+                  "id": "iss-ops",
+                  "identifier": "OPS-1",
+                  "title": "Check deploy",
+                  "status": "in_progress",
+                  "assignee_id": null,
+                  "created_at": "2026-12-06T01:00:00Z",
+                  "updated_at": "2026-12-06T01:00:10Z"
+                }
+                """
+            case "/api/issues/iss-ops/comments":
+                json = """
+                [
+                  {
+                    "id": "cmt-ops-1",
+                    "issue_id": "iss-ops",
+                    "author_type": "agent",
+                    "author_id": "\(agentId)",
+                    "author_name": "Agent",
+                    "content": "部署验证通过。",
+                    "created_at": "2026-12-06T01:00:10Z"
+                  }
+                ]
+                """
+            case "/api/issues/iss-ops/task-runs", "/api/app-requests":
+                json = "[]"
+            default:
+                json = "[]"
+            }
+            return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+        }
+
+        let client = MulticaAPIClient(authManager: auth, transport: transport)
+        let agents = try await client.fetchAgents()
+        XCTAssertEqual(agents.count, 1)
+        XCTAssertEqual(agents[0].avatarSymbol, "sparkles")
+        XCTAssertEqual(agents[0].avatarEmoji, "🛠️")
+        XCTAssertEqual(agents[0].avatarUrl, "https://cdn.example.com/agents/fullstack.png")
+
+        // Populates session -> agent mapping
+        _ = try await client.fetchThreads()
+
+        let chatMessages = try await client.fetchMessages(for: "chat:sess-ops")
+        XCTAssertEqual(chatMessages.count, 1)
+        XCTAssertEqual(chatMessages[0].senderAgentId, agentId)
+        XCTAssertEqual(chatMessages[0].senderName, "全栈开发运维")
+
+        let issueMessages = try await client.fetchMessages(for: "issue:iss-ops")
+        let agentComment = issueMessages.first {
+            if case .agentText = $0.content { return true }
+            return false
+        }
+        XCTAssertEqual(agentComment?.senderAgentId, agentId)
+        XCTAssertEqual(agentComment?.senderName, "全栈开发运维")
+    }
 }

@@ -400,4 +400,29 @@ final class MulticaWebSocketStreamTests: XCTestCase {
             )
         }
     }
+
+    func testDecoderPreservesRealAgentUUIDAndIgnoresNonAgentActorId() {
+        // 1. comment:created with author_type="agent", author_id UUID, no author_name (or generic "Agent")
+        let commentEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"comment:created","actor_type":"member","actor_id":"usr-human-1","payload":{"issue_id":"iss-1","comment":{"id":"c-42","author_type":"agent","author_id":"ag-uuid-42","author_name":"Agent","content":"Final reply"}}}"#
+        )
+        XCTAssertEqual(commentEvents.count, 1)
+        if case .messageUpserted(let tid, let msg) = commentEvents[0] {
+            XCTAssertEqual(tid, "issue:iss-1")
+            XCTAssertEqual(msg.senderAgentId, "ag-uuid-42")
+            XCTAssertNil(msg.senderName, "Generic 'Agent' label should be normalized to nil so AgentStore resolves the real name")
+        } else {
+            XCTFail("Expected messageUpserted for comment:created")
+        }
+
+        // 2. task:message triggered by a human actor without payload agent_id must NOT copy human actor_id into senderAgentId
+        let taskMsgEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"task:message","actor_type":"member","actor_id":"usr-human-1","payload":{"task_id":"t-77","issue_id":"iss-1","type":"text","content":"Working..."}}"#
+        )
+        if case .agentTextDelta(_, _, let senderAgentId, _, _, true) = taskMsgEvents.first {
+            XCTAssertNil(senderAgentId, "Human member actor_id must never overwrite senderAgentId")
+        } else {
+            XCTFail("Expected agentTextDelta")
+        }
+    }
 }

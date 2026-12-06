@@ -65,7 +65,13 @@ public extension ChatStore {
     /// Every run across threads, newest first, with its lifecycle phase.
     var runActivitySnapshots: [RunActivitySnapshot] {
         threads
-            .flatMap { thread in Self.snapshots(in: thread, messages: messages(for: thread.id)) }
+            .flatMap { thread in
+                Self.snapshots(
+                    in: thread,
+                    messages: messages(for: thread.id),
+                    lookupAgent: { self.lookupAgent(byId: $0) }
+                )
+            }
             .sorted { $0.createdAt > $1.createdAt }
             .map(\.snapshot)
     }
@@ -184,7 +190,11 @@ public extension ChatStore {
     }
 
     /// A run owns the first review gate that follows it, up to the next run.
-    private static func snapshots(in thread: ChatThread, messages: [ChatMessageItem]) -> [DatedSnapshot] {
+    private static func snapshots(
+        in thread: ChatThread,
+        messages: [ChatMessageItem],
+        lookupAgent: (String) -> AgentContact?
+    ) -> [DatedSnapshot] {
         var result: [DatedSnapshot] = []
         var lastPrompt: String?
 
@@ -217,7 +227,17 @@ public extension ChatStore {
                 phase = .finished
             }
 
-            let agent = thread.participants.first { $0.id == item.senderAgentId } ?? thread.primaryAgent
+            let agent = AgentContact.resolveAgent(
+                senderAgentId: item.senderAgentId,
+                in: thread,
+                lookup: lookupAgent
+            )
+            let resolvedAgentName = AgentContact.resolveDisplayName(
+                senderAgentId: item.senderAgentId,
+                explicitSenderName: item.senderName,
+                in: thread,
+                lookup: lookupAgent
+            )
             result.append(
                 DatedSnapshot(
                     snapshot: RunActivitySnapshot(
@@ -225,7 +245,7 @@ public extension ChatStore {
                         threadId: thread.id,
                         runMessageId: item.id,
                         threadTitle: thread.title,
-                        agentName: item.senderName ?? agent?.name ?? thread.title,
+                        agentName: resolvedAgentName ?? thread.title,
                         agentSymbol: agent?.avatarSymbol ?? "sparkles",
                         issueId: gate?.issueId,
                         taskTitle: gate?.title ?? lastPrompt ?? thread.title,

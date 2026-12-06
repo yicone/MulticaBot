@@ -50,6 +50,7 @@ public final class ChatStore {
 
     public var onAgentStatusChanged: (@MainActor (String, AgentStatus) -> Void)?
     public var onSSEEvent: (@MainActor (MulticaSSEEvent) -> Void)?
+    public var resolveAgent: (@MainActor (String) -> AgentContact?)?
 
     @ObservationIgnored
     private var service: any MulticaServiceProtocol
@@ -57,6 +58,12 @@ public final class ChatStore {
     private var activeStreamCountByThread: [String: Int] = [:]
     @ObservationIgnored
     private var streamingMessageIdsByThread: [String: Set<UUID>] = [:]
+    @ObservationIgnored
+    private var ephemeralStreamMessageIdsByThread: [String: [UUID]] = [:]
+    @ObservationIgnored
+    private var supersededStreamMessageIdsByThread: [String: Set<UUID>] = [:]
+    @ObservationIgnored
+    private var optimisticUserMessageIdsByThread: [String: Set<UUID>] = [:]
     @ObservationIgnored
     private var sseTask: Task<Void, Never>?
     @ObservationIgnored
@@ -104,6 +111,9 @@ public final class ChatStore {
         self.pendingChangeRequestByThread = [:]
         self.loadingMessageThreadIds = []
         self.streamingMessageIdsByThread = [:]
+        self.ephemeralStreamMessageIdsByThread = [:]
+        self.supersededStreamMessageIdsByThread = [:]
+        self.optimisticUserMessageIdsByThread = [:]
         self.activeStreamCountByThread = [:]
         self.activeStreamingThreadIds = []
     }
@@ -122,6 +132,9 @@ public final class ChatStore {
                 activeStreamingThreadIds = []
                 activeStreamCountByThread = [:]
                 streamingMessageIdsByThread = [:]
+                ephemeralStreamMessageIdsByThread = [:]
+                supersededStreamMessageIdsByThread = [:]
+                optimisticUserMessageIdsByThread = [:]
                 pendingChangeRequestByThread = [:]
                 composerDraftByThread = [:]
                 quickActionsByThread = [:]
@@ -310,6 +323,9 @@ public final class ChatStore {
             for staleId in Array(messagesByThread.keys) where !validThreadIds.contains(staleId) {
                 messagesByThread.removeValue(forKey: staleId)
                 streamingMessageIdsByThread.removeValue(forKey: staleId)
+                ephemeralStreamMessageIdsByThread.removeValue(forKey: staleId)
+                supersededStreamMessageIdsByThread.removeValue(forKey: staleId)
+                optimisticUserMessageIdsByThread.removeValue(forKey: staleId)
                 activeStreamingThreadIds.remove(staleId)
                 pendingChangeRequestByThread.removeValue(forKey: staleId)
             }
@@ -368,7 +384,11 @@ public final class ChatStore {
         composerDraftByThread[threadId] = ""
         quickActionsByThread[threadId] = []
 
+        pruneCompletedEphemeralStreamIds(in: threadId)
+        supersededStreamMessageIdsByThread.removeValue(forKey: threadId)
+
         let promptItem = ChatMessageItem.userPrompt(text: trimmed, attachments: attachments)
+        optimisticUserMessageIdsByThread[threadId, default: []].insert(promptItem.id)
         appendMessage(promptItem, to: threadId)
         touchThreadActivity(threadId)
 
@@ -414,7 +434,10 @@ public final class ChatStore {
         composerDraftByThread[threadId] = ""
         quickActionsByThread[threadId] = []
 
+        pruneCompletedEphemeralStreamIds(in: threadId)
+
         let promptItem = ChatMessageItem.userPrompt(text: trimmed, attachments: attachments)
+        optimisticUserMessageIdsByThread[threadId, default: []].insert(promptItem.id)
         appendMessage(promptItem, to: threadId)
         touchThreadActivity(threadId)
 
@@ -777,21 +800,56 @@ public final class ChatStore {
         case .chatTurnFinished(let threadId, let taskId):
             finalizeStreamingMessages(in: threadId, completingRunId: taskId)
 
-        case .messageUpserted(let threadId, let message):
+        case .messageUpserted(let threadId, let rawMessage):
+            let message = enrichMessageAuthor(rawMessage, in: threadId)
             let wasNew = !(messagesByThread[threadId]?.contains(where: { $0.id == message.id }) ?? false)
-            applyStreamUpdate(.upsertMessage(message), in: threadId)
             switch message.content {
             case .agentText(_, true):
+                trackEphemeralStreamMessageId(message.id, in: threadId)
+                applyStreamUpdate(.upsertMessage(message), in: threadId)
                 updateSSEStreamingFlag(threadId: threadId, messageId: message.id, isStreaming: true)
-            case .agentText(_, false), .reviewGate, .blockerQuestion:
+                if wasNew {
+                    incrementUnreadIfUnselected(threadId)
+                }
+
+            case .agentText(_, false):
+                let replacedEphemeral = upsertCanonicalAgentMessage(message, in: threadId)
                 finalizeStreamingMessages(in: threadId)
+                if wasNew && !replacedEphemeral {
+                    incrementUnreadIfUnselected(threadId)
+                }
+
+            case .userPrompt(let incomingText, _):
+                pruneCompletedEphemeralStreamIds(in: threadId)
+                supersededStreamMessageIdsByThread.removeValue(forKey: threadId)
+                let reconciledOptimistic = upsertCanonicalUserMessage(
+                    message,
+                    incomingText: incomingText,
+                    in: threadId
+                )
+                if wasNew && !reconciledOptimistic {
+                    incrementUnreadIfUnselected(threadId)
+                }
+
+            case .reviewGate, .blockerQuestion:
+                applyStreamUpdate(.upsertMessage(message), in: threadId)
+                finalizeStreamingMessages(in: threadId)
+                if wasNew {
+                    incrementUnreadIfUnselected(threadId)
+                }
+
             case .liveRunStatus(let runId, _, _, _, true):
+                applyStreamUpdate(.upsertMessage(message), in: threadId)
                 finalizeStreamingMessages(in: threadId, completingRunId: runId)
-            case .userPrompt, .liveRunStatus(_, _, _, _, false):
-                break
-            }
-            if wasNew {
-                incrementUnreadIfUnselected(threadId)
+                if wasNew {
+                    incrementUnreadIfUnselected(threadId)
+                }
+
+            case .liveRunStatus(_, _, _, _, false):
+                applyStreamUpdate(.upsertMessage(message), in: threadId)
+                if wasNew {
+                    incrementUnreadIfUnselected(threadId)
+                }
             }
 
         case .agentTextDelta(
@@ -802,6 +860,29 @@ public final class ChatStore {
             let delta,
             let isStreaming
         ):
+            if supersededStreamMessageIdsByThread[threadId]?.contains(messageId) == true {
+                if !isStreaming {
+                    updateSSEStreamingFlag(threadId: threadId, messageId: messageId, isStreaming: false)
+                }
+                return
+            }
+
+            let thread = threads.first(where: { $0.id == threadId })
+            let normalizedIncomingId = AgentContact.normalizedAgentId(senderAgentId)
+            let effectiveAgentId: String?
+            if let normalizedIncomingId {
+                effectiveAgentId = normalizedIncomingId
+            } else if AgentContact.isGenericDisplayName(senderName), let thread, !thread.isGroup {
+                effectiveAgentId = thread.primaryAgent?.id
+            } else {
+                effectiveAgentId = nil
+            }
+            let resolvedName = resolveAgentName(
+                effectiveAgentId,
+                explicitName: senderName,
+                in: threadId
+            )
+
             var list = messagesByThread[threadId] ?? []
             if let index = list.firstIndex(where: { $0.id == messageId }),
                case .agentText(let existingMarkdown, _) = list[index].content {
@@ -809,18 +890,18 @@ public final class ChatStore {
                     markdown: existingMarkdown + delta,
                     isStreaming: isStreaming
                 )
-                if let senderAgentId, list[index].senderAgentId == nil {
-                    list[index].senderAgentId = senderAgentId
+                if let effectiveAgentId, AgentContact.normalizedAgentId(list[index].senderAgentId) == nil {
+                    list[index].senderAgentId = effectiveAgentId
                 }
-                if let senderName, list[index].senderName == nil {
-                    list[index].senderName = senderName
+                if let resolvedName, AgentContact.isGenericDisplayName(list[index].senderName) {
+                    list[index].senderName = resolvedName
                 }
             } else {
                 list.append(
                     ChatMessageItem.agentText(
                         id: messageId,
-                        senderAgentId: senderAgentId,
-                        senderName: senderName ?? resolveAgentName(senderAgentId, in: threadId),
+                        senderAgentId: effectiveAgentId,
+                        senderName: resolvedName,
                         markdown: delta,
                         isStreaming: isStreaming
                     )
@@ -828,6 +909,7 @@ public final class ChatStore {
                 incrementUnreadIfUnselected(threadId)
             }
             messagesByThread[threadId] = list
+            trackEphemeralStreamMessageId(messageId, in: threadId)
             updateSSEStreamingFlag(threadId: threadId, messageId: messageId, isStreaming: isStreaming)
             touchThreadActivity(threadId)
 
@@ -1007,6 +1089,19 @@ public final class ChatStore {
                     if threads[threadIndex].participants[participantIndex].id == agent.id {
                         threads[threadIndex].participants[participantIndex] = agent
                     }
+                }
+            }
+            for tid in Array(messagesByThread.keys) {
+                guard var list = messagesByThread[tid] else { continue }
+                var changed = false
+                for idx in list.indices {
+                    if list[idx].senderAgentId == agent.id && AgentContact.isGenericDisplayName(list[idx].senderName) {
+                        list[idx].senderName = agent.name
+                        changed = true
+                    }
+                }
+                if changed {
+                    messagesByThread[tid] = list
                 }
             }
             if agent.status != .running {
@@ -1189,6 +1284,14 @@ public final class ChatStore {
                 logs: existingLogs,
                 isCompleted: mergedIsCompleted
             )
+            if let normalizedId = AgentContact.normalizedAgentId(senderAgentId),
+               AgentContact.normalizedAgentId(list[index].senderAgentId) == nil {
+                list[index].senderAgentId = normalizedId
+            }
+            if AgentContact.isGenericDisplayName(list[index].senderName),
+               let resolved = resolveAgentName(list[index].senderAgentId, explicitName: senderName, in: threadId) {
+                list[index].senderName = resolved
+            }
         } else {
             let logs = logLine.flatMap { $0.isEmpty ? nil : [$0] } ?? []
             list.append(
@@ -1269,18 +1372,36 @@ public final class ChatStore {
     }
 
     /// Replaces a thread's timeline from REST while ensuring historical messages never show
-    /// a stuck streaming cursor or typing indicator.
+    /// a stuck streaming cursor, carry deduplicated canonical IDs, and resolve real agent names.
     private func applyRestMessages(_ rawMessages: [ChatMessageItem], for threadId: String) {
-        let sanitized = rawMessages.map { item -> ChatMessageItem in
-            if case .agentText(let markdown, true) = item.content {
-                var copy = item
+        var sanitized: [ChatMessageItem] = []
+        var indexById: [UUID: Int] = [:]
+        var hasActiveRun = false
+
+        for item in rawMessages {
+            var copy = item
+            if case .agentText(let markdown, true) = copy.content {
                 copy.content = .agentText(markdown: markdown, isStreaming: false)
-                return copy
+            } else if case .liveRunStatus(_, _, _, _, false) = copy.content {
+                hasActiveRun = true
             }
-            return item
+            copy = enrichMessageAuthor(copy, in: threadId)
+
+            if let existingIndex = indexById[copy.id] {
+                sanitized[existingIndex] = copy
+            } else {
+                indexById[copy.id] = sanitized.count
+                sanitized.append(copy)
+            }
         }
+
         messagesByThread[threadId] = sanitized
         streamingMessageIdsByThread.removeValue(forKey: threadId)
+        ephemeralStreamMessageIdsByThread.removeValue(forKey: threadId)
+        optimisticUserMessageIdsByThread.removeValue(forKey: threadId)
+        if !hasActiveRun {
+            supersededStreamMessageIdsByThread.removeValue(forKey: threadId)
+        }
         syncActiveStreamingThreads(for: threadId)
     }
 
@@ -1404,12 +1525,182 @@ public final class ChatStore {
         threads[index].unreadCount += 1
     }
 
-    private func resolveAgentName(_ agentId: String?, in threadId: String) -> String? {
-        guard let thread = threads.first(where: { $0.id == threadId }) else { return nil }
-        if let agentId {
-            return thread.participants.first(where: { $0.id == agentId })?.name
+    func lookupAgent(byId agentId: String) -> AgentContact? {
+        if let agent = resolveAgent?(agentId) {
+            return agent
         }
-        return thread.primaryAgent?.name
+        for thread in threads {
+            if let participant = thread.participants.first(where: { $0.id == agentId }) {
+                return participant
+            }
+        }
+        return nil
+    }
+
+    private func resolveAgentName(
+        _ agentId: String?,
+        explicitName: String? = nil,
+        in threadId: String
+    ) -> String? {
+        let thread = threads.first(where: { $0.id == threadId })
+        return AgentContact.resolveDisplayName(
+            senderAgentId: agentId,
+            explicitSenderName: explicitName,
+            in: thread,
+            lookup: { self.lookupAgent(byId: $0) }
+        )
+    }
+
+    private func enrichMessageAuthor(_ message: ChatMessageItem, in threadId: String) -> ChatMessageItem {
+        switch message.content {
+        case .userPrompt:
+            return message
+        case .agentText:
+            var copy = message
+            let normalizedId = AgentContact.normalizedAgentId(copy.senderAgentId)
+            let thread = threads.first(where: { $0.id == threadId })
+            if normalizedId == nil,
+               AgentContact.isGenericDisplayName(copy.senderName),
+               let thread, !thread.isGroup,
+               let primaryId = thread.primaryAgent?.id {
+                copy.senderAgentId = primaryId
+            } else {
+                copy.senderAgentId = normalizedId
+            }
+            let resolvedName = resolveAgentName(
+                copy.senderAgentId,
+                explicitName: copy.senderName,
+                in: threadId
+            )
+            copy.senderName = resolvedName
+            return copy
+        case .liveRunStatus, .reviewGate, .blockerQuestion:
+            var copy = message
+            let normalizedId = AgentContact.normalizedAgentId(copy.senderAgentId)
+            copy.senderAgentId = normalizedId
+            if AgentContact.isGenericDisplayName(copy.senderName) {
+                copy.senderName = resolveAgentName(normalizedId, explicitName: copy.senderName, in: threadId)
+            }
+            return copy
+        }
+    }
+
+    private func trackEphemeralStreamMessageId(_ messageId: UUID, in threadId: String) {
+        var ids = ephemeralStreamMessageIdsByThread[threadId] ?? []
+        if !ids.contains(messageId) {
+            ids.append(messageId)
+            ephemeralStreamMessageIdsByThread[threadId] = ids
+        }
+    }
+
+    /// Retires non-streaming ephemeral stream IDs when a new user turn begins, while keeping any
+    /// still-streaming IDs active (for example when steering a running agent mid-turn).
+    private func pruneCompletedEphemeralStreamIds(in threadId: String) {
+        guard let tracked = ephemeralStreamMessageIdsByThread[threadId], !tracked.isEmpty else { return }
+        let list = messagesByThread[threadId] ?? []
+        let stillStreaming = tracked.filter { id in
+            guard let item = list.first(where: { $0.id == id }),
+                  case .agentText(_, true) = item.content else {
+                return false
+            }
+            return true
+        }
+        if stillStreaming.isEmpty {
+            ephemeralStreamMessageIdsByThread.removeValue(forKey: threadId)
+        } else {
+            ephemeralStreamMessageIdsByThread[threadId] = stillStreaming
+        }
+    }
+
+    /// Reconciles a canonical final `.agentText` server message (`comment:created`, `chat:done`,
+    /// or `chat:message`) against any ephemeral `task:message` streaming placeholders in `threadId`.
+    /// Returns `true` when at least one ephemeral streaming bubble was replaced.
+    private func upsertCanonicalAgentMessage(_ message: ChatMessageItem, in threadId: String) -> Bool {
+        var list = messagesByThread[threadId] ?? []
+        let trackedEphemeralIds = ephemeralStreamMessageIdsByThread.removeValue(forKey: threadId) ?? []
+        let reusedEphemeralId = trackedEphemeralIds.contains(message.id)
+        var idsToReplace = Set(trackedEphemeralIds)
+
+        for item in list where item.id != message.id {
+            if case .agentText(_, true) = item.content {
+                idsToReplace.insert(item.id)
+            }
+        }
+        idsToReplace.remove(message.id)
+
+        if !idsToReplace.isEmpty {
+            supersededStreamMessageIdsByThread[threadId, default: []].formUnion(idsToReplace)
+        }
+        if let activeRun = activeRunId(for: threadId) {
+            let runStreamId = MulticaIdentifierNormalizer.uuid(from: "task-text-\(activeRun)")
+            if runStreamId != message.id {
+                supersededStreamMessageIdsByThread[threadId, default: []].insert(runStreamId)
+            }
+        }
+
+        let firstReplacedIndex = list.firstIndex(where: { idsToReplace.contains($0.id) })
+        if !idsToReplace.isEmpty {
+            list.removeAll { idsToReplace.contains($0.id) }
+        }
+
+        if let existingIndex = list.firstIndex(where: { $0.id == message.id }) {
+            list[existingIndex] = message
+        } else if let insertIndex = firstReplacedIndex {
+            list.insert(message, at: min(insertIndex, list.count))
+        } else {
+            list.append(message)
+        }
+
+        if reusedEphemeralId {
+            trackEphemeralStreamMessageId(message.id, in: threadId)
+        }
+
+        messagesByThread[threadId] = list
+        touchThreadActivity(threadId)
+        return firstReplacedIndex != nil
+    }
+
+    /// Reconciles a canonical server `.userPrompt` echo against an optimistic local user prompt
+    /// appended by `sendPrompt` / `steerRunningAgent` so the user's message is never shown twice.
+    private func upsertCanonicalUserMessage(
+        _ message: ChatMessageItem,
+        incomingText: String,
+        in threadId: String
+    ) -> Bool {
+        var list = messagesByThread[threadId] ?? []
+        if let existingIndex = list.firstIndex(where: { $0.id == message.id }) {
+            list[existingIndex] = message
+            messagesByThread[threadId] = list
+            touchThreadActivity(threadId)
+            return true
+        }
+
+        let normalizedIncoming = incomingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if var optimisticIds = optimisticUserMessageIdsByThread[threadId], !optimisticIds.isEmpty,
+           let matchIndex = list.firstIndex(where: { item in
+               guard optimisticIds.contains(item.id),
+                     case .userPrompt(let existingText, _) = item.content else {
+                   return false
+               }
+               return existingText.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedIncoming
+           }) {
+            let removedId = list[matchIndex].id
+            optimisticIds.remove(removedId)
+            if optimisticIds.isEmpty {
+                optimisticUserMessageIdsByThread.removeValue(forKey: threadId)
+            } else {
+                optimisticUserMessageIdsByThread[threadId] = optimisticIds
+            }
+            list[matchIndex] = message
+            messagesByThread[threadId] = list
+            touchThreadActivity(threadId)
+            return true
+        }
+
+        list.append(message)
+        messagesByThread[threadId] = list
+        touchThreadActivity(threadId)
+        return false
     }
 
     private func updateParticipantStatus(agentId: String, status: AgentStatus) {

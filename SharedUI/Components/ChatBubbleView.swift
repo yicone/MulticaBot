@@ -11,15 +11,21 @@ public struct ChatBubbleView: View {
     public let role: Role
     public let createdAt: Date
     public let avatarSymbol: String
+    public let avatarUrl: String?
+    public let avatarEmoji: String?
 
     public init(
         role: Role,
         createdAt: Date = Date(),
-        avatarSymbol: String = "sparkles"
+        avatarSymbol: String = "sparkles",
+        avatarUrl: String? = nil,
+        avatarEmoji: String? = nil
     ) {
         self.role = role
         self.createdAt = createdAt
         self.avatarSymbol = avatarSymbol
+        self.avatarUrl = avatarUrl
+        self.avatarEmoji = avatarEmoji
     }
 
     public var body: some View {
@@ -27,12 +33,21 @@ public struct ChatBubbleView: View {
         case .user(let text, let attachmentCount):
             UserPromptBubble(text: text, attachmentCount: attachmentCount, createdAt: createdAt)
         case .agent(let senderName, let markdown, let isStreaming):
+            let displayName: String = {
+                guard let trimmed = senderName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !trimmed.isEmpty else {
+                    return "Agent"
+                }
+                return trimmed
+            }()
             AgentReplyBubble(
-                senderName: senderName ?? "Agent",
+                senderName: displayName,
                 markdown: markdown,
                 isStreaming: isStreaming,
                 createdAt: createdAt,
-                avatarSymbol: avatarSymbol
+                avatarSymbol: avatarSymbol,
+                avatarUrl: avatarUrl,
+                avatarEmoji: avatarEmoji
             )
         }
     }
@@ -85,6 +100,8 @@ private struct AgentReplyBubble: View {
     let isStreaming: Bool
     let createdAt: Date
     let avatarSymbol: String
+    let avatarUrl: String?
+    let avatarEmoji: String?
 
     @State private var isVisibleInViewport = true
     @Environment(\.scenePhase) private var scenePhase
@@ -101,7 +118,12 @@ private struct AgentReplyBubble: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            AgentAvatarView(symbol: avatarSymbol, size: 26)
+            AgentAvatarView(
+                symbol: avatarSymbol,
+                size: 26,
+                avatarUrl: avatarUrl,
+                avatarEmoji: avatarEmoji
+            )
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {

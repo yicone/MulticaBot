@@ -528,7 +528,9 @@ struct ThreadRowView: View {
                     : (thread.kind == .issue ? "doc.text.magnifyingglass" : (thread.primaryAgent?.avatarSymbol ?? "sparkles")),
                 status: thread.isGroup ? nil : thread.primaryAgent?.status,
                 size: 30,
-                tint: thread.isGroup ? .purple : (thread.kind == .issue ? .orange : .accentColor)
+                tint: thread.isGroup ? .purple : (thread.kind == .issue ? .orange : .accentColor),
+                avatarUrl: (thread.isGroup || thread.kind == .issue) ? nil : thread.primaryAgent?.avatarUrl,
+                avatarEmoji: (thread.isGroup || thread.kind == .issue) ? nil : thread.primaryAgent?.avatarEmoji
             )
 
             VStack(alignment: .leading, spacing: 1) {

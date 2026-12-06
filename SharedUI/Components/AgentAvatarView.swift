@@ -1,19 +1,19 @@
 import SwiftUI
 import MulticaCore
 
-/// Circular SF Symbol avatar with an optional presence dot.
+/// Circular avatar supporting remote image URL, emoji, or SF Symbol with an optional presence dot.
 struct AgentAvatarView: View {
     let symbol: String
     var status: AgentStatus?
     var size: CGFloat = 28
     var tint: Color = .accentColor
+    var avatarUrl: String? = nil
+    var avatarEmoji: String? = nil
 
     @Environment(\.isOnEmphasizedSelection) private var isOnEmphasizedSelection
 
     var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: size * 0.42, weight: .semibold))
-            .foregroundStyle(isOnEmphasizedSelection ? Color.white : tint)
+        avatarContent
             .frame(width: size, height: size)
             .background(
                 isOnEmphasizedSelection ? Color.white.opacity(0.25) : tint.opacity(0.15),
@@ -32,6 +32,39 @@ struct AgentAvatarView: View {
                         .accessibilityLabel(status.localizedLabel)
                 }
             }
+    }
+
+    @ViewBuilder
+    private var avatarContent: some View {
+        if let avatarUrl,
+           let url = URL(string: avatarUrl) {
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case .success(let image):
+                    image
+                        .resizable()
+                        .scaledToFill()
+                        .clipShape(Circle())
+                default:
+                    fallbackGlyph
+                }
+            }
+        } else {
+            fallbackGlyph
+        }
+    }
+
+    @ViewBuilder
+    private var fallbackGlyph: some View {
+        if let avatarEmoji, !avatarEmoji.isEmpty {
+            Text(avatarEmoji)
+                .font(.system(size: size * 0.52))
+                .minimumScaleFactor(0.5)
+        } else {
+            Image(systemName: symbol)
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(isOnEmphasizedSelection ? Color.white : tint)
+        }
     }
 }
 

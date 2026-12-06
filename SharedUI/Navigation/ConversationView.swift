@@ -470,12 +470,25 @@ struct ChatMessageRow: View {
     let agentStore: AgentStore
     let router: MainShellRouter
 
+    private var resolvedAgent: AgentContact? {
+        AgentContact.resolveAgent(
+            senderAgentId: item.senderAgentId,
+            in: thread,
+            lookup: { agentStore.agent(withId: $0) }
+        )
+    }
+
+    private var resolvedSenderName: String? {
+        AgentContact.resolveDisplayName(
+            senderAgentId: item.senderAgentId,
+            explicitSenderName: item.senderName,
+            in: thread,
+            lookup: { agentStore.agent(withId: $0) }
+        )
+    }
+
     private var avatarSymbol: String {
-        if let senderId = item.senderAgentId,
-           let agent = thread.participants.first(where: { $0.id == senderId }) ?? agentStore.agent(withId: senderId) {
-            return agent.avatarSymbol
-        }
-        return thread.primaryAgent?.avatarSymbol ?? "sparkles"
+        resolvedAgent?.avatarSymbol ?? "sparkles"
     }
 
     var body: some View {
@@ -488,9 +501,11 @@ struct ChatMessageRow: View {
 
         case .agentText(let markdown, let isStreaming):
             ChatBubbleView(
-                role: .agent(senderName: item.senderName, markdown: markdown, isStreaming: isStreaming),
+                role: .agent(senderName: resolvedSenderName, markdown: markdown, isStreaming: isStreaming),
                 createdAt: item.createdAt,
-                avatarSymbol: avatarSymbol
+                avatarSymbol: avatarSymbol,
+                avatarUrl: resolvedAgent?.avatarUrl,
+                avatarEmoji: resolvedAgent?.avatarEmoji
             )
 
         case .liveRunStatus(let runId, let currentStep, let elapsedSeconds, let logs, let isCompleted):

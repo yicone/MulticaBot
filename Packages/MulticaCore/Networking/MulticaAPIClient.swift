@@ -410,6 +410,10 @@ struct WireAgentDTO: Decodable, Sendable {
     let runtimeId: String?
     let status: String?
     let avatarSymbol: String?
+    let avatarUrl: String?
+    let avatar: String?
+    let emoji: String?
+    let icon: String?
     let archivedAt: Date?
 
     func toDomain() -> AgentContact {
@@ -420,6 +424,13 @@ struct WireAgentDTO: Decodable, Sendable {
         let resolvedModel = nonEmpty(model)
             ?? nonEmpty(runtimeProvider)
             ?? "Multica Agent"
+        let resolvedAvatarUrl = httpURLString(avatarUrl) ?? httpURLString(avatar) ?? httpURLString(icon)
+        let resolvedEmoji = nonEmpty(emoji)
+            ?? nonURLNonASCIIText(avatar)
+            ?? nonURLNonASCIIText(icon)
+        let explicitSymbol = nonEmpty(avatarSymbol)
+            ?? asciiSymbolCandidate(icon)
+            ?? asciiSymbolCandidate(avatar)
         return AgentContact(
             id: id,
             name: name,
@@ -427,7 +438,9 @@ struct WireAgentDTO: Decodable, Sendable {
             model: resolvedModel,
             runtimeId: runtimeId ?? "",
             status: WireStatusParser.agentStatus(from: status ?? "offline"),
-            avatarSymbol: nonEmpty(avatarSymbol) ?? Self.defaultSymbol(for: resolvedRole)
+            avatarSymbol: explicitSymbol ?? Self.defaultSymbol(for: resolvedRole, model: resolvedModel),
+            avatarUrl: resolvedAvatarUrl,
+            avatarEmoji: resolvedEmoji
         )
     }
 
@@ -437,14 +450,41 @@ struct WireAgentDTO: Decodable, Sendable {
         return trimmed
     }
 
-    private static func defaultSymbol(for role: String) -> String {
-        switch role.lowercased() {
-        case "claude", "anthropic": return "sparkles"
-        case "codex", "openai": return "terminal"
-        case "cursor": return "chevron.left.forwardslash.chevron.right"
-        case "opencode", "openclaw": return "wrench.and.screwdriver"
-        default: return "cpu"
+    private func httpURLString(_ value: String?) -> String? {
+        guard let trimmed = nonEmpty(value) else { return nil }
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("https://") || lower.hasPrefix("http://") else { return nil }
+        return trimmed
+    }
+
+    private func nonURLNonASCIIText(_ value: String?) -> String? {
+        guard let trimmed = nonEmpty(value),
+              httpURLString(trimmed) == nil,
+              trimmed.unicodeScalars.contains(where: { !$0.isASCII }) else {
+            return nil
         }
+        return trimmed
+    }
+
+    private func asciiSymbolCandidate(_ value: String?) -> String? {
+        guard let trimmed = nonEmpty(value),
+              httpURLString(trimmed) == nil,
+              trimmed.unicodeScalars.allSatisfy({ $0.isASCII }),
+              !trimmed.contains(" "),
+              !trimmed.contains("/") else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func defaultSymbol(for role: String, model: String) -> String {
+        let combined = "\(role) \(model)".lowercased()
+        if combined.contains("claude") || combined.contains("anthropic") { return "sparkles" }
+        if combined.contains("codex") || combined.contains("openai") || combined.contains("gpt") { return "terminal" }
+        if combined.contains("cursor") { return "chevron.left.forwardslash.chevron.right" }
+        if combined.contains("opencode") || combined.contains("openclaw") { return "wrench.and.screwdriver" }
+        if combined.contains("gemini") { return "sparkle" }
+        return "cpu"
     }
 }
 
@@ -602,7 +642,11 @@ struct WireTaskMessageDTO: Decodable, Sendable {
         case "error":
             return "[error] \(content ?? output ?? "unknown error")"
         case "text":
-            return nil
+            let snippet = (content ?? "").replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !snippet.isEmpty else { return nil }
+            let clipped = snippet.count > 160 ? String(snippet.prefix(160)) + "…" : snippet
+            return "[note] \(clipped)"
         default:
             return (content ?? output ?? input?.summary).map { "[\(kind)] \($0)" }
         }
@@ -646,11 +690,20 @@ struct WireChatMessageDTO: Decodable, Sendable {
                 text: content ?? ""
             )
         }
+        let resolvedAgentId = AgentContact.normalizedAgentId(agentId) ?? defaultAgent?.id
+        let resolvedName: String?
+        if let agentName = defaultAgent?.name, !agentName.isEmpty {
+            resolvedName = agentName
+        } else if !AgentContact.isGenericDisplayName(senderName) {
+            resolvedName = senderName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            resolvedName = nil
+        }
         return ChatMessageItem.agentText(
             id: messageId,
             createdAt: timestamp,
-            senderAgentId: agentId ?? defaultAgent?.id,
-            senderName: senderName ?? defaultAgent?.name,
+            senderAgentId: resolvedAgentId,
+            senderName: resolvedName,
             markdown: content ?? "",
             isStreaming: false
         )
@@ -674,18 +727,29 @@ struct WireIssueListEnvelope: Decodable, Sendable {
     let total: Int?
 }
 
+struct WireCommentAuthorDTO: Decodable, Sendable {
+    let id: String?
+    let name: String?
+    let type: String?
+}
+
 struct WireCommentDTO: Decodable, Sendable {
     let id: String
     let issueId: String?
     let authorType: String?
     let authorId: String?
+    let agentId: String?
     let authorName: String?
+    let author: WireCommentAuthorDTO?
     let content: String
     let type: String?
     let createdAt: Date?
 
-    func toDomain(agentLookup: [String: AgentContact]) -> ChatMessageItem {
-        let normalizedAuthor = (authorType ?? "member").lowercased()
+    func toDomain(
+        agentLookup: [String: AgentContact],
+        fallbackAgent: AgentContact? = nil
+    ) -> ChatMessageItem {
+        let normalizedAuthor = (authorType ?? author?.type ?? "member").lowercased()
         let timestamp = createdAt ?? Date()
         let messageId = MulticaIdentifierNormalizer.uuid(from: id)
         if normalizedAuthor == "member" || normalizedAuthor == "user" {
@@ -695,11 +759,23 @@ struct WireCommentDTO: Decodable, Sendable {
                 text: content
             )
         }
-        let resolvedName = authorName ?? authorId.flatMap { agentLookup[$0]?.name }
+        let explicitAgentId = AgentContact.normalizedAgentId(authorId ?? agentId ?? author?.id)
+        let resolvedAgentId = explicitAgentId ?? fallbackAgent?.id
+        let explicitName = authorName ?? author?.name
+        let resolvedName: String?
+        if let lookupId = explicitAgentId, let matched = agentLookup[lookupId], !matched.name.isEmpty {
+            resolvedName = matched.name
+        } else if !AgentContact.isGenericDisplayName(explicitName) {
+            resolvedName = explicitName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if explicitAgentId == nil, let fallbackName = fallbackAgent?.name, !fallbackName.isEmpty {
+            resolvedName = fallbackName
+        } else {
+            resolvedName = nil
+        }
         return ChatMessageItem.agentText(
             id: messageId,
             createdAt: timestamp,
-            senderAgentId: authorId,
+            senderAgentId: resolvedAgentId,
             senderName: resolvedName,
             markdown: content,
             isStreaming: false
@@ -1082,6 +1158,7 @@ private struct GenericEnvelope<T: Decodable>: Decodable {
 private actor MulticaClientCache {
     private var issueStatusesByWorkspace: [String: [MulticaIssueStatus]] = [:]
     private var cachedAgents: [String: AgentContact] = [:]
+    private var sessionAgentIds: [String: String] = [:]
 
     func statuses(for workspaceKey: String) -> [MulticaIssueStatus]? {
         issueStatusesByWorkspace[workspaceKey]
@@ -1097,6 +1174,16 @@ private actor MulticaClientCache {
 
     func setAgents(_ agents: [AgentContact]) {
         cachedAgents = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
+    }
+
+    func agentId(forSessionId sessionId: String) -> String? {
+        sessionAgentIds[sessionId]
+    }
+
+    func setSessionAgentIds(_ mapping: [String: String]) {
+        for (sessionId, agentId) in mapping {
+            sessionAgentIds[sessionId] = agentId
+        }
     }
 }
 
@@ -1232,11 +1319,11 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         let request = try await buildRequest(method: "GET", relativePath: "agents")
         let data = try await execute(request)
         let dtos: [WireAgentDTO] = try decodeCollection(from: data)
-        let agents = dtos
+        let allAgents = dtos.map { $0.toDomain() }
+        await cache.setAgents(allAgents)
+        return dtos
             .filter { $0.archivedAt == nil }
             .map { $0.toDomain() }
-        await cache.setAgents(agents)
-        return agents
     }
 
     public func fetchRuntimes() async throws -> [RuntimeNode] {
@@ -1291,7 +1378,11 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         do {
             let chatData = try await execute(chatRequest)
             let sessions: [WireChatSessionDTO] = try decodeCollection(from: chatData)
+            var sessionAgents: [String: String] = [:]
             for session in sessions {
+                if let agentId = AgentContact.normalizedAgentId(session.agentId) {
+                    sessionAgents[session.id] = agentId
+                }
                 let agent = session.agentId.flatMap { agentLookup[$0] }
                 let resolvedTitle = nonEmpty(session.title) ?? agent?.name ?? "Direct Chat"
                 let lastActivity = session.lastMessage?.createdAt ?? session.lastMessageAt ?? session.updatedAt ?? session.createdAt ?? Date()
@@ -1308,6 +1399,9 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                         lastActivityAt: lastActivity
                     )
                 )
+            }
+            if !sessionAgents.isEmpty {
+                await cache.setSessionAgentIds(sessionAgents)
             }
         } catch {
             firstError = error
@@ -1387,8 +1481,10 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         let request = try await buildRequest(method: "GET", relativePath: "chat/sessions/\(encodedId)/messages")
         let data = try await execute(request)
         let wireMessages: [WireChatMessageDTO] = try decodeCollection(from: data)
+        let sessionAgent = await cache.agentId(forSessionId: sessionId).flatMap { agentLookup[$0] }
         var items = wireMessages.map { dto in
-            dto.toDomain(defaultAgent: dto.agentId.flatMap { agentLookup[$0] })
+            let explicitAgent = AgentContact.normalizedAgentId(dto.agentId).flatMap { agentLookup[$0] }
+            return dto.toDomain(defaultAgent: explicitAgent ?? sessionAgent)
         }
 
         // Best-effort pending task pill for active streaming / execution state.
@@ -1461,7 +1557,8 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             )
         )
 
-        items.append(contentsOf: comments.map { $0.toDomain(agentLookup: agentLookup) })
+        let assignee = issue.assigneeId.flatMap { agentLookup[$0] }
+        items.append(contentsOf: comments.map { $0.toDomain(agentLookup: agentLookup, fallbackAgent: assignee) })
 
         // Best-effort task runs (`GET /api/issues/{id}/task-runs`) + latest task logs.
         if let runsRequest = try? await buildRequest(method: "GET", relativePath: "issues/\(encodedId)/task-runs"),
@@ -1493,7 +1590,6 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
 
         // Synthesize Review Gate card for `in_review` issues (enriched with PR stats if present).
         let normalizedStatus = issue.status.lowercased()
-        let assignee = issue.assigneeId.flatMap { agentLookup[$0] }
         if normalizedStatus == "in_review" {
             let prs = (try? await fetchPullRequests(forIssueId: issue.id)) ?? []
             let totalFiles = prs.compactMap(\.changedFiles).reduce(0, +)

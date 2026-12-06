@@ -83,6 +83,9 @@ public final class MulticaSyncCoordinator {
         self.chatStore.onAgentStatusChanged = { agentId, status in
             agentStoreRef.updateStatus(status, for: agentId)
         }
+        self.chatStore.resolveAgent = { agentId in
+            agentStoreRef.agent(withId: agentId)
+        }
     }
 
     /// Loads initial data, restoring persisted `.live` mode only when a valid active profile

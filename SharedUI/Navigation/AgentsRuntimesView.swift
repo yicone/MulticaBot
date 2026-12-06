@@ -37,7 +37,13 @@ private struct AgentRosterRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            AgentAvatarView(symbol: agent.avatarSymbol, status: agent.status, size: 34)
+            AgentAvatarView(
+                symbol: agent.avatarSymbol,
+                status: agent.status,
+                size: 34,
+                avatarUrl: agent.avatarUrl,
+                avatarEmoji: agent.avatarEmoji
+            )
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(agent.name)

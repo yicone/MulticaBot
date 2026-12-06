@@ -928,4 +928,470 @@ final class StoreIntegrationTests: XCTestCase {
         XCTAssertFalse(chatStore.isSwitchingWorkspace)
         XCTAssertFalse(chatStore.isLoading)
     }
+
+    @MainActor
+    func testIssueThreadTaskMessageReconcilesIntoSingleFinalCommentWithoutDuplicateNarration() async throws {
+        let agentUUID = "11111111-2222-3333-4444-555555555555"
+        let profile = ServerProfile.cloud(workspaceId: "ws-issue-dedup", workspaceSlug: "eng")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_test_dedup")
+
+        let httpTransport = MockHTTPTransport { request in
+            let url = request.url!
+            let json: String
+            switch url.path {
+            case "/api/agents":
+                json = """
+                [
+                  {
+                    "id": "\(agentUUID)",
+                    "name": "全栈开发运维",
+                    "runtime_provider": "claude_code",
+                    "model": "claude-sonnet-4",
+                    "runtime_id": "rt-1",
+                    "status": "working"
+                  }
+                ]
+                """
+            case "/api/runtimes":
+                json = "[]"
+            case "/api/agent-task-snapshot":
+                json = "[]"
+            case "/api/chat/sessions":
+                json = "[]"
+            case "/api/issues":
+                // Intentionally unassigned issue (`assignee_id: null`) to also verify AgentStore author lookup.
+                json = """
+                {
+                  "issues": [
+                    {
+                      "id": "iss-tp-1",
+                      "identifier": "MUL-201",
+                      "title": "Verify PR test plan",
+                      "status": "in_progress",
+                      "assignee_id": null,
+                      "updated_at": "2026-12-06T01:00:00Z"
+                    }
+                  ],
+                  "total": 1
+                }
+                """
+            case "/api/issues/iss-tp-1":
+                json = """
+                {
+                  "id": "iss-tp-1",
+                  "identifier": "MUL-201",
+                  "title": "Verify PR test plan",
+                  "description": "请确认 PR 描述中 Test plan 中的各项测试已经完成",
+                  "status": "in_progress",
+                  "assignee_id": null,
+                  "created_at": "2026-12-06T01:00:00Z",
+                  "updated_at": "2026-12-06T01:01:00Z"
+                }
+                """
+            case "/api/issues/iss-tp-1/comments":
+                json = """
+                [
+                  {
+                    "id": "cmt-final-1",
+                    "issue_id": "iss-tp-1",
+                    "author_type": "agent",
+                    "author_id": "\(agentUUID)",
+                    "content": "Test plan 的四项没有全部完成：第 3 项 iOS 真机验证尚未勾选。",
+                    "created_at": "2026-12-06T01:01:00Z"
+                  }
+                ]
+                """
+            case "/api/issues/iss-tp-1/task-runs":
+                json = """
+                [
+                  {
+                    "id": "task-tp-1",
+                    "agent_id": "\(agentUUID)",
+                    "status": "completed",
+                    "created_at": "2026-12-06T01:00:05Z",
+                    "completed_at": "2026-12-06T01:01:00Z"
+                  }
+                ]
+                """
+            case "/api/tasks/task-tp-1/messages":
+                json = """
+                [
+                  {"id":"tm-1","type":"text","content":"PR 描述里的 Test plan 还有未勾选项。我先对照当前 PR 和测试，逐项核对哪些已经做完、哪些还没有。"},
+                  {"id":"tm-2","type":"tool_use","tool":"bash","input":{"command":"gh pr view"}}
+                ]
+                """
+            case "/api/app-requests":
+                json = "[]"
+            default:
+                json = "[]"
+            }
+            return (
+                Data(json.utf8),
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            )
+        }
+
+        let apiClient = MulticaAPIClient(authManager: auth, transport: httpTransport)
+        let coordinator = MulticaSyncCoordinator(mode: .live, authManager: auth, apiClient: apiClient)
+        await coordinator.loadAll()
+
+        let issueThreadId = "issue:iss-tp-1"
+        XCTAssertEqual(coordinator.agentStore.agent(withId: agentUUID)?.name, "全栈开发运维")
+
+        // Reset to empty thread timeline to simulate a fresh live turn from scratch.
+        let wsContext: [String: MulticaWebSocketEventDecoder.TaskStreamContext] = [
+            "task-tp-live": .init(threadId: issueThreadId, agentId: agentUUID),
+            "task-tp-order-b": .init(threadId: issueThreadId, agentId: agentUUID),
+            "task-tp-no-comment": .init(threadId: issueThreadId, agentId: agentUUID),
+        ]
+
+        // Order A: task:running -> task:message narration + draft -> comment:created -> trailing task:message -> task:completed
+        let orderAFrames = [
+            #"{"type":"task:running","payload":{"task_id":"task-tp-live","issue_id":"iss-tp-1","agent_id":"\#(agentUUID)"}}"#,
+            #"{"type":"task:message","payload":{"task_id":"task-tp-live","seq":1,"type":"text","content":"PR 描述里的 Test plan 还有未勾选项。我先对照当前 PR 和测试，逐项核对哪些已经做完、哪些还没有。"}}"#,
+            #"{"type":"task:message","payload":{"task_id":"task-tp-live","seq":2,"type":"text","content":"\n\nTest plan 初步结论：还有未完成项。"}}"#,
+            #"{"type":"comment:created","actor_type":"agent","actor_id":"\#(agentUUID)","payload":{"issue_id":"iss-tp-1","comment":{"id":"cmt-final-live","author_type":"agent","author_id":"\#(agentUUID)","content":"Test plan 的四项没有全部完成：第 3 项 iOS 真机验证尚未勾选。","created_at":"2026-12-06T01:02:00Z"}}}"#,
+            // Late trailing narration emitted after agent posted comment tool call must NOT spawn a 2nd bubble.
+            #"{"type":"task:message","payload":{"task_id":"task-tp-live","seq":3,"type":"text","content":"已在 Issue 评论中同步最终核对结果。"}}"#,
+            #"{"type":"task:completed","payload":{"task_id":"task-tp-live"}}"#,
+        ]
+
+        // Start from a clean thread before Order A (removing the REST-loaded comment first via fresh prompt).
+        coordinator.applySSEEvent(
+            .messageUpserted(
+                threadId: issueThreadId,
+                message: .userPrompt(text: "请确认 PR 描述中 Test plan 中的各项测试已经完成")
+            )
+        )
+        let beforeAgentCount = coordinator.chatStore.messages(for: issueThreadId).filter {
+            if case .agentText = $0.content { return true }
+            return false
+        }.count
+
+        for frame in orderAFrames {
+            for event in MulticaWebSocketEventDecoder.decodeEvents(from: frame, taskContext: wsContext) {
+                coordinator.applySSEEvent(event)
+            }
+        }
+
+        let agentRepliesAfterOrderA = coordinator.chatStore.messages(for: issueThreadId).filter {
+            if case .agentText = $0.content { return true }
+            return false
+        }
+        XCTAssertEqual(
+            agentRepliesAfterOrderA.count,
+            beforeAgentCount + 1,
+            "Issue turn with task:message + comment:created + trailing task:message must yield strictly 1 new agent reply bubble"
+        )
+        let finalReplyA = try XCTUnwrap(agentRepliesAfterOrderA.last)
+        if case .agentText(let md, let isStreaming) = finalReplyA.content {
+            XCTAssertEqual(md, "Test plan 的四项没有全部完成：第 3 项 iOS 真机验证尚未勾选。")
+            XCTAssertFalse(isStreaming)
+        } else {
+            XCTFail("Expected canonical agentText reply")
+        }
+        XCTAssertEqual(finalReplyA.senderAgentId, agentUUID)
+        XCTAssertEqual(finalReplyA.senderName, "全栈开发运维")
+
+        // Order B: task:running -> task:message -> task:completed BEFORE comment:created -> strictly 1 new bubble
+        coordinator.applySSEEvent(
+            .messageUpserted(threadId: issueThreadId, message: .userPrompt(text: "再复核一次"))
+        )
+        let orderBFrames = [
+            #"{"type":"task:running","payload":{"task_id":"task-tp-order-b","issue_id":"iss-tp-1","agent_id":"\#(agentUUID)"}}"#,
+            #"{"type":"task:message","payload":{"task_id":"task-tp-order-b","seq":1,"type":"text","content":"中间草稿：正在复核..."}}"#,
+            #"{"type":"task:completed","payload":{"task_id":"task-tp-order-b"}}"#,
+            #"{"type":"comment:created","actor_type":"agent","actor_id":"\#(agentUUID)","payload":{"issue_id":"iss-tp-1","comment":{"id":"cmt-final-order-b","author_type":"agent","author_id":"\#(agentUUID)","content":"复核完成：仍有 1 项待测。","created_at":"2026-12-06T01:03:00Z"}}}"#,
+        ]
+        for frame in orderBFrames {
+            for event in MulticaWebSocketEventDecoder.decodeEvents(from: frame, taskContext: wsContext) {
+                coordinator.applySSEEvent(event)
+            }
+        }
+
+        let agentRepliesAfterOrderB = coordinator.chatStore.messages(for: issueThreadId).filter {
+            if case .agentText = $0.content { return true }
+            return false
+        }
+        XCTAssertEqual(
+            agentRepliesAfterOrderB.count,
+            beforeAgentCount + 2,
+            "comment:created arriving after task:completed must still replace the ephemeral task:message bubble"
+        )
+        if case .agentText(let md, false) = agentRepliesAfterOrderB.last?.content {
+            XCTAssertEqual(md, "复核完成：仍有 1 项待测。")
+        } else {
+            XCTFail("Expected finalized comment after Order B")
+        }
+        XCTAssertEqual(agentRepliesAfterOrderB.last?.senderName, "全栈开发运维")
+
+        // Order C: task:completed WITHOUT any comment:created preserves the finalized reply (no lost output)
+        coordinator.applySSEEvent(
+            .messageUpserted(threadId: issueThreadId, message: .userPrompt(text: "只跑诊断不用评论"))
+        )
+        let orderCFrames = [
+            #"{"type":"task:running","payload":{"task_id":"task-tp-no-comment","issue_id":"iss-tp-1","agent_id":"\#(agentUUID)"}}"#,
+            #"{"type":"task:message","payload":{"task_id":"task-tp-no-comment","seq":1,"type":"text","content":"诊断完成，无异常。"}}"#,
+            #"{"type":"task:completed","payload":{"task_id":"task-tp-no-comment"}}"#,
+        ]
+        for frame in orderCFrames {
+            for event in MulticaWebSocketEventDecoder.decodeEvents(from: frame, taskContext: wsContext) {
+                coordinator.applySSEEvent(event)
+            }
+        }
+        let agentRepliesAfterOrderC = coordinator.chatStore.messages(for: issueThreadId).filter {
+            if case .agentText = $0.content { return true }
+            return false
+        }
+        XCTAssertEqual(agentRepliesAfterOrderC.count, beforeAgentCount + 3)
+        if case .agentText(let md, false) = agentRepliesAfterOrderC.last?.content {
+            XCTAssertEqual(md, "诊断完成，无异常。")
+        } else {
+            XCTFail("Expected finalized stream output when no comment:created arrived")
+        }
+
+        // REST refresh reconciles to strictly 1 canonical comment bubble + 1 run pill holding intermediate narration in logs
+        await coordinator.chatStore.loadMessages(for: issueThreadId, force: true)
+        let restMessages = coordinator.chatStore.messages(for: issueThreadId)
+        let restAgentReplies = restMessages.filter {
+            if case .agentText = $0.content { return true }
+            return false
+        }
+        XCTAssertEqual(restAgentReplies.count, 1)
+        XCTAssertEqual(restAgentReplies[0].senderAgentId, agentUUID)
+        XCTAssertEqual(restAgentReplies[0].senderName, "全栈开发运维")
+
+        let restRunPill = restMessages.first {
+            if case .liveRunStatus(let runId, _, _, _, _) = $0.content { return runId == "task-tp-1" }
+            return false
+        }
+        if case .liveRunStatus(_, _, _, let logs, true) = restRunPill?.content {
+            XCTAssertTrue(logs.contains(where: { $0.contains("Test plan 还有未勾选项") }))
+            XCTAssertTrue(logs.contains(where: { $0.contains("[tool] bash") }))
+        } else {
+            XCTFail("Expected completed run pill with collapsible logs")
+        }
+    }
+
+    @MainActor
+    func testDirectChatTaskMessageReconcilesCleanlyWithChatDoneChatMessageAndRestRefresh() async throws {
+        let agentUUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        let profile = ServerProfile.cloud(workspaceId: "ws-chat-dedup", workspaceSlug: "eng")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_chat_dedup")
+
+        let httpTransport = MockHTTPTransport { request in
+            let url = request.url!
+            let json: String
+            switch url.path {
+            case "/api/agents":
+                json = """
+                [
+                  {
+                    "id": "\(agentUUID)",
+                    "name": "全栈开发运维",
+                    "runtime_provider": "claude",
+                    "model": "claude-sonnet-4",
+                    "status": "idle"
+                  }
+                ]
+                """
+            case "/api/runtimes", "/api/agent-task-snapshot", "/api/app-requests":
+                json = "[]"
+            case "/api/issues":
+                json = #"{"issues":[],"total":0}"#
+            case "/api/chat/sessions":
+                json = """
+                [
+                  {
+                    "id": "sess-dedup-1",
+                    "agent_id": "\(agentUUID)",
+                    "title": "全栈开发运维",
+                    "status": "active",
+                    "updated_at": "2026-12-06T01:00:00Z"
+                  }
+                ]
+                """
+            case "/api/chat/sessions/sess-dedup-1/messages":
+                if request.httpMethod == "POST" {
+                    json = #"{"message_id":"msg-u-1","task_id":"task-chat-dedup","created_at":"2026-12-06T01:00:10Z"}"#
+                } else {
+                    // Real Multica REST assistant messages often omit `agent_id` and `sender_name`.
+                    json = """
+                    [
+                      {"id":"msg-u-1","chat_session_id":"sess-dedup-1","role":"user","content":"检查构建状态","created_at":"2026-12-06T01:00:10Z"},
+                      {"id":"msg-a-1","chat_session_id":"sess-dedup-1","role":"assistant","content":"构建全部通过。","created_at":"2026-12-06T01:00:15Z"}
+                    ]
+                    """
+                }
+            case "/api/chat/sessions/sess-dedup-1/pending-task":
+                json = ""
+            default:
+                json = "[]"
+            }
+            return (
+                Data(json.utf8),
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            )
+        }
+
+        let wsConn = ScriptedWebSocketConnection(steps: [
+            .message(.text(#"{"type":"auth_ack"}"#)),
+            .message(.text(#"{"type":"chat:message","payload":{"chat_session_id":"sess-dedup-1","message_id":"msg-u-1","role":"user","content":"检查构建状态","created_at":"2026-12-06T01:00:10Z","task_id":"task-chat-dedup"}}"#)),
+            .message(.text(#"{"type":"task:queued","payload":{"task_id":"task-chat-dedup","chat_session_id":"sess-dedup-1","agent_id":"\#(agentUUID)","status":"queued"}}"#)),
+            .message(.text(#"{"type":"task:message","payload":{"task_id":"task-chat-dedup","seq":1,"type":"text","content":"我先看一下最新流水线...构建全部通过。"}}"#)),
+            .message(.text(#"{"type":"agent:status","payload":{"agent":{"id":"\#(agentUUID)","status":"idle"}}}"#)),
+            .message(.text(#"{"type":"chat:done","payload":{"chat_session_id":"sess-dedup-1","task_id":"task-chat-dedup","message_id":"msg-a-1","content":"构建全部通过。","created_at":"2026-12-06T01:00:15Z"}}"#)),
+            .message(.text(#"{"type":"chat:message","payload":{"chat_session_id":"sess-dedup-1","message_id":"msg-a-1","role":"assistant","content":"构建全部通过。","created_at":"2026-12-06T01:00:15Z"}}"#)),
+            .holdOpen,
+        ])
+        let wsTransport = MockWebSocketTransport(connections: [wsConn])
+
+        let apiClient = MulticaAPIClient(authManager: auth, transport: httpTransport)
+        let wsStream = MulticaWebSocketStream(
+            apiClient: apiClient,
+            transport: wsTransport,
+            reconnectPolicy: SSEReconnectPolicy(initialDelay: 0.01, maxRetries: 0, jitterFactor: 0),
+            keepaliveIntervalSeconds: 0,
+            sleep: { _ in }
+        )
+
+        let coordinator = MulticaSyncCoordinator(
+            mode: .live,
+            authManager: auth,
+            apiClient: apiClient,
+            sseStream: wsStream
+        )
+        await coordinator.loadAll()
+
+        let threadId = "chat:sess-dedup-1"
+        // Clear initial REST messages so we exercise a live sendPrompt + WS streaming + chat:done + chat:message cycle.
+        coordinator.chatStore.setSwitchingWorkspace(true, clearCachedData: false)
+        coordinator.chatStore.setSwitchingWorkspace(false)
+        await coordinator.chatStore.sendPrompt("检查构建状态", in: threadId)
+        await coordinator.startEventStream()
+
+        for _ in 0..<40 {
+            let replies = coordinator.chatStore.messages(for: threadId).filter {
+                if case .agentText(let md, false) = $0.content { return md == "构建全部通过。" }
+                return false
+            }
+            if !replies.isEmpty && !coordinator.chatStore.activeStreamingThreadIds.contains(threadId) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let liveMessages = coordinator.chatStore.messages(for: threadId)
+        let liveAgentReplies = liveMessages.filter {
+            if case .agentText = $0.content { return true }
+            return false
+        }
+        // Only the pre-existing REST message + 1 reconciled reply for the new turn, OR strictly 1 if IDs matched ("msg-a-1")!
+        XCTAssertEqual(liveAgentReplies.count, 1, "Direct Chat task:message + chat:done + chat:message must coalesce into strictly 1 reply bubble")
+        XCTAssertEqual(liveAgentReplies[0].id, MulticaIdentifierNormalizer.uuid(from: "msg-a-1"))
+        if case .agentText(let md, let isStreaming) = liveAgentReplies[0].content {
+            XCTAssertEqual(md, "构建全部通过。")
+            XCTAssertFalse(isStreaming)
+        } else {
+            XCTFail("Expected finalized direct chat agentText")
+        }
+        XCTAssertEqual(liveAgentReplies[0].senderAgentId, agentUUID)
+        XCTAssertEqual(liveAgentReplies[0].senderName, "全栈开发运维")
+
+        // Verify REST refresh keeps strictly 1 agent reply with resolved name (even though REST omitted agent_id/sender_name).
+        await coordinator.chatStore.loadMessages(for: threadId, force: true)
+        let restAgentReplies = coordinator.chatStore.messages(for: threadId).filter {
+            if case .agentText = $0.content { return true }
+            return false
+        }
+        XCTAssertEqual(restAgentReplies.count, 1)
+        XCTAssertEqual(restAgentReplies[0].senderAgentId, agentUUID)
+        XCTAssertEqual(restAgentReplies[0].senderName, "全栈开发运维")
+
+        coordinator.stopEventStream()
+    }
+
+    @MainActor
+    func testAuthorResolutionViaAgentStoreAndUnknownFallback() {
+        let fullstackAgent = AgentContact(
+            id: "ag-uuid-fullstack",
+            name: "全栈开发运维",
+            role: "claude_code",
+            model: "claude-sonnet-4",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles"
+        )
+        let agentStore = AgentStore(mode: .live, initialAgents: [fullstackAgent])
+        let unassignedIssue = ChatThread(
+            id: "issue:iss-unassigned",
+            title: "Unassigned Issue",
+            isGroup: false,
+            kind: .issue,
+            participants: [],
+            activeIssueId: "iss-unassigned",
+            issueIdentifier: "MUL-300"
+        )
+        let directChat = ChatThread(
+            id: "chat:sess-fullstack",
+            title: "全栈开发运维",
+            isGroup: false,
+            kind: .directChat,
+            participants: [fullstackAgent]
+        )
+
+        let chatStore = ChatStore(
+            mode: .live,
+            initialThreads: [unassignedIssue, directChat],
+            initialMessagesByThread: [unassignedIssue.id: [], directChat.id: []]
+        )
+        chatStore.resolveAgent = { id in agentStore.agent(withId: id) }
+
+        // 1. comment:created with author_type: "agent" & author_id UUID (no author_name) on unassigned issue -> resolves via AgentStore
+        let commentEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"comment:created","payload":{"issue_id":"iss-unassigned","comment":{"id":"c-100","author_type":"agent","author_id":"ag-uuid-fullstack","content":"已完成排查。"}}}"#
+        )
+        commentEvents.forEach { chatStore.applySSEEvent($0) }
+        XCTAssertEqual(chatStore.messages(for: unassignedIssue.id).last?.senderAgentId, "ag-uuid-fullstack")
+        XCTAssertEqual(chatStore.messages(for: unassignedIssue.id).last?.senderName, "全栈开发运维")
+
+        // 2. task:message & chat:done with agentId via taskContext (no sender_name) -> resolves via AgentStore
+        let context: [String: MulticaWebSocketEventDecoder.TaskStreamContext] = [
+            "task-dc-1": .init(threadId: directChat.id, agentId: "ag-uuid-fullstack")
+        ]
+        let streamEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"task:message","payload":{"task_id":"task-dc-1","type":"text","content":"正在处理..."}}"#,
+            taskContext: context
+        )
+        streamEvents.forEach { chatStore.applySSEEvent($0) }
+        XCTAssertEqual(chatStore.messages(for: directChat.id).last?.senderName, "全栈开发运维")
+
+        let doneEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"chat:done","payload":{"chat_session_id":"sess-fullstack","task_id":"task-dc-1","message_id":"m-dc-1","content":"处理完成。"}}"#,
+            taskContext: context
+        )
+        doneEvents.forEach { chatStore.applySSEEvent($0) }
+        XCTAssertEqual(chatStore.messages(for: directChat.id).count, 1)
+        XCTAssertEqual(chatStore.messages(for: directChat.id).last?.senderAgentId, "ag-uuid-fullstack")
+        XCTAssertEqual(chatStore.messages(for: directChat.id).last?.senderName, "全栈开发运维")
+
+        // 3. Unknown agent UUID with no author_name (or generic "Agent") resolves to nil -> UI falls back to "Agent"
+        let unknownEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"comment:created","payload":{"issue_id":"iss-unassigned","comment":{"id":"c-unknown","author_type":"agent","author_id":"ag-uuid-unknown","author_name":"Agent","content":"来自未知 Agent"}}}"#
+        )
+        unknownEvents.forEach { chatStore.applySSEEvent($0) }
+        let unknownMsg = chatStore.messages(for: unassignedIssue.id).last
+        XCTAssertEqual(unknownMsg?.senderAgentId, "ag-uuid-unknown")
+        XCTAssertNil(unknownMsg?.senderName)
+        XCTAssertNil(
+            AgentContact.resolveDisplayName(
+                senderAgentId: unknownMsg?.senderAgentId,
+                explicitSenderName: unknownMsg?.senderName,
+                in: unassignedIssue,
+                lookup: { agentStore.agent(withId: $0) }
+            )
+        )
+    }
 }
