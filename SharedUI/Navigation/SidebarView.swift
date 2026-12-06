@@ -238,8 +238,7 @@ struct SidebarView: View {
                     sidebarList(
                         groups: visibleGroups,
                         activeFilter: activeFilter,
-                        attentionIssueCount: attentionIssueCount,
-                        pendingDecisionCount: pendingDecisionCount
+                        attentionIssueCount: attentionIssueCount
                     )
                 }
             }
@@ -258,8 +257,7 @@ struct SidebarView: View {
     private func sidebarList(
         groups: ThreadGroups,
         activeFilter: SidebarThreadFilter,
-        attentionIssueCount: Int,
-        pendingDecisionCount: Int
+        attentionIssueCount: Int
     ) -> some View {
         let isEmptyFiltered: Bool = {
             switch activeFilter {
@@ -285,7 +283,7 @@ struct SidebarView: View {
                     CollapsibleSidebarSectionHeader(
                         title: "主调度",
                         count: groups.leads.count,
-                        attentionCount: pendingDecisionCount,
+                        attentionCount: chatStore.leadOnlyPendingDecisionCount,
                         attentionLabel: "待决策",
                         isCollapsible: activeFilter == .all && groups.leads.count > 1,
                         isExpanded: $isLeadsExpanded
@@ -385,7 +383,7 @@ struct SidebarFilterBar: View {
         HStack(spacing: 3) {
             pill(.all, count: totalCount, showCount: false, highlightBadge: false)
             pill(.decisions, count: pendingDecisionCount, showCount: pendingDecisionCount > 0, highlightBadge: true)
-            pill(.issues, count: issueCount, showCount: issueCount > 0, highlightBadge: attentionIssueCount > 0)
+            pill(.issues, count: issueCount, showCount: issueCount > 0, highlightBadge: false)
             pill(.chats, count: chatCount, showCount: false, highlightBadge: false)
         }
         .padding(3)
@@ -483,7 +481,7 @@ struct CollapsibleSidebarSectionHeader: View {
     let title: String
     let count: Int
     let attentionCount: Int
-    var attentionLabel: String = "待处理"
+    var attentionLabel: String = "待决策"
     let isCollapsible: Bool
     @Binding var isExpanded: Bool
 

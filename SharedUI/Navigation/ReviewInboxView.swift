@@ -67,9 +67,9 @@ struct ReviewInboxView: View {
         .overlay {
             if reviews.isEmpty && blockers.isEmpty {
                 ContentUnavailableView(
-                    "没有待处理事项",
+                    "暂无待决策事项",
                     systemImage: "checkmark.shield",
-                    description: Text("新的 Review 门禁和阻塞问题会出现在这里。")
+                    description: Text("新的审查门禁和阻塞问题会出现在这里。")
                 )
             }
         }

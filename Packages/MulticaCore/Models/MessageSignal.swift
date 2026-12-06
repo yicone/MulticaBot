@@ -25,8 +25,8 @@ public enum MessageSignalCategory: String, Codable, Sendable, Hashable, CaseIter
     public var displayLabel: String {
         switch self {
         case .reviewApproval: return "待审查"
-        case .blocked: return "阻塞待决"
-        case .approvalRequest: return "请批/需决策"
+        case .blocked: return "阻塞"
+        case .approvalRequest: return "待审批"
         case .failure: return "失败告警"
         case .verification: return "验收结论"
         case .milestone: return "进度里程碑"
@@ -39,11 +39,22 @@ public enum MessageSignalCategory: String, Codable, Sendable, Hashable, CaseIter
         switch self {
         case .reviewApproval: return "待审查"
         case .blocked: return "阻塞"
-        case .approvalRequest: return "请批"
+        case .approvalRequest: return "待审批"
         case .failure: return "失败"
         case .verification: return "验收"
         case .milestone: return "进度"
         case .general: return "常规"
+        }
+    }
+
+    /// Whether this stage tag already communicates that human intervention/decision is required,
+    /// so UI surfaces should not stack a redundant "待决策" badge alongside it.
+    public var impliesHumanIntervention: Bool {
+        switch self {
+        case .reviewApproval, .blocked, .approvalRequest:
+            return true
+        case .failure, .verification, .milestone, .general:
+            return false
         }
     }
 

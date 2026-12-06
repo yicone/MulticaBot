@@ -129,7 +129,33 @@ public extension ChatStore {
         pendingLeadDecisionItems.count
     }
 
-    /// Whether `threadId` currently requires a decision (used by the sidebar "仅看需决策" filter).
+    /// Count of actionable pending decisions originating directly inside the 「主调度」 hub thread
+    /// (excluding cross-Issue items already summarized under the "Issue 任务" section).
+    var leadOnlyPendingDecisionCount: Int {
+        guard let hubId = primaryLeadThreadId else { return 0 }
+        return pendingLeadDecisionItems.filter { $0.sourceThreadId == hubId }.count
+    }
+
+    /// Categories currently present in the Lead Dispatch watchtower (or explicitly selected),
+    /// counted by each item's primary category so pill counts partition the watchtower cleanly.
+    var populatedLeadCategories: [(category: MessageSignalCategory, count: Int)] {
+        let allItems = leadDispatchItems
+        return MessageSignalCategory.filterableCategories.compactMap { category in
+            let count = allItems.filter { $0.category == category }.count
+            if count > 0 || selectedLeadSignalCategory == category {
+                return (category, count)
+            }
+            return nil
+        }
+    }
+
+    /// Only show the category filter pill bar in the watchtower when at least 2 distinct categories
+    /// exist (or when a category filter is already active), avoiding duplicate single-category counts.
+    var shouldShowLeadCategoryFilterBar: Bool {
+        populatedLeadCategories.count > 1 || selectedLeadSignalCategory != nil
+    }
+
+    /// Whether `threadId` currently requires a decision (used by the sidebar "待决策" filter).
     ///
     /// Lead threads stay surfaced whenever there is any pending cross-Issue decision in the workspace
     /// so the global watchtower remains reachable under decisions-only filtering.
@@ -147,14 +173,16 @@ public extension ChatStore {
     }
 
     /// Highest-priority active signal category for a thread row badge in the sidebar.
+    ///
+    /// The 「主调度」 hub row represents the dispatch chat itself rather than an Issue under review,
+    /// so it never mirrors workspace-wide Issue signals (and never displays a `待审查` badge).
     func primarySignalCategory(for threadId: String) -> MessageSignalCategory? {
-        if let direct = leadDispatchItems.first(where: { $0.sourceThreadId == threadId }) {
-            return direct.category
+        if isLeadThread(threadId) {
+            return leadDispatchItems.first(where: {
+                $0.sourceThreadId == threadId && $0.category != .reviewApproval
+            })?.category
         }
-        if isLeadThread(threadId), let topGlobal = pendingLeadDecisionItems.first {
-            return topGlobal.category
-        }
-        return nil
+        return leadDispatchItems.first(where: { $0.sourceThreadId == threadId })?.category
     }
 
     /// Non-destructive thread list filter combining optional text search and "仅看需决策".

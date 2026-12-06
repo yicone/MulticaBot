@@ -624,14 +624,19 @@ final class LeadDispatchDecisionLoopTests: XCTestCase {
         XCTAssertTrue(store.isLeadThread(mikaPinned.id))
         XCTAssertTrue(store.canFilterMessages(in: mikaPinned.id))
 
-        // 2. Secondary Mika chats do NOT mount global watchtower or inherit workspace-wide 待审查 badges.
+        // 2. Neither the Lead hub row nor secondary Mika chats mirror workspace-wide `待审查` badges;
+        //    the Lead hub stays reachable under the `待决策` filter while Issue rows carry `待审查`.
         XCTAssertFalse(store.isLeadThread(mikaSecondary1.id))
         XCTAssertFalse(store.isLeadThread(mikaSecondary2.id))
         XCTAssertFalse(store.canFilterMessages(in: mikaSecondary1.id))
         XCTAssertFalse(store.canFilterMessages(in: mikaSecondary2.id))
-        XCTAssertEqual(store.primarySignalCategory(for: mikaPinned.id), .reviewApproval)
+        XCTAssertNil(store.primarySignalCategory(for: mikaPinned.id))
+        XCTAssertEqual(store.primarySignalCategory(for: reviewIssue.id), .reviewApproval)
         XCTAssertNil(store.primarySignalCategory(for: mikaSecondary1.id))
         XCTAssertNil(store.primarySignalCategory(for: mikaSecondary2.id))
+        XCTAssertTrue(store.threadRequiresDecision(mikaPinned.id))
+        XCTAssertEqual(store.leadOnlyPendingDecisionCount, 0)
+        XCTAssertFalse(store.shouldShowLeadCategoryFilterBar)
 
         // 3. Under "待决策" thread list filter, only the unique hub + pending Issue appear;
         //    secondary quiet Mika chats are excluded.
@@ -715,5 +720,180 @@ final class LeadDispatchDecisionLoopTests: XCTestCase {
             MessageTextSanitizer.stripLeadingStatusBracket("[需要决定] 请选择索引方案"),
             "请选择索引方案"
         )
+    }
+
+    // MARK: - 6. Unified Vocabulary, Redundant Badge Suppression & Single-Category Watchtower
+
+    @MainActor
+    func testDecisionHierarchySuppressesRedundantBadgesAndSingleCategoryFilterBar() {
+        // Stage labels avoid synonym overlap ("需决策" / "待处理") and declare whether they already imply action.
+        XCTAssertTrue(MessageSignalCategory.reviewApproval.impliesHumanIntervention)
+        XCTAssertTrue(MessageSignalCategory.blocked.impliesHumanIntervention)
+        XCTAssertTrue(MessageSignalCategory.approvalRequest.impliesHumanIntervention)
+        XCTAssertFalse(MessageSignalCategory.failure.impliesHumanIntervention)
+        XCTAssertFalse(MessageSignalCategory.verification.impliesHumanIntervention)
+        XCTAssertEqual(MessageSignalCategory.reviewApproval.displayLabel, "待审查")
+        XCTAssertEqual(MessageSignalCategory.blocked.displayLabel, "阻塞")
+        XCTAssertEqual(MessageSignalCategory.approvalRequest.displayLabel, "待审批")
+
+        let now = Date()
+        let mika = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "claude",
+            model: "claude-opus-4-6",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let leadHub = ChatThread(
+            id: "chat:mika-hub",
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            lastActivityAt: now,
+            isPinned: true
+        )
+        let issue1 = ChatThread(
+            id: "issue:iss-aa32",
+            title: "支持语音输入",
+            isGroup: false,
+            kind: .issue,
+            participants: [],
+            activeIssueId: "iss-aa32",
+            issueIdentifier: "AA-32",
+            lastActivityAt: now.addingTimeInterval(-10)
+        )
+        let issue2 = ChatThread(
+            id: "issue:iss-aa4",
+            title: "重构同步机制",
+            isGroup: false,
+            kind: .issue,
+            participants: [],
+            activeIssueId: "iss-aa4",
+            issueIdentifier: "AA-4",
+            lastActivityAt: now.addingTimeInterval(-20)
+        )
+
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [leadHub, issue1, issue2],
+            initialMessagesByThread: [
+                leadHub.id: [.agentText(senderAgentId: "agent-mika", senderName: "Mika", markdown: "主调度在线。")],
+                issue1.id: [
+                    .reviewGate(
+                        issueId: "iss-aa32",
+                        title: "AA-32",
+                        filesChanged: 1,
+                        additions: 12,
+                        deletions: 2,
+                        summary: "",
+                        status: .pending
+                    )
+                ],
+                issue2.id: [
+                    .reviewGate(
+                        issueId: "iss-aa4",
+                        title: "AA-4",
+                        filesChanged: 3,
+                        additions: 50,
+                        deletions: 10,
+                        summary: "",
+                        status: .pending
+                    )
+                ],
+            ]
+        )
+
+        // Single-category watchtower (only 2 `待审查` items):
+        // - No redundant category filter bar (`全部 2` / `待审查 2`)
+        // - Lead hub row carries NO `待审查` badge and 0 lead-only pending count
+        // - Review cards do NOT stack a separate `待决策` pill next to `待审查`
+        XCTAssertEqual(store.pendingDecisionCount, 2)
+        XCTAssertEqual(store.leadOnlyPendingDecisionCount, 0)
+        XCTAssertNil(store.primarySignalCategory(for: leadHub.id))
+        XCTAssertEqual(store.populatedLeadCategories.count, 1)
+        XCTAssertFalse(store.shouldShowLeadCategoryFilterBar)
+        for item in store.leadDispatchItems {
+            XCTAssertEqual(item.primaryDisplayTags, [.reviewApproval])
+            XCTAssertFalse(item.showsSeparateDecisionHint)
+        }
+
+        // Once a second distinct category (`failure`) and a direct Lead approval blocker appear:
+        // - Category filter bar activates (`shouldShowLeadCategoryFilterBar == true`)
+        // - Failure alert keeps a separate `待决策` hint (since `.failure` is an alert, not a stage)
+        // - Direct approval inside the Lead hub increments `leadOnlyPendingDecisionCount`
+        //   without ever putting a `待审查` badge on the Lead chat row.
+        let issue3 = ChatThread(
+            id: "issue:iss-aa9",
+            title: "修复编译错误",
+            isGroup: false,
+            kind: .issue,
+            participants: [],
+            activeIssueId: "iss-aa9",
+            issueIdentifier: "AA-9",
+            lastActivityAt: now.addingTimeInterval(-5)
+        )
+        let multiCategoryStore = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [leadHub, issue1, issue2, issue3],
+            initialMessagesByThread: [
+                leadHub.id: [
+                    .agentText(senderAgentId: "agent-mika", senderName: "Mika", markdown: "主调度在线。"),
+                    .blockerQuestion(
+                        issueId: "app-request:req-1",
+                        prompt: "允许运行部署脚本？",
+                        options: ["Approve", "Reject"]
+                    ),
+                ],
+                issue1.id: [
+                    .reviewGate(
+                        issueId: "iss-aa32",
+                        title: "AA-32",
+                        filesChanged: 1,
+                        additions: 12,
+                        deletions: 2,
+                        summary: "",
+                        status: .pending
+                    )
+                ],
+                issue2.id: [
+                    .reviewGate(
+                        issueId: "iss-aa4",
+                        title: "AA-4",
+                        filesChanged: 3,
+                        additions: 50,
+                        deletions: 10,
+                        summary: "",
+                        status: .pending
+                    )
+                ],
+                issue3.id: [
+                    .liveRunStatus(
+                        runId: "run-fail",
+                        currentStep: "[error] build failed",
+                        elapsedSeconds: 12,
+                        logs: ["error: cannot find type"],
+                        isCompleted: true
+                    )
+                ],
+            ]
+        )
+        XCTAssertEqual(multiCategoryStore.populatedLeadCategories.count, 3)
+        XCTAssertTrue(multiCategoryStore.shouldShowLeadCategoryFilterBar)
+        XCTAssertEqual(multiCategoryStore.leadOnlyPendingDecisionCount, 1)
+        XCTAssertEqual(multiCategoryStore.primarySignalCategory(for: leadHub.id), .approvalRequest)
+
+        let failureItem = multiCategoryStore.leadDispatchItems.first(where: { $0.category == .failure })
+        XCTAssertEqual(failureItem?.primaryDisplayTags, [.failure])
+        XCTAssertEqual(failureItem?.showsSeparateDecisionHint, true)
+
+        let approvalItem = multiCategoryStore.leadDispatchItems.first(where: { $0.category == .approvalRequest })
+        XCTAssertEqual(approvalItem?.primaryDisplayTags, [.approvalRequest])
+        XCTAssertEqual(approvalItem?.showsSeparateDecisionHint, false)
     }
 }

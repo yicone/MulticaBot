@@ -162,9 +162,10 @@ private struct AgentReplyBubble: View {
                         MessageSignalTagPill(category: tag, compact: true)
                     }
 
-                    if requiresDecision && !isStreaming {
-                        Text("需决策")
+                    if requiresDecision && !isStreaming && !visibleSignalTags.contains(where: \.impliesHumanIntervention) {
+                        Text("待决策")
                             .font(.caption2.weight(.semibold))
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(.orange)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)

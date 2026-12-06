@@ -264,7 +264,7 @@ private struct CompactChatListView: View {
                             CollapsibleSidebarSectionHeader(
                                 title: "主调度",
                                 count: groups.leads.count,
-                                attentionCount: pendingDecisionCount,
+                                attentionCount: chatStore.leadOnlyPendingDecisionCount,
                                 attentionLabel: "待决策",
                                 isCollapsible: activeFilter == .all && groups.leads.count > 1,
                                 isExpanded: $isLeadsExpanded

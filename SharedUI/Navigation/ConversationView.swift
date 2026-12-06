@@ -794,15 +794,16 @@ private struct LeadDispatchWatchtowerSection: View {
                         Label("主调度决策台", systemImage: "scope")
                             .font(.caption.weight(.semibold))
                         if pendingCount > 0 {
-                            Text("\(pendingCount) 项待决策")
+                            Text("\(pendingCount) 待决策")
                                 .font(.caption2.weight(.semibold))
                                 .monospacedDigit()
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(.orange)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
                                 .background(Color.orange.opacity(0.15), in: Capsule())
                         } else {
-                            Text("已清空待决策")
+                            Text("暂无待决策")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -841,7 +842,7 @@ private struct LeadDispatchWatchtowerSection: View {
                 .accessibilityLabel(chatStore.isLeadSessionDecisionsOnly ? "已开启主调度只看决策消息" : "开启主调度只看决策消息")
             }
 
-            if !allItems.isEmpty {
+            if chatStore.shouldShowLeadCategoryFilterBar {
                 categoryFilterBar
             }
 
@@ -923,20 +924,17 @@ private struct LeadDispatchWatchtowerSection: View {
                     chatStore.selectedLeadSignalCategory = nil
                 }
 
-                ForEach(MessageSignalCategory.filterableCategories) { category in
-                    let count = allItems.filter { $0.matches(category) }.count
-                    if count > 0 || chatStore.selectedLeadSignalCategory == category {
-                        categoryPill(
-                            title: category.displayLabel,
-                            count: count,
-                            tint: category.tint,
-                            isSelected: chatStore.selectedLeadSignalCategory == category
-                        ) {
-                            if chatStore.selectedLeadSignalCategory == category {
-                                chatStore.selectedLeadSignalCategory = nil
-                            } else {
-                                chatStore.selectedLeadSignalCategory = category
-                            }
+                ForEach(chatStore.populatedLeadCategories, id: \.category) { entry in
+                    categoryPill(
+                        title: entry.category.displayLabel,
+                        count: entry.count,
+                        tint: entry.category.tint,
+                        isSelected: chatStore.selectedLeadSignalCategory == entry.category
+                    ) {
+                        if chatStore.selectedLeadSignalCategory == entry.category {
+                            chatStore.selectedLeadSignalCategory = nil
+                        } else {
+                            chatStore.selectedLeadSignalCategory = entry.category
                         }
                     }
                 }
@@ -1004,12 +1002,12 @@ private struct LeadDispatchAdvisoryCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                ForEach(Array(item.tags.prefix(2))) { tag in
+                ForEach(item.primaryDisplayTags) { tag in
                     MessageSignalTagPill(category: tag, compact: true)
                 }
 
-                if item.requiresDecision {
-                    Text("需决策")
+                if item.showsSeparateDecisionHint {
+                    Text("待决策")
                         .font(.caption2.weight(.semibold))
                         .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(.orange)

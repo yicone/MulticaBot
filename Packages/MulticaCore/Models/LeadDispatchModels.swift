@@ -113,6 +113,27 @@ public struct LeadDispatchItem: Identifiable, Codable, Sendable, Hashable {
         category == filterCategory || tags.contains(filterCategory)
     }
 
+    /// Concise header tags for advisory cards, collapsing redundant stage tags when the primary
+    /// category already expresses the actionable task stage (e.g. `待审查`, `阻塞`, `待审批`).
+    public var primaryDisplayTags: [MessageSignalCategory] {
+        if category.impliesHumanIntervention {
+            return [category]
+        }
+        let unique = tags.reduce(into: [MessageSignalCategory]()) { result, tag in
+            if !result.contains(tag) {
+                result.append(tag)
+            }
+        }
+        return Array(unique.prefix(2))
+    }
+
+    /// Whether the card should show a separate "待决策" indicator alongside `primaryDisplayTags`.
+    /// Stage tags that already imply human intervention (`待审查` / `阻塞` / `待审批`) omit the
+    /// extra pill to avoid repeating the same meaning.
+    public var showsSeparateDecisionHint: Bool {
+        requiresDecision && !primaryDisplayTags.contains(where: \.impliesHumanIntervention)
+    }
+
     /// Compact source badge such as `MUL-42 · 优化加载` or the thread title.
     public var sourceLabel: String {
         if let identifier = issueIdentifier, !identifier.isEmpty {
