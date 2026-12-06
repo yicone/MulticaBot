@@ -223,6 +223,17 @@ public enum MessageSignalClassifier: Sendable {
 
         case .agentText(let markdown, _):
             return classifyAgentText(markdown, thread: thread)
+
+        case .wakeupDivider(_, let title):
+            let clean = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = (clean?.isEmpty == false) ? "回调唤醒：\(clean!)" : "回调唤醒已触发"
+            return MessageSignalClassification(
+                primaryCategory: .milestone,
+                tags: [.milestone],
+                requiresDecision: false,
+                summary: summary,
+                matchedRule: "structured.wakeup_divider"
+            )
         }
     }
 

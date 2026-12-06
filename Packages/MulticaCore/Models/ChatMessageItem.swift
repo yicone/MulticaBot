@@ -55,6 +55,10 @@ public struct ChatMessageItem: Identifiable, Codable, Sendable, Hashable {
             options: [String],
             selectedOption: String?
         )
+        case wakeupDivider(
+            wakeupId: String?,
+            title: String?
+        )
     }
 
     public let id: UUID
@@ -62,33 +66,51 @@ public struct ChatMessageItem: Identifiable, Codable, Sendable, Hashable {
     public var senderAgentId: String?
     public var senderName: String?
     public var content: Content
+    public var messageKind: ChatMessageKind?
+    public var taskId: String?
+    public var wakeupId: String?
+    public var quickActions: [ChatQuickAction]?
 
     public init(
         id: UUID = UUID(),
         createdAt: Date = Date(),
         senderAgentId: String? = nil,
         senderName: String? = nil,
-        content: Content
+        content: Content,
+        messageKind: ChatMessageKind? = nil,
+        taskId: String? = nil,
+        wakeupId: String? = nil,
+        quickActions: [ChatQuickAction]? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
         self.senderAgentId = senderAgentId
         self.senderName = senderName
         self.content = content
+        self.messageKind = messageKind
+        self.taskId = taskId
+        self.wakeupId = wakeupId
+        self.quickActions = quickActions
     }
 
     public static func userPrompt(
         id: UUID = UUID(),
         createdAt: Date = Date(),
         text: String,
-        attachments: [URL] = []
+        attachments: [URL] = [],
+        messageKind: ChatMessageKind? = nil,
+        taskId: String? = nil,
+        wakeupId: String? = nil
     ) -> ChatMessageItem {
         ChatMessageItem(
             id: id,
             createdAt: createdAt,
             senderAgentId: nil,
             senderName: "You",
-            content: .userPrompt(text: text, attachments: attachments)
+            content: .userPrompt(text: text, attachments: attachments),
+            messageKind: messageKind,
+            taskId: taskId,
+            wakeupId: wakeupId
         )
     }
 
@@ -98,14 +120,41 @@ public struct ChatMessageItem: Identifiable, Codable, Sendable, Hashable {
         senderAgentId: String? = nil,
         senderName: String? = nil,
         markdown: String,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        messageKind: ChatMessageKind? = nil,
+        taskId: String? = nil,
+        wakeupId: String? = nil,
+        quickActions: [ChatQuickAction]? = nil
     ) -> ChatMessageItem {
         ChatMessageItem(
             id: id,
             createdAt: createdAt,
             senderAgentId: senderAgentId,
             senderName: senderName,
-            content: .agentText(markdown: markdown, isStreaming: isStreaming)
+            content: .agentText(markdown: markdown, isStreaming: isStreaming),
+            messageKind: messageKind,
+            taskId: taskId,
+            wakeupId: wakeupId,
+            quickActions: quickActions
+        )
+    }
+
+    public static func wakeupDivider(
+        id: UUID = UUID(),
+        createdAt: Date = Date(),
+        wakeupId: String?,
+        title: String? = nil,
+        taskId: String? = nil
+    ) -> ChatMessageItem {
+        ChatMessageItem(
+            id: id,
+            createdAt: createdAt,
+            senderAgentId: nil,
+            senderName: nil,
+            content: .wakeupDivider(wakeupId: wakeupId, title: title),
+            messageKind: .wakeup,
+            taskId: taskId,
+            wakeupId: wakeupId
         )
     }
 

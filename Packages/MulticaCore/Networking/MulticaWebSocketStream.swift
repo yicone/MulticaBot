@@ -195,24 +195,46 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             }
             let threadId = ChatThread.directChatThreadId(sessionId: sessionId)
             let taskId = stringValue(payload["task_id"])
+            let messageKind = ChatMessageKind.parse(stringValue(payload["message_kind"]))
+            let wakeupId = stringValue(payload["wakeup_id"])
             let resolvedAgentId = agentIdValue(payload["agent_id"])
                 ?? taskId.flatMap { taskContext[$0]?.agentId }
                 ?? (actorType?.lowercased() == "agent" ? agentIdValue(actorId) : nil)
+            let hasQuickActionsField = payload["quick_actions"] != nil || payload["actions"] != nil
+            let parsedQuickActions = parseQuickActions(from: payload)
             var events: [MulticaSSEEvent] = []
+            let rawMessageId = stringValue(payload["message_id"] ?? payload["id"])
+            let resolvedMessageUUID = rawMessageId.map(MulticaIdentifierNormalizer.uuid(from:))
             if let finalContent = stringValue(payload["content"]) {
-                let msgIdRaw = stringValue(payload["message_id"] ?? payload["id"])
+                let msgIdRaw = rawMessageId
                     ?? taskId.map { "task-text-\($0)" }
                     ?? UUID().uuidString
+                let msgUUID = MulticaIdentifierNormalizer.uuid(from: msgIdRaw)
                 let createdAt = stringValue(payload["created_at"]).flatMap(MulticaJSONCoding.parseISO8601) ?? Date()
                 let assistantMessage = ChatMessageItem.agentText(
-                    id: MulticaIdentifierNormalizer.uuid(from: msgIdRaw),
+                    id: msgUUID,
                     createdAt: createdAt,
                     senderAgentId: resolvedAgentId,
                     senderName: nonGenericAgentName(stringValue(payload["sender_name"] ?? payload["agent_name"])),
                     markdown: finalContent,
-                    isStreaming: false
+                    isStreaming: false,
+                    messageKind: messageKind,
+                    taskId: taskId,
+                    wakeupId: wakeupId,
+                    quickActions: hasQuickActionsField ? parsedQuickActions : nil
                 )
                 events.append(.messageUpserted(threadId: threadId, message: assistantMessage))
+            }
+            if hasQuickActionsField {
+                events.append(
+                    .quickActionsUpdated(
+                        threadId: threadId,
+                        messageId: resolvedMessageUUID,
+                        taskId: taskId,
+                        actions: parsedQuickActions,
+                        failed: false
+                    )
+                )
             }
             events.append(.chatTurnFinished(threadId: threadId, taskId: taskId))
             if let agentId = resolvedAgentId {
@@ -223,8 +245,11 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         case "chat:quick_actions":
             return decodeChatQuickActions(payload: payload)
 
+        case "chat:wakeup_changed":
+            return decodeChatWakeupChanged(payload: payload)
+
         case "chat:session_created", "chat:session_updated", "chat:session_deleted",
-             "chat:session_read", "chat:reply_notification", "chat:wakeup_changed":
+             "chat:session_read", "chat:reply_notification":
             return [.syncRefreshRequested(reason: eventType)]
 
         case "issue:updated":
@@ -516,17 +541,32 @@ public enum MulticaWebSocketEventDecoder: Sendable {
         let content = stringValue(messageDict["content"]) ?? ""
         let createdAt = stringValue(messageDict["created_at"]).flatMap(MulticaJSONCoding.parseISO8601) ?? Date()
         let taskId = stringValue(payload["task_id"] ?? messageDict["task_id"])
+        let messageKind = ChatMessageKind.parse(stringValue(messageDict["message_kind"] ?? payload["message_kind"]))
+        let wakeupId = stringValue(messageDict["wakeup_id"] ?? payload["wakeup_id"])
+        let hasQuickActions = messageDict["quick_actions"] != nil || payload["quick_actions"] != nil
+        let quickActions = hasQuickActions ? parseQuickActions(from: messageDict["quick_actions"] != nil ? messageDict : payload) : nil
         let senderAgentId = agentIdValue(messageDict["agent_id"] ?? payload["agent_id"])
             ?? taskId.flatMap { taskContext[$0]?.agentId }
             ?? (actorType?.lowercased() == "agent" ? agentIdValue(actorId) : nil)
         let senderName = nonGenericAgentName(stringValue(messageDict["sender_name"] ?? payload["sender_name"]))
 
         let item: ChatMessageItem
-        if role == "user" || role == "member" {
+        if messageKind == .wakeup {
+            item = ChatMessageItem.wakeupDivider(
+                id: MulticaIdentifierNormalizer.uuid(from: rawId),
+                createdAt: createdAt,
+                wakeupId: wakeupId,
+                title: nil,
+                taskId: taskId
+            )
+        } else if role == "user" || role == "member" {
             item = ChatMessageItem.userPrompt(
                 id: MulticaIdentifierNormalizer.uuid(from: rawId),
                 createdAt: createdAt,
-                text: content
+                text: content,
+                messageKind: messageKind,
+                taskId: taskId,
+                wakeupId: wakeupId
             )
         } else {
             item = ChatMessageItem.agentText(
@@ -535,32 +575,63 @@ public enum MulticaWebSocketEventDecoder: Sendable {
                 senderAgentId: senderAgentId,
                 senderName: senderName,
                 markdown: content,
-                isStreaming: false
+                isStreaming: false,
+                messageKind: messageKind,
+                taskId: taskId,
+                wakeupId: wakeupId,
+                quickActions: quickActions
             )
         }
         return [.messageUpserted(threadId: threadId, message: item)]
+    }
+
+    private static func parseQuickActions(from dict: [String: Any]) -> [ChatQuickAction] {
+        let rawActions = (dict["quick_actions"] as? [[String: Any]])
+            ?? (dict["actions"] as? [[String: Any]])
+            ?? []
+        return rawActions.compactMap { entry in
+            guard let label = stringValue(entry["label"]), !label.isEmpty else {
+                return nil
+            }
+            let rawPrompt = stringValue(entry["prompt"]) ?? ""
+            let prompt = rawPrompt.isEmpty ? label : rawPrompt
+            let primary = (entry["primary"] as? Bool) ?? false
+            return ChatQuickAction(label: label, prompt: prompt, primary: primary)
+        }
     }
 
     private static func decodeChatQuickActions(payload: [String: Any]) -> [MulticaSSEEvent] {
         guard let sessionId = stringValue(payload["session_id"] ?? payload["chat_session_id"]) else {
             return []
         }
-        let rawActions = (payload["quick_actions"] as? [[String: Any]])
-            ?? (payload["actions"] as? [[String: Any]])
-            ?? []
-        let actions: [ChatQuickAction] = rawActions.compactMap { dict in
-            guard let label = stringValue(dict["label"]),
-                  let prompt = stringValue(dict["prompt"]),
-                  !label.isEmpty, !prompt.isEmpty else {
-                return nil
-            }
-            let primary = (dict["primary"] as? Bool) ?? false
-            return ChatQuickAction(label: label, prompt: prompt, primary: primary)
-        }
+        let messageId = stringValue(payload["message_id"]).map(MulticaIdentifierNormalizer.uuid(from:))
+        let taskId = stringValue(payload["task_id"])
+        let failed = (payload["failed"] as? Bool) ?? false
+        let actions = parseQuickActions(from: payload)
         return [
             .quickActionsUpdated(
                 threadId: ChatThread.directChatThreadId(sessionId: sessionId),
-                actions: actions
+                messageId: messageId,
+                taskId: taskId,
+                actions: actions,
+                failed: failed
+            )
+        ]
+    }
+
+    private static func decodeChatWakeupChanged(payload: [String: Any]) -> [MulticaSSEEvent] {
+        guard let sessionId = stringValue(payload["chat_session_id"] ?? payload["session_id"]),
+              let wakeupId = stringValue(payload["wakeup_id"]) else {
+            return [.syncRefreshRequested(reason: "chat:wakeup_changed")]
+        }
+        let status = ChatWakeupStatus.parse(stringValue(payload["status"]))
+        let taskId = stringValue(payload["task_id"])
+        return [
+            .chatWakeupChanged(
+                threadId: ChatThread.directChatThreadId(sessionId: sessionId),
+                wakeupId: wakeupId,
+                status: status,
+                taskId: taskId
             )
         ]
     }

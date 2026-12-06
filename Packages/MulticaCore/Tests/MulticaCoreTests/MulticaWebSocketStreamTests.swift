@@ -137,7 +137,7 @@ final class MulticaWebSocketStreamTests: XCTestCase {
         // Verify connected -> delta -> quickActions -> reconnecting -> connected -> syncRefreshRequested -> chatTurnFinished
         XCTAssertTrue(received.contains(.connected))
         XCTAssertTrue(received.contains { if case .agentTextDelta(let tid, _, _, _, let delta, true) = $0 { return tid == "chat:sess-1" && delta == "Hello from WS" }; return false })
-        XCTAssertTrue(received.contains { if case .quickActionsUpdated(let tid, let actions) = $0 { return tid == "chat:sess-1" && actions.first?.label == "Run tests" }; return false })
+        XCTAssertTrue(received.contains { if case .quickActionsUpdated(let tid, _, _, let actions, false) = $0 { return tid == "chat:sess-1" && actions.first?.label == "Run tests" }; return false })
         XCTAssertTrue(received.contains { if case .reconnecting(let attempt, _, _, _) = $0 { return attempt == 1 }; return false })
         XCTAssertTrue(received.contains(.syncRefreshRequested(reason: "websocket_reconnected")))
         XCTAssertTrue(received.contains(.chatTurnFinished(threadId: "chat:sess-1", taskId: "t-1")))
@@ -319,7 +319,7 @@ final class MulticaWebSocketStreamTests: XCTestCase {
 
         // 4. `chat:quick_actions` parses `quick_actions` key
         XCTAssertTrue(received.contains {
-            if case .quickActionsUpdated(let tid, let actions) = $0 {
+            if case .quickActionsUpdated(let tid, _, _, let actions, false) = $0 {
                 return tid == "chat:sess-live" && actions.count == 2 && actions[0].label == "Continue" && actions[0].primary
             }
             return false
@@ -424,5 +424,66 @@ final class MulticaWebSocketStreamTests: XCTestCase {
         } else {
             XCTFail("Expected agentTextDelta")
         }
+    }
+
+    func testDecoderHandlesQuickActionsMetadataChatDoneInlineAndWakeupEvents() {
+        // 1. `chat:done` with inline `quick_actions`, `message_kind`, `task_id`
+        let doneEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"chat:done","payload":{"chat_session_id":"sess-9","task_id":"t-9","message_id":"msg-9","content":"Done.","message_kind":"message","quick_actions":[{"label":"Run tests","prompt":"Run the unit tests","primary":true}]}}"#
+        )
+        let expectedMsgId = MulticaIdentifierNormalizer.uuid(from: "msg-9")
+        XCTAssertTrue(doneEvents.contains {
+            if case .messageUpserted(let tid, let msg) = $0 {
+                return tid == "chat:sess-9"
+                    && msg.id == expectedMsgId
+                    && msg.taskId == "t-9"
+                    && msg.messageKind == .message
+                    && msg.quickActions?.first?.label == "Run tests"
+            }
+            return false
+        })
+        XCTAssertTrue(doneEvents.contains {
+            if case .quickActionsUpdated(let tid, let mid, let taskId, let actions, let failed) = $0 {
+                return tid == "chat:sess-9"
+                    && mid == expectedMsgId
+                    && taskId == "t-9"
+                    && actions.count == 1
+                    && failed == false
+            }
+            return false
+        })
+
+        // 2. `chat:quick_actions` preserves `message_id`, `task_id`, and `failed` flag
+        let qaFailed = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"chat:quick_actions","payload":{"chat_session_id":"sess-9","task_id":"t-9","message_id":"msg-9","quick_actions":[],"failed":true}}"#
+        )
+        XCTAssertEqual(
+            qaFailed,
+            [.quickActionsUpdated(threadId: "chat:sess-9", messageId: expectedMsgId, taskId: "t-9", actions: [], failed: true)]
+        )
+
+        // 3. `chat:message` with `message_kind == "wakeup"` decodes to `.wakeupDivider` (never blank userPrompt)
+        let wakeupMsgEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"chat:message","payload":{"chat_session_id":"sess-9","message":{"id":"msg-wk-1","role":"user","content":"","message_kind":"wakeup","wakeup_id":"wk-9","task_id":"t-wk-9"}}}"#
+        )
+        XCTAssertEqual(wakeupMsgEvents.count, 1)
+        if case .messageUpserted(let tid, let msg) = wakeupMsgEvents[0],
+           case .wakeupDivider(let wakeupId, _) = msg.content {
+            XCTAssertEqual(tid, "chat:sess-9")
+            XCTAssertEqual(wakeupId, "wk-9")
+            XCTAssertEqual(msg.messageKind, .wakeup)
+            XCTAssertEqual(msg.taskId, "t-wk-9")
+        } else {
+            XCTFail("Expected wakeupDivider for message_kind == wakeup")
+        }
+
+        // 4. `chat:wakeup_changed` decodes to targeted `.chatWakeupChanged`
+        let wakeupChanged = MulticaWebSocketEventDecoder.decodeEvents(
+            from: #"{"type":"chat:wakeup_changed","payload":{"chat_session_id":"sess-9","wakeup_id":"wk-9","status":"fired","task_id":"t-wk-9"}}"#
+        )
+        XCTAssertEqual(
+            wakeupChanged,
+            [.chatWakeupChanged(threadId: "chat:sess-9", wakeupId: "wk-9", status: .fired, taskId: "t-wk-9")]
+        )
     }
 }

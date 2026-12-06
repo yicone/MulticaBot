@@ -99,6 +99,22 @@ struct ConversationView: View {
                 Divider()
             }
 
+            if thread.kind != .issue {
+                let unanchoredWakeups = chatStore.unanchoredActiveWakeups(in: thread.id)
+                if !unanchoredWakeups.isEmpty {
+                    UnanchoredWakeupsStrip(
+                        wakeups: unanchoredWakeups,
+                        isMutating: { chatStore.isMutatingWakeup($0) },
+                        onCancel: { wakeupId in
+                            Task {
+                                await chatStore.cancelChatWakeup(wakeupId, in: thread.id)
+                            }
+                        }
+                    )
+                    Divider()
+                }
+            }
+
             ZStack {
                 if isLoadingMessages && rawMessages.isEmpty {
                     ConversationLoadingView()
@@ -707,6 +723,31 @@ struct ChatMessageRow: View {
                     )
                     .padding(.leading, 34)
                 }
+
+                if !isStreaming, thread.kind != .issue {
+                    let anchoredWakeups = chatStore.wakeups(anchoredTo: item, in: thread.id)
+                    if !anchoredWakeups.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(anchoredWakeups) { wakeup in
+                                ChatWakeupStatusStrip(
+                                    wakeup: wakeup,
+                                    isMutating: chatStore.isMutatingWakeup(wakeup.id),
+                                    onCancel: {
+                                        Task {
+                                            await chatStore.cancelChatWakeup(wakeup.id, in: thread.id)
+                                        }
+                                    },
+                                    onRetry: {
+                                        Task {
+                                            await chatStore.retryChatWakeup(wakeup.id, in: thread.id)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        .padding(.leading, 34)
+                    }
+                }
             }
 
         case .liveRunStatus(let runId, let currentStep, let elapsedSeconds, let logs, let isCompleted):
@@ -765,6 +806,14 @@ struct ChatMessageRow: View {
                         _ = await chatStore.replyAndResumeBlocker(reply, messageId: item.id, in: thread.id)
                     }
                 }
+            )
+
+        case .wakeupDivider(let wakeupId, let fallbackTitle):
+            let resolvedTitle = wakeupId.flatMap { chatStore.wakeup(withId: $0, in: thread.id)?.title }
+                ?? fallbackTitle
+            WakeupDividerRow(
+                title: resolvedTitle,
+                createdAt: item.createdAt
             )
         }
     }
@@ -1365,10 +1414,17 @@ private struct AgentOptionPromptCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(prompt.question)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 5) {
+                if prompt.source == .serverQuickActions {
+                    Image(systemName: "sparkles")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Text(prompt.question)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(prompt.source == .serverQuickActions ? .secondary : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if let selectedChoice {
                 HStack(spacing: 5) {
@@ -1616,6 +1672,222 @@ private struct DerivedIssueProgressCardView: View {
             .foregroundStyle(.secondary)
             .controlSize(.mini)
         }
+    }
+}
+
+// MARK: - Direct Chat Wakeup Divider & Inline Status Strips
+
+/// Compact timeline divider rendered for `message_kind == "wakeup"` turns instead of an empty user bubble.
+private struct WakeupDividerRow: View {
+    let title: String?
+    let createdAt: Date
+
+    private var labelText: String {
+        let clean = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let clean, !clean.isEmpty {
+            return "回调唤醒 · \(clean)"
+        }
+        return "回调唤醒已触发"
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: 1)
+
+            HStack(spacing: 6) {
+                Image(systemName: "bell.badge")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(labelText)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text(createdAt, style: .time)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color.primary.opacity(0.04), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: 1)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+/// Lightweight callback status strip anchored directly below the Agent bubble that registered the wakeup.
+private struct ChatWakeupStatusStrip: View {
+    let wakeup: ChatWakeupItem
+    let isMutating: Bool
+    let onCancel: () -> Void
+    let onRetry: () -> Void
+
+    private var tint: Color {
+        switch wakeup.status {
+        case .active: return .accentColor
+        case .fired: return .green
+        case .failed: return .red
+        case .expired, .cancelled: return .secondary
+        }
+    }
+
+    private var iconName: String {
+        switch wakeup.status {
+        case .active: return "clock.badge.checkmark"
+        case .fired: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        case .expired: return "clock.badge.exclamationmark"
+        case .cancelled: return "slash.circle"
+        }
+    }
+
+    private var detailText: String? {
+        switch wakeup.status {
+        case .active:
+            var parts = [wakeup.scheduleSummary()]
+            if let note = wakeup.lastCheckNote, !note.isEmpty {
+                parts.append(note)
+            }
+            return parts.joined(separator: " · ")
+        case .failed:
+            if let err = wakeup.lastError, !err.isEmpty {
+                return err
+            }
+            return wakeup.endReason
+        case .fired, .expired, .cancelled:
+            if let reason = wakeup.endReason, !reason.isEmpty {
+                return reason
+            }
+            if let note = wakeup.lastCheckNote, !note.isEmpty {
+                return note
+            }
+            return nil
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: iconName)
+                .font(.caption)
+                .foregroundStyle(tint)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(wakeup.status.localizedLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(tint.opacity(0.12), in: Capsule())
+
+                    Text(wakeup.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(wakeup.status == .active ? .primary : .secondary)
+                        .lineLimit(1)
+                }
+
+                if let detailText, !detailText.isEmpty {
+                    Text(detailText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if wakeup.status == .active {
+                if isMutating {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Button("取消") {
+                        onCancel()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            } else if wakeup.status == .failed {
+                if isMutating {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Button("重试") {
+                        onRetry()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(
+            wakeup.status == .active ? tint.opacity(0.06) : Color.primary.opacity(0.03),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                    wakeup.status == .active ? tint.opacity(0.22) : Color.primary.opacity(0.08),
+                    lineWidth: 0.75
+                )
+        )
+    }
+}
+
+/// Compact summary strip shown at the top of a Direct Chat only when an active wakeup's
+/// source message is outside the currently loaded message window.
+private struct UnanchoredWakeupsStrip: View {
+    let wakeups: [ChatWakeupItem]
+    let isMutating: (String) -> Bool
+    let onCancel: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(wakeups) { wakeup in
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.badge.checkmark")
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+
+                    Text("等待回调 · \(wakeup.title)")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+
+                    Text(wakeup.scheduleSummary())
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
+                    if isMutating(wakeup.id) {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Button("取消") {
+                            onCancel(wakeup.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.05))
     }
 }
 

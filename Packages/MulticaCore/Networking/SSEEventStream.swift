@@ -72,7 +72,19 @@ public enum MulticaSSEEvent: Sendable, Equatable {
         activeRunCount: Int?,
         maxConcurrency: Int?
     )
-    case quickActionsUpdated(threadId: String, actions: [ChatQuickAction])
+    case quickActionsUpdated(
+        threadId: String,
+        messageId: UUID?,
+        taskId: String?,
+        actions: [ChatQuickAction],
+        failed: Bool
+    )
+    case chatWakeupChanged(
+        threadId: String,
+        wakeupId: String,
+        status: ChatWakeupStatus?,
+        taskId: String?
+    )
     case pullRequestUpdated(issueId: String, pullRequest: MulticaPullRequest?)
     case chatTurnFinished(threadId: String, taskId: String?)
     case syncRefreshRequested(reason: String)

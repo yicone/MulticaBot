@@ -172,11 +172,14 @@ final class DerivedIssueFlowTests: XCTestCase {
         store.applySSEEvent(
             .quickActionsUpdated(
                 threadId: leadHub.id,
+                messageId: latestPromptMsg.id,
+                taskId: nil,
                 actions: [
                     ChatQuickAction(label: "选A全部通过", prompt: "选A"),
                     ChatQuickAction(label: "选B暂缓AA-16", prompt: "选B"),
                     ChatQuickAction(label: "核对两单状态", prompt: "核对"),
-                ]
+                ],
+                failed: false
             )
         )
 
@@ -465,11 +468,14 @@ final class DerivedIssueFlowTests: XCTestCase {
         store.applySSEEvent(
             .quickActionsUpdated(
                 threadId: leadHub.id,
+                messageId: nil,
+                taskId: nil,
                 actions: [
                     ChatQuickAction(label: "确认修改范围", prompt: "确认修改范围"),
                     ChatQuickAction(label: "要求复验结果", prompt: "要求复验结果"),
                     ChatQuickAction(label: "核对迁移冲突", prompt: "核对迁移冲突"),
-                ]
+                ],
+                failed: false
             )
         )
         XCTAssertEqual(store.quickActions(for: leadHub.id).count, 3)
@@ -695,5 +701,356 @@ final class DerivedIssueFlowTests: XCTestCase {
             isStreaming: false
         )
         XCTAssertNil(AgentOptionPromptExtractor.extract(from: plainSummary))
+    }
+
+    @MainActor
+    func testServerQuickActionsFallbackPriorityCrossTurnSafetyAndRestartPersistence() async throws {
+        let mika = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "claude",
+            model: "claude-opus-4-6",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let threadId = "chat:sess-qa-fallback"
+        let thread = ChatThread(
+            id: threadId,
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            isPinned: true
+        )
+
+        let explicitOptionsMsg = ChatMessageItem.agentText(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-explicit-1"),
+            createdAt: Date(timeIntervalSince1970: 100),
+            senderAgentId: mika.id,
+            senderName: mika.name,
+            markdown: """
+            请选一个方案：
+            A. 先发灰度
+            B. 直接全量
+            """,
+            isStreaming: false,
+            quickActions: [
+                ChatQuickAction(label: "服务端建议1", prompt: "执行服务端建议1", primary: true),
+            ]
+        )
+
+        let plainReplyMsg = ChatMessageItem.agentText(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-plain-2"),
+            createdAt: Date(timeIntervalSince1970: 200),
+            senderAgentId: mika.id,
+            senderName: mika.name,
+            markdown: "已完成后端接口检查，CI 全部通过。",
+            isStreaming: false,
+            taskId: "task-2",
+            quickActions: [
+                ChatQuickAction(label: "运行真机构建", prompt: "请执行真机构建验证", primary: true),
+                ChatQuickAction(label: "查看变更摘要", prompt: "请总结这次改动"),
+            ]
+        )
+
+        let noResponseMsg = ChatMessageItem.agentText(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-noresp-3"),
+            createdAt: Date(timeIntervalSince1970: 210),
+            senderAgentId: mika.id,
+            senderName: mika.name,
+            markdown: "（无回复）",
+            isStreaming: false,
+            messageKind: .noResponse,
+            quickActions: [ChatQuickAction(label: "不应展示", prompt: "不应展示")]
+        )
+
+        // 1. Explicit local options MUST take priority over server `quick_actions`.
+        let priorityStore = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [thread],
+            initialMessagesByThread: [threadId: [explicitOptionsMsg]]
+        )
+        let explicitPrompt = try XCTUnwrap(priorityStore.agentOptionPrompt(for: explicitOptionsMsg, in: threadId))
+        XCTAssertEqual(explicitPrompt.source, .extractedOptions)
+        XCTAssertEqual(explicitPrompt.choices.map(\.key), ["A", "B"])
+
+        // 2. Restart + REST reload restores persisted `quick_actions` fallback on plain latest reply.
+        final class RestartQuickActionsService: MulticaServiceProtocol, @unchecked Sendable {
+            let scriptedThreads: [ChatThread]
+            let scriptedMessages: [ChatMessageItem]
+
+            init(threads: [ChatThread], messages: [ChatMessageItem]) {
+                self.scriptedThreads = threads
+                self.scriptedMessages = messages
+            }
+
+            func fetchAgents() async throws -> [AgentContact] { [] }
+            func fetchRuntimes() async throws -> [RuntimeNode] { [] }
+            func fetchThreads() async throws -> [ChatThread] { scriptedThreads }
+            func fetchMessages(for threadId: String) async throws -> [ChatMessageItem] { scriptedMessages }
+            func sendMessage(text: String, attachments: [URL], in threadId: String) async throws -> AsyncStream<ChatStreamUpdate> {
+                AsyncStream { $0.finish() }
+            }
+            func submitReviewDecision(_ decision: ReviewDecision, for issueId: String, in threadId: String, comment: String?) async throws {}
+            func confirmReviewPassed(for issueId: String, in threadId: String, comment: String?) async throws {}
+            func answerBlocker(option: String, for issueId: String, in threadId: String) async throws {}
+        }
+
+        let restartService = RestartQuickActionsService(
+            threads: [thread],
+            messages: [explicitOptionsMsg, plainReplyMsg]
+        )
+        let restartedStore = ChatStore(service: restartService, mode: .live)
+        await restartedStore.loadInitialData()
+
+        XCTAssertNil(restartedStore.agentOptionPrompt(for: explicitOptionsMsg, in: threadId))
+        let fallbackPrompt = try XCTUnwrap(restartedStore.agentOptionPrompt(for: plainReplyMsg, in: threadId))
+        XCTAssertEqual(fallbackPrompt.source, .serverQuickActions)
+        XCTAssertEqual(fallbackPrompt.question, "建议下一步")
+        XCTAssertEqual(fallbackPrompt.choices.map(\.label), ["运行真机构建", "查看变更摘要"])
+        XCTAssertTrue(fallbackPrompt.choices[0].isRecommended)
+        XCTAssertEqual(fallbackPrompt.choices[0].replyText, "请执行真机构建验证")
+        XCTAssertTrue(restartedStore.hasActiveAgentOptionPrompt(in: threadId))
+
+        // 3. `failed: true` quick_actions update must NOT wipe existing actions.
+        restartedStore.applySSEEvent(
+            .quickActionsUpdated(
+                threadId: threadId,
+                messageId: plainReplyMsg.id,
+                taskId: "task-2",
+                actions: [],
+                failed: true
+            )
+        )
+        XCTAssertEqual(restartedStore.quickActions(forMessageId: plainReplyMsg.id).count, 2)
+
+        // 4. Late-arriving quick_actions for an OLDER message_id must NOT leak onto the newer reply.
+        let newerPlainMsg = ChatMessageItem.agentText(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-newer-3"),
+            createdAt: Date(timeIntervalSince1970: 300),
+            senderAgentId: mika.id,
+            senderName: mika.name,
+            markdown: "收到，我来继续跟进。",
+            isStreaming: false,
+            taskId: "task-3"
+        )
+        restartedStore.applySSEEvent(.messageUpserted(threadId: threadId, message: newerPlainMsg))
+        XCTAssertNil(restartedStore.agentOptionPrompt(for: plainReplyMsg, in: threadId))
+        XCTAssertNil(restartedStore.agentOptionPrompt(for: newerPlainMsg, in: threadId))
+
+        restartedStore.applySSEEvent(
+            .quickActionsUpdated(
+                threadId: threadId,
+                messageId: plainReplyMsg.id,
+                taskId: "task-2",
+                actions: [ChatQuickAction(label: "过时建议", prompt: "过时建议", primary: true)],
+                failed: false
+            )
+        )
+        XCTAssertNil(
+            restartedStore.agentOptionPrompt(for: newerPlainMsg, in: threadId),
+            "Late quick_actions bound to an older message_id must never appear on the latest reply"
+        )
+        XCTAssertNil(
+            restartedStore.agentOptionPrompt(for: plainReplyMsg, in: threadId),
+            "Older message must stay retired once a newer conversational reply exists"
+        )
+
+        // 5. Clicking a fallback suggestion converges into a compact answered receipt.
+        restartedStore.applySSEEvent(
+            .quickActionsUpdated(
+                threadId: threadId,
+                messageId: newerPlainMsg.id,
+                taskId: "task-3",
+                actions: [ChatQuickAction(label: "补充日志", prompt: "请补充详细日志", primary: true)],
+                failed: false
+            )
+        )
+        let activeFallback = try XCTUnwrap(restartedStore.agentOptionPrompt(for: newerPlainMsg, in: threadId))
+        await restartedStore.selectAgentOptionChoice(activeFallback.choices[0], for: activeFallback, in: threadId)
+        XCTAssertEqual(restartedStore.selectedOptionChoice(for: newerPlainMsg.id)?.label, "补充日志")
+        XCTAssertNotNil(restartedStore.agentOptionPrompt(for: newerPlainMsg, in: threadId))
+
+        // 6. `no_response` messages never render fallback cards.
+        let noRespStore = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [thread],
+            initialMessagesByThread: [threadId: [noResponseMsg]]
+        )
+        XCTAssertNil(noRespStore.agentOptionPrompt(for: noResponseMsg, in: threadId))
+    }
+
+    @MainActor
+    func testDirectChatWakeupsAnchoringDividerAndIssueIsolation() async throws {
+        let mika = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "claude",
+            model: "claude-opus-4-6",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let chatThreadId = "chat:sess-wakeup-1"
+        let issueThreadId = "issue:iss-wakeup-1"
+        let chatThread = ChatThread(
+            id: chatThreadId,
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            isPinned: true
+        )
+        let issueThread = ChatThread(
+            id: issueThreadId,
+            title: "Issue #1",
+            isGroup: false,
+            kind: .issue,
+            participants: [mika],
+            activeIssueId: "iss-wakeup-1"
+        )
+
+        let msgA = ChatMessageItem.agentText(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-w-1"),
+            createdAt: Date(timeIntervalSince1970: 100),
+            senderAgentId: mika.id,
+            senderName: mika.name,
+            markdown: "我来盯住 CI，每 5 分钟检查一次。",
+            isStreaming: false,
+            taskId: "task-w-1",
+            quickActions: [ChatQuickAction(label: "手动催一下", prompt: "现在查一下", primary: true)]
+        )
+        let msgB = ChatMessageItem.agentText(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-w-2"),
+            createdAt: Date(timeIntervalSince1970: 120),
+            senderAgentId: mika.id,
+            senderName: mika.name,
+            markdown: "已设定打包完成后提醒。",
+            isStreaming: false,
+            taskId: "task-w-2"
+        )
+
+        actor WakeupMockService: MulticaServiceProtocol {
+            var wakeups: [ChatWakeupItem]
+            var cancelledIds: [String] = []
+            var retriedIds: [String] = []
+            let threadsList: [ChatThread]
+            let messagesMap: [String: [ChatMessageItem]]
+
+            init(threads: [ChatThread], messages: [String: [ChatMessageItem]], wakeups: [ChatWakeupItem]) {
+                self.threadsList = threads
+                self.messagesMap = messages
+                self.wakeups = wakeups
+            }
+
+            func fetchAgents() async throws -> [AgentContact] { [] }
+            func fetchRuntimes() async throws -> [RuntimeNode] { [] }
+            func fetchThreads() async throws -> [ChatThread] { threadsList }
+            func fetchMessages(for threadId: String) async throws -> [ChatMessageItem] { messagesMap[threadId] ?? [] }
+            func sendMessage(text: String, attachments: [URL], in threadId: String) async throws -> AsyncStream<ChatStreamUpdate> {
+                AsyncStream { $0.finish() }
+            }
+            func submitReviewDecision(_ decision: ReviewDecision, for issueId: String, in threadId: String, comment: String?) async throws {}
+            func confirmReviewPassed(for issueId: String, in threadId: String, comment: String?) async throws {}
+            func answerBlocker(option: String, for issueId: String, in threadId: String) async throws {}
+            func fetchChatWakeups(for threadId: String) async throws -> [ChatWakeupItem] {
+                guard !threadId.hasPrefix("issue:") else { return [] }
+                return wakeups
+            }
+            func cancelChatWakeup(wakeupId: String, in threadId: String) async throws {
+                cancelledIds.append(wakeupId)
+                if let idx = wakeups.firstIndex(where: { $0.id == wakeupId }) {
+                    wakeups[idx].status = .cancelled
+                }
+            }
+            func retryChatWakeup(wakeupId: String, in threadId: String) async throws {
+                retriedIds.append(wakeupId)
+                if let idx = wakeups.firstIndex(where: { $0.id == wakeupId }) {
+                    wakeups[idx].status = .active
+                }
+            }
+        }
+
+        let activeWakeupByMsg = ChatWakeupItem(
+            id: "wk-1",
+            chatSessionId: "sess-wakeup-1",
+            agentId: mika.id,
+            title: "CI 巡检",
+            kind: .check,
+            intervalSeconds: 300,
+            status: .active,
+            checkCount: 2,
+            lastCheckNote: "iOS 构建进行中",
+            sourceMessageId: "msg-w-1",
+            createdAt: Date(timeIntervalSince1970: 101)
+        )
+        let failedWakeupByTask = ChatWakeupItem(
+            id: "wk-2",
+            chatSessionId: "sess-wakeup-1",
+            agentId: mika.id,
+            title: "发版提醒",
+            kind: .at,
+            status: .failed,
+            lastError: "runtime offline",
+            sourceMessageId: nil,
+            sourceTaskId: "task-w-2",
+            createdAt: Date(timeIntervalSince1970: 121)
+        )
+        let unanchoredActive = ChatWakeupItem(
+            id: "wk-3",
+            chatSessionId: "sess-wakeup-1",
+            agentId: mika.id,
+            title: "历史巡检",
+            kind: .condition,
+            status: .active,
+            sourceMessageId: "msg-not-in-page",
+            createdAt: Date(timeIntervalSince1970: 50)
+        )
+
+        let service = WakeupMockService(
+            threads: [chatThread, issueThread],
+            messages: [
+                chatThreadId: [msgA, msgB],
+                issueThreadId: [msgA],
+            ],
+            wakeups: [activeWakeupByMsg, failedWakeupByTask, unanchoredActive]
+        )
+        let store = ChatStore(service: service, mode: .live)
+        await store.loadInitialData()
+
+        // 1. Anchoring via `sourceMessageId` and fallback `sourceTaskId`.
+        XCTAssertEqual(store.wakeups(anchoredTo: msgA, in: chatThreadId).map(\.id), ["wk-1"])
+        XCTAssertEqual(store.wakeups(anchoredTo: msgB, in: chatThreadId).map(\.id), ["wk-2"])
+        XCTAssertEqual(store.unanchoredActiveWakeups(in: chatThreadId).map(\.id), ["wk-3"])
+        XCTAssertEqual(store.wakeup(withId: "wk-1", in: chatThreadId)?.title, "CI 巡检")
+
+        // 2. Issue thread stays strictly isolated (no wakeups, full unfiltered messages).
+        XCTAssertTrue(store.wakeups(for: issueThreadId).isEmpty)
+        XCTAssertTrue(store.unanchoredActiveWakeups(in: issueThreadId).isEmpty)
+        XCTAssertEqual(store.messages(for: issueThreadId).count, 1)
+
+        // 3. Cancel active wakeup & retry failed wakeup update state via service + targeted refresh.
+        await store.cancelChatWakeup("wk-1", in: chatThreadId)
+        XCTAssertEqual(store.wakeup(withId: "wk-1", in: chatThreadId)?.status, .cancelled)
+        await store.retryChatWakeup("wk-2", in: chatThreadId)
+        XCTAssertEqual(store.wakeup(withId: "wk-2", in: chatThreadId)?.status, .active)
+
+        // 4. `.wakeupDivider` starts a new turn and retires any prior turn's fallback prompt.
+        let divider = ChatMessageItem.wakeupDivider(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-divider-1"),
+            createdAt: Date(timeIntervalSince1970: 200),
+            wakeupId: "wk-1"
+        )
+        store.applySSEEvent(.messageUpserted(threadId: chatThreadId, message: divider))
+        XCTAssertNil(store.agentOptionPrompt(for: msgA, in: chatThreadId))
+        XCTAssertEqual(
+            store.classifyMessage(divider, in: chatThreadId).matchedRule,
+            "structured.wakeup_divider"
+        )
     }
 }

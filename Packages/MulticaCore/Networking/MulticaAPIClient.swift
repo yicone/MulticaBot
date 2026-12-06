@@ -136,6 +136,12 @@ public protocol MulticaServiceProtocol: Sendable {
     func fetchPullRequests(forIssueId issueId: String) async throws -> [MulticaPullRequest]
     /// PR summary + optional GitHub unified diff (`pr_plus_github_diff` strategy).
     func fetchIssueDiff(forIssueId issueId: String, in threadId: String) async throws -> IssueDiffResult
+    /// Direct Chat wakeups (`GET /api/chat/sessions/{id}/wakeups`). Returns `[]` on 404 or non-Direct-Chat threads.
+    func fetchChatWakeups(for threadId: String) async throws -> [ChatWakeupItem]
+    /// Cancels an active Direct Chat wakeup (`POST /api/chat/sessions/{id}/wakeups/{wakeupId}/cancel`).
+    func cancelChatWakeup(wakeupId: String, in threadId: String) async throws
+    /// Retries a failed Direct Chat wakeup (`POST /api/chat/sessions/{id}/wakeups/{wakeupId}/retry`).
+    func retryChatWakeup(wakeupId: String, in threadId: String) async throws
 }
 
 public extension MulticaServiceProtocol {
@@ -152,6 +158,21 @@ public extension MulticaServiceProtocol {
     func fetchIssueDiff(forIssueId issueId: String, in threadId: String) async throws -> IssueDiffResult {
         let diffText = try await fetchDiff(forIssueId: issueId, in: threadId)
         return IssueDiffResult(files: DiffParser().parse(diffText), pullRequests: [], fallbackNotice: nil)
+    }
+
+    func fetchChatWakeups(for threadId: String) async throws -> [ChatWakeupItem] {
+        _ = threadId
+        return []
+    }
+
+    func cancelChatWakeup(wakeupId: String, in threadId: String) async throws {
+        _ = (wakeupId, threadId)
+        throw MulticaAPIError.notImplemented
+    }
+
+    func retryChatWakeup(wakeupId: String, in threadId: String) async throws {
+        _ = (wakeupId, threadId)
+        throw MulticaAPIError.notImplemented
     }
 
     func steerAgent(
@@ -767,6 +788,87 @@ struct WireChatSessionDTO: Decodable, Sendable {
     let lastMessage: WireChatLastMessageDTO?
 }
 
+struct WireChatQuickActionDTO: Decodable, Sendable {
+    let label: String
+    let prompt: String?
+    let primary: Bool?
+
+    func toDomain() -> ChatQuickAction? {
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanLabel.isEmpty else { return nil }
+        let rawPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedPrompt = rawPrompt.isEmpty ? cleanLabel : rawPrompt
+        return ChatQuickAction(label: cleanLabel, prompt: resolvedPrompt, primary: primary ?? false)
+    }
+}
+
+struct WireChatWakeupDTO: Decodable, Sendable {
+    let id: String
+    let chatSessionId: String?
+    let agentId: String?
+    let title: String?
+    let instruction: String?
+    let kind: String?
+    let intervalSeconds: Int?
+    let fireAt: Date?
+    let nextEvalAt: Date?
+    let expiresAt: Date?
+    let status: String?
+    let endReason: String?
+    let endedAt: Date?
+    let checkCount: Int?
+    let lastCheckNote: String?
+    let lastCheckedAt: Date?
+    let lastTaskId: String?
+    let lastTaskStatus: String?
+    let lastFiredAt: Date?
+    let lastError: String?
+    let sourceMessageId: String?
+    let sourceTaskId: String?
+    let createdAt: Date?
+    let updatedAt: Date?
+
+    func toDomain(defaultSessionId: String) -> ChatWakeupItem {
+        let resolvedSessionId = (chatSessionId?.isEmpty == false ? chatSessionId! : defaultSessionId)
+        let resolvedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackTitle = instruction?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle: String
+        if let resolvedTitle, !resolvedTitle.isEmpty {
+            displayTitle = resolvedTitle
+        } else if let fallbackTitle, !fallbackTitle.isEmpty {
+            displayTitle = String(fallbackTitle.prefix(48))
+        } else {
+            displayTitle = "回调唤醒"
+        }
+        return ChatWakeupItem(
+            id: id,
+            chatSessionId: resolvedSessionId,
+            agentId: AgentContact.normalizedAgentId(agentId),
+            title: displayTitle,
+            instruction: instruction ?? "",
+            kind: ChatWakeupKind.parse(kind),
+            intervalSeconds: intervalSeconds,
+            fireAt: fireAt,
+            nextEvalAt: nextEvalAt,
+            expiresAt: expiresAt,
+            status: ChatWakeupStatus.parse(status) ?? .active,
+            endReason: endReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+            endedAt: endedAt,
+            checkCount: checkCount ?? 0,
+            lastCheckNote: lastCheckNote?.trimmingCharacters(in: .whitespacesAndNewlines),
+            lastCheckedAt: lastCheckedAt,
+            lastTaskId: lastTaskId,
+            lastTaskStatus: lastTaskStatus,
+            lastFiredAt: lastFiredAt,
+            lastError: lastError?.trimmingCharacters(in: .whitespacesAndNewlines),
+            sourceMessageId: sourceMessageId,
+            sourceTaskId: sourceTaskId,
+            createdAt: createdAt ?? Date(),
+            updatedAt: updatedAt ?? createdAt ?? Date()
+        )
+    }
+}
+
 struct WireChatMessageDTO: Decodable, Sendable {
     let id: String
     let sessionId: String?
@@ -775,17 +877,37 @@ struct WireChatMessageDTO: Decodable, Sendable {
     let content: String?
     let agentId: String?
     let senderName: String?
+    let taskId: String?
+    let messageKind: String?
+    let wakeupId: String?
+    let quickActions: [WireChatQuickActionDTO]?
     let createdAt: Date?
 
     func toDomain(defaultAgent: AgentContact? = nil) -> ChatMessageItem {
         let normalizedRole = (role ?? "assistant").lowercased()
         let timestamp = createdAt ?? Date()
         let messageId = MulticaIdentifierNormalizer.uuid(from: id)
+        let kind = ChatMessageKind.parse(messageKind)
+        let resolvedQuickActions = quickActions?.compactMap { $0.toDomain() }
+
+        if kind == .wakeup {
+            return ChatMessageItem.wakeupDivider(
+                id: messageId,
+                createdAt: timestamp,
+                wakeupId: wakeupId,
+                title: nil,
+                taskId: taskId
+            )
+        }
+
         if normalizedRole == "user" || normalizedRole == "member" {
             return ChatMessageItem.userPrompt(
                 id: messageId,
                 createdAt: timestamp,
-                text: content ?? ""
+                text: content ?? "",
+                messageKind: kind,
+                taskId: taskId,
+                wakeupId: wakeupId
             )
         }
         let resolvedAgentId = AgentContact.normalizedAgentId(agentId) ?? defaultAgent?.id
@@ -803,7 +925,11 @@ struct WireChatMessageDTO: Decodable, Sendable {
             senderAgentId: resolvedAgentId,
             senderName: resolvedName,
             markdown: content ?? "",
-            isStreaming: false
+            isStreaming: false,
+            messageKind: kind,
+            taskId: taskId,
+            wakeupId: wakeupId,
+            quickActions: resolvedQuickActions
         )
     }
 }
@@ -1631,6 +1757,49 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                 return try await fetchIssueMessages(issueId: threadId, agentLookup: agentLookup)
             }
         }
+    }
+
+    // MARK: - Direct Chat Wakeups
+
+    public func fetchChatWakeups(for threadId: String) async throws -> [ChatWakeupItem] {
+        guard !threadId.hasPrefix(ChatThread.issueIDPrefix) else { return [] }
+        let sessionId = ChatThread.extractResourceId(from: threadId)
+        guard !sessionId.isEmpty else { return [] }
+        let encodedId = encodePathSegment(sessionId)
+        let request = try await buildRequest(method: "GET", relativePath: "chat/sessions/\(encodedId)/wakeups")
+        do {
+            let data = try await execute(request)
+            guard !data.isEmpty else { return [] }
+            let dtos: [WireChatWakeupDTO] = try decodeCollection(from: data)
+            return dtos.map { $0.toDomain(defaultSessionId: sessionId) }
+        } catch MulticaAPIError.notFound {
+            // Older Multica backends predate chat wakeups; treat 404 as empty.
+            return []
+        }
+    }
+
+    public func cancelChatWakeup(wakeupId: String, in threadId: String) async throws {
+        guard !threadId.hasPrefix(ChatThread.issueIDPrefix) else { return }
+        let sessionId = ChatThread.extractResourceId(from: threadId)
+        let encodedSession = encodePathSegment(sessionId)
+        let encodedWakeup = encodePathSegment(wakeupId)
+        let request = try await buildRequest(
+            method: "POST",
+            relativePath: "chat/sessions/\(encodedSession)/wakeups/\(encodedWakeup)/cancel"
+        )
+        _ = try await execute(request)
+    }
+
+    public func retryChatWakeup(wakeupId: String, in threadId: String) async throws {
+        guard !threadId.hasPrefix(ChatThread.issueIDPrefix) else { return }
+        let sessionId = ChatThread.extractResourceId(from: threadId)
+        let encodedSession = encodePathSegment(sessionId)
+        let encodedWakeup = encodePathSegment(wakeupId)
+        let request = try await buildRequest(
+            method: "POST",
+            relativePath: "chat/sessions/\(encodedSession)/wakeups/\(encodedWakeup)/retry"
+        )
+        _ = try await execute(request)
     }
 
     private func fetchDirectChatMessages(

@@ -45,20 +45,28 @@ public struct AgentOptionChoice: Identifiable, Codable, Sendable, Equatable, Has
 /// Clicking any option sends the selected choice directly as a user reply to the Agent,
 /// allowing the Agent (e.g. Mika) to execute Issue creation, assignment, or kickoff itself.
 public struct AgentOptionPrompt: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public enum Source: String, Codable, Sendable, Equatable, Hashable {
+        case extractedOptions
+        case serverQuickActions
+    }
+
     public let id: String
     public let sourceMessageId: UUID
     public let question: String
     public let choices: [AgentOptionChoice]
+    public let source: Source
 
     public init(
         sourceMessageId: UUID,
         question: String,
-        choices: [AgentOptionChoice]
+        choices: [AgentOptionChoice],
+        source: Source = .extractedOptions
     ) {
         self.id = "prompt:\(sourceMessageId.uuidString)"
         self.sourceMessageId = sourceMessageId
         self.question = question
         self.choices = choices
+        self.source = source
     }
 }
 

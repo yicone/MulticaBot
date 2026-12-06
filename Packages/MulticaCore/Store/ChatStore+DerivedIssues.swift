@@ -5,29 +5,61 @@ public extension ChatStore {
 
     /// Returns a lightweight confirmation/choice prompt for `message` when:
     /// - `threadId` is a conversational chat (Lead hub or Agent chat, not an Issue thread),
-    /// - `message` is a completed `.agentText` containing explicit options or a confirmation question, AND
+    /// - `message` is a completed non-empty `.agentText` (excluding `no_response` / `onboarding_opening`), AND
+    /// - either local `AgentOptionPromptExtractor` parses explicit options/confirmation (priority 1),
+    ///   or the message has server-provided `quick_actions` persisted/pushed for `message.id` (priority 2 fallback), AND
     /// - either the user clicked an option on this card (shown as a compact answered receipt),
-    ///   or `message` is still the latest conversational message in `threadId` (no later `.userPrompt`
-    ///   and no later non-empty `.agentText`, ignoring non-conversational run pills so restarting the app
+    ///   or `message` is still the latest conversational message in `threadId` (no later `.userPrompt`,
+    ///   `.wakeupDivider`, or non-empty `.agentText`, ignoring non-conversational run pills so restarting the app
     ///   and reloading history from REST deterministically restores unclicked option cards).
     func agentOptionPrompt(
         for message: ChatMessageItem,
         in threadId: String
     ) -> AgentOptionPrompt? {
         guard !isIssueThread(threadId) else { return nil }
-        guard let prompt = AgentOptionPromptExtractor.extract(from: message) else { return nil }
+        guard case .agentText(let markdown, false) = message.content,
+              !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        if message.messageKind == .noResponse || message.messageKind == .onboardingOpening {
+            return nil
+        }
+
+        let candidatePrompt: AgentOptionPrompt
+        if let extracted = AgentOptionPromptExtractor.extract(from: message) {
+            candidatePrompt = extracted
+        } else {
+            let serverActions = quickActionsByMessageId[message.id] ?? message.quickActions ?? []
+            guard !serverActions.isEmpty else { return nil }
+            let choices = serverActions.enumerated().map { idx, action in
+                AgentOptionChoice(
+                    id: "\(message.id.uuidString):qa:\(idx)",
+                    key: nil,
+                    label: action.label,
+                    detail: action.prompt == action.label ? nil : action.prompt,
+                    replyText: action.prompt,
+                    isRecommended: action.primary
+                )
+            }
+            candidatePrompt = AgentOptionPrompt(
+                sourceMessageId: message.id,
+                question: "建议下一步",
+                choices: choices,
+                source: .serverQuickActions
+            )
+        }
 
         if selectedOptionChoiceByMessageId[message.id] != nil {
-            return prompt
+            return candidatePrompt
         }
 
         let threadMessages = messages(for: threadId)
         guard let idx = threadMessages.firstIndex(where: { $0.id == message.id }) else {
-            return prompt
+            return candidatePrompt
         }
         let hasLaterConversationMessage = threadMessages[(idx + 1)...].contains { item in
             switch item.content {
-            case .userPrompt:
+            case .userPrompt, .wakeupDivider:
                 return true
             case .agentText(let markdown, _):
                 return !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -35,7 +67,7 @@ public extension ChatStore {
                 return false
             }
         }
-        return hasLaterConversationMessage ? nil : prompt
+        return hasLaterConversationMessage ? nil : candidatePrompt
     }
 
     func selectedOptionChoice(for messageId: UUID) -> AgentOptionChoice? {
@@ -49,7 +81,7 @@ public extension ChatStore {
         let threadMessages = messages(for: threadId)
         for item in threadMessages.reversed() {
             switch item.content {
-            case .userPrompt:
+            case .userPrompt, .wakeupDivider:
                 return false
             case .agentText(let markdown, false):
                 guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

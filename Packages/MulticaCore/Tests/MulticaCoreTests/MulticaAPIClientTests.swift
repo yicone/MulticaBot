@@ -1192,4 +1192,177 @@ final class MulticaAPIClientTests: XCTestCase {
             XCTFail("Expected reviewGate item")
         }
     }
+
+    func testDirectChatMessagesDecodeQuickActionsAndWakeupDivider() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-qa", workspaceSlug: "acme")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_token")
+
+        let transport = MockHTTPTransport { request in
+            let url = try XCTUnwrap(request.url)
+            let json: String
+            switch url.path {
+            case "/api/agents":
+                json = #"[{"id":"ag-mika","name":"Mika","status":"idle"}]"#
+            case "/api/chat/sessions/sess-qa/messages":
+                json = """
+                [
+                  {
+                    "id": "m-1",
+                    "chat_session_id": "sess-qa",
+                    "role": "assistant",
+                    "content": "CI 检查已开启。",
+                    "task_id": "task-1",
+                    "message_kind": "message",
+                    "quick_actions": [
+                      {"label": "查看日志", "prompt": "请展示完整日志", "primary": true},
+                      {"label": "稍后再看", "prompt": ""}
+                    ],
+                    "created_at": "2026-12-07T01:00:00Z"
+                  },
+                  {
+                    "id": "m-wk-input",
+                    "chat_session_id": "sess-qa",
+                    "role": "user",
+                    "content": "",
+                    "task_id": "task-2",
+                    "message_kind": "wakeup",
+                    "wakeup_id": "wk-100",
+                    "created_at": "2026-12-07T01:05:00Z"
+                  },
+                  {
+                    "id": "m-2",
+                    "chat_session_id": "sess-qa",
+                    "role": "assistant",
+                    "content": "回调汇报：构建已绿。",
+                    "task_id": "task-2",
+                    "message_kind": "message",
+                    "created_at": "2026-12-07T01:05:10Z"
+                  }
+                ]
+                """
+            case "/api/chat/sessions/sess-qa/pending-task":
+                json = "{}"
+            default:
+                json = "[]"
+            }
+            return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+        }
+
+        let client = MulticaAPIClient(authManager: auth, transport: transport)
+        let messages = try await client.fetchMessages(for: "chat:sess-qa")
+        XCTAssertEqual(messages.count, 3)
+
+        // 1. Assistant message preserves `quick_actions`, `task_id`, `message_kind`, and defaults empty prompt to label.
+        XCTAssertEqual(messages[0].taskId, "task-1")
+        XCTAssertEqual(messages[0].messageKind, .message)
+        XCTAssertEqual(messages[0].quickActions?.count, 2)
+        XCTAssertEqual(messages[0].quickActions?[0].label, "查看日志")
+        XCTAssertEqual(messages[0].quickActions?[0].prompt, "请展示完整日志")
+        XCTAssertEqual(messages[0].quickActions?[0].primary, true)
+        XCTAssertEqual(messages[0].quickActions?[1].prompt, "稍后再看")
+
+        // 2. `message_kind == "wakeup"` becomes `.wakeupDivider`, NOT an empty `.userPrompt`.
+        if case .wakeupDivider(let wakeupId, _) = messages[1].content {
+            XCTAssertEqual(wakeupId, "wk-100")
+            XCTAssertEqual(messages[1].messageKind, .wakeup)
+            XCTAssertEqual(messages[1].taskId, "task-2")
+        } else {
+            XCTFail("Expected .wakeupDivider for message_kind == wakeup, got \(messages[1].content)")
+        }
+
+        // 3. Subsequent callback assistant report follows naturally.
+        if case .agentText(let md, false) = messages[2].content {
+            XCTAssertEqual(md, "回调汇报：构建已绿。")
+        } else {
+            XCTFail("Expected assistant callback report")
+        }
+    }
+
+    func testFetchCancelRetryChatWakeupsAnd404Fallback() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-wk", workspaceSlug: "acme")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_token")
+
+        final class RequestRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls: [(String, String)] = []
+            func record(_ method: String, _ path: String) {
+                lock.lock()
+                calls.append((method, path))
+                lock.unlock()
+            }
+        }
+        let recorder = RequestRecorder()
+
+        let transport = MockHTTPTransport { request in
+            let url = try XCTUnwrap(request.url)
+            let method = request.httpMethod ?? "GET"
+            recorder.record(method, url.path)
+
+            switch (method, url.path) {
+            case ("GET", "/api/chat/sessions/sess-ok/wakeups"):
+                let json = """
+                [
+                  {
+                    "id": "wk-1",
+                    "chat_session_id": "sess-ok",
+                    "agent_id": "ag-mika",
+                    "title": "CI 状态巡检",
+                    "instruction": "检查 GitHub Actions 状态",
+                    "kind": "check",
+                    "interval_seconds": 600,
+                    "expires_at": "2026-12-07T06:00:00Z",
+                    "status": "active",
+                    "check_count": 3,
+                    "last_check_note": "仍在运行",
+                    "source_message_id": "m-1",
+                    "source_task_id": "task-1",
+                    "created_at": "2026-12-07T01:00:00Z",
+                    "updated_at": "2026-12-07T01:30:00Z"
+                  }
+                ]
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+            case ("GET", "/api/chat/sessions/sess-old/wakeups"):
+                return (Data(#"{"error":"not found"}"#.utf8), Self.makeHTTPResponse(url: url, statusCode: 404))
+            case ("POST", "/api/chat/sessions/sess-ok/wakeups/wk-1/cancel"),
+                 ("POST", "/api/chat/sessions/sess-ok/wakeups/wk-1/retry"):
+                return (Data(), Self.makeHTTPResponse(url: url, statusCode: 204))
+            default:
+                return (Data("[]".utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+            }
+        }
+
+        let client = MulticaAPIClient(authManager: auth, transport: transport)
+
+        // 1. 200 decodes full ChatWakeupItem
+        let wakeups = try await client.fetchChatWakeups(for: "chat:sess-ok")
+        XCTAssertEqual(wakeups.count, 1)
+        XCTAssertEqual(wakeups[0].id, "wk-1")
+        XCTAssertEqual(wakeups[0].title, "CI 状态巡检")
+        XCTAssertEqual(wakeups[0].kind, .check)
+        XCTAssertEqual(wakeups[0].status, .active)
+        XCTAssertEqual(wakeups[0].intervalSeconds, 600)
+        XCTAssertEqual(wakeups[0].checkCount, 3)
+        XCTAssertEqual(wakeups[0].lastCheckNote, "仍在运行")
+        XCTAssertEqual(wakeups[0].sourceMessageId, "m-1")
+        XCTAssertEqual(wakeups[0].sourceTaskId, "task-1")
+        XCTAssertTrue(wakeups[0].scheduleSummary().contains("每 10 分钟检查"))
+        XCTAssertTrue(wakeups[0].scheduleSummary().contains("已查 3 次"))
+
+        // 2. 404 on older backend degrades cleanly to []
+        let emptyWakeups = try await client.fetchChatWakeups(for: "chat:sess-old")
+        XCTAssertTrue(emptyWakeups.isEmpty)
+
+        // 3. Issue thread returns [] without issuing any network call
+        let issueWakeups = try await client.fetchChatWakeups(for: "issue:iss-1")
+        XCTAssertTrue(issueWakeups.isEmpty)
+
+        // 4. Cancel & retry POST to exact Multica routes
+        try await client.cancelChatWakeup(wakeupId: "wk-1", in: "chat:sess-ok")
+        try await client.retryChatWakeup(wakeupId: "wk-1", in: "chat:sess-ok")
+        XCTAssertTrue(recorder.calls.contains { $0.0 == "POST" && $0.1 == "/api/chat/sessions/sess-ok/wakeups/wk-1/cancel" })
+        XCTAssertTrue(recorder.calls.contains { $0.0 == "POST" && $0.1 == "/api/chat/sessions/sess-ok/wakeups/wk-1/retry" })
+    }
 }

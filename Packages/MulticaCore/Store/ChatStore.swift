@@ -67,6 +67,12 @@ public final class ChatStore {
     public private(set) var pullRequestsByIssue: [String: [MulticaPullRequest]] = [:]
     /// Suggested quick actions pushed via `chat:quick_actions` keyed by thread id.
     public private(set) var quickActionsByThread: [String: [ChatQuickAction]] = [:]
+    /// Server-provided quick actions indexed by persisted assistant message UUID (REST + WS).
+    public private(set) var quickActionsByMessageId: [UUID: [ChatQuickAction]] = [:]
+    /// Direct Chat wakeup promises keyed by thread id (`GET /api/chat/sessions/{id}/wakeups`).
+    public private(set) var wakeupsByThread: [String: [ChatWakeupItem]] = [:]
+    /// Wakeup IDs currently executing a cancel/retry mutation.
+    public private(set) var mutatingWakeupIds: Set<String> = []
     /// Optional explicit override designating which Lead Agent thread acts as the unique 「主调度」 hub.
     /// When `nil`, defaults to `threads.primaryLeadThread(resolvingAgent:)`.
     public var designatedLeadHubThreadId: String? = nil {
@@ -175,6 +181,9 @@ public final class ChatStore {
         self.diffStateByIssue = [:]
         self.pullRequestsByIssue = [:]
         self.quickActionsByThread = [:]
+        self.quickActionsByMessageId = [:]
+        self.wakeupsByThread = [:]
+        self.mutatingWakeupIds = []
         self.pendingChangeRequestByThread = [:]
         self.acknowledgedLeadItemIds = []
         self.derivedProgressCardsByThread = [:]
@@ -210,6 +219,9 @@ public final class ChatStore {
                 pendingChangeRequestByThread = [:]
                 composerDraftByThread = [:]
                 quickActionsByThread = [:]
+                quickActionsByMessageId = [:]
+                wakeupsByThread = [:]
+                mutatingWakeupIds = []
                 diffStateByIssue = [:]
                 pullRequestsByIssue = [:]
                 acknowledgedLeadItemIds = []
@@ -255,6 +267,111 @@ public final class ChatStore {
 
     public func quickActions(for threadId: String) -> [ChatQuickAction] {
         quickActionsByThread[threadId] ?? []
+    }
+
+    public func quickActions(forMessageId messageId: UUID) -> [ChatQuickAction] {
+        quickActionsByMessageId[messageId] ?? []
+    }
+
+    public func wakeups(for threadId: String) -> [ChatWakeupItem] {
+        guard !isIssueThread(threadId) else { return [] }
+        return wakeupsByThread[threadId] ?? []
+    }
+
+    public func wakeup(withId wakeupId: String, in threadId: String) -> ChatWakeupItem? {
+        wakeups(for: threadId).first { $0.id == wakeupId }
+    }
+
+    public func isMutatingWakeup(_ wakeupId: String) -> Bool {
+        mutatingWakeupIds.contains(wakeupId)
+    }
+
+    /// Wakeups anchored to a specific completed Agent message via `sourceMessageId` or `sourceTaskId`.
+    public func wakeups(anchoredTo message: ChatMessageItem, in threadId: String) -> [ChatWakeupItem] {
+        guard !isIssueThread(threadId) else { return [] }
+        guard case .agentText(_, false) = message.content else { return [] }
+        let list = wakeupsByThread[threadId] ?? []
+        guard !list.isEmpty else { return [] }
+        return list.filter { wakeup in
+            if let sourceUUID = wakeup.sourceMessageUUID {
+                return sourceUUID == message.id
+            }
+            if let sourceTaskId = wakeup.sourceTaskId, !sourceTaskId.isEmpty,
+               let msgTaskId = message.taskId, !msgTaskId.isEmpty {
+                return sourceTaskId == msgTaskId
+            }
+            return false
+        }
+    }
+
+    /// Active wakeups in a Direct Chat thread whose anchor message is not present in the currently loaded message list.
+    public func unanchoredActiveWakeups(in threadId: String) -> [ChatWakeupItem] {
+        guard !isIssueThread(threadId) else { return [] }
+        let active = (wakeupsByThread[threadId] ?? []).filter { $0.status == .active }
+        guard !active.isEmpty else { return [] }
+
+        let loadedMessages = messages(for: threadId)
+        var messageIds = Set<UUID>()
+        var taskIds = Set<String>()
+        for item in loadedMessages {
+            guard case .agentText(_, false) = item.content else { continue }
+            messageIds.insert(item.id)
+            if let taskId = item.taskId, !taskId.isEmpty {
+                taskIds.insert(taskId)
+            }
+        }
+
+        return active.filter { wakeup in
+            if let sourceUUID = wakeup.sourceMessageUUID {
+                return !messageIds.contains(sourceUUID)
+            }
+            if let sourceTaskId = wakeup.sourceTaskId, !sourceTaskId.isEmpty {
+                return !taskIds.contains(sourceTaskId)
+            }
+            return true
+        }
+    }
+
+    /// Fetches and stores wakeups for a Direct Chat thread (`GET /api/chat/sessions/{id}/wakeups`).
+    public func loadWakeups(for threadId: String) async {
+        guard !isIssueThread(threadId) else { return }
+        let generation = loadGeneration
+        do {
+            let fetched = try await service.fetchChatWakeups(for: threadId)
+            guard generation == loadGeneration else { return }
+            wakeupsByThread[threadId] = fetched.sorted { $0.createdAt < $1.createdAt }
+        } catch {
+            // Wakeup endpoint is optional on older servers; avoid surfacing noisy errors.
+            if !error.isCancellationError {
+                return
+            }
+        }
+    }
+
+    /// Cancels an active Direct Chat wakeup and refreshes the thread's wakeup list.
+    public func cancelChatWakeup(_ wakeupId: String, in threadId: String) async {
+        guard !isIssueThread(threadId), !mutatingWakeupIds.contains(wakeupId) else { return }
+        mutatingWakeupIds.insert(wakeupId)
+        defer { mutatingWakeupIds.remove(wakeupId) }
+        do {
+            try await service.cancelChatWakeup(wakeupId: wakeupId, in: threadId)
+            await loadWakeups(for: threadId)
+        } catch {
+            recordErrorIfNeeded(error)
+        }
+    }
+
+    /// Retries a failed Direct Chat wakeup and refreshes the thread's wakeup list.
+    public func retryChatWakeup(_ wakeupId: String, in threadId: String) async {
+        guard !isIssueThread(threadId), !mutatingWakeupIds.contains(wakeupId) else { return }
+        mutatingWakeupIds.insert(wakeupId)
+        defer { mutatingWakeupIds.remove(wakeupId) }
+        do {
+            try await service.retryChatWakeup(wakeupId: wakeupId, in: threadId)
+            await loadWakeups(for: threadId)
+        } catch {
+            recordErrorIfNeeded(error)
+        }
     }
 
     public func acknowledgeLeadDispatchItem(_ itemId: String) {
@@ -387,6 +504,9 @@ public final class ChatStore {
                         recordErrorIfNeeded(error)
                     }
                 }
+                if generation == loadGeneration, !isIssueThread(firstId) {
+                    await loadWakeups(for: firstId)
+                }
                 if generation == loadGeneration {
                     loadingMessageThreadIds.remove(firstId)
                 }
@@ -400,29 +520,38 @@ public final class ChatStore {
                 let end = min(index + batchSize, remainingIds.count)
                 let batch = Array(remainingIds[index..<end])
                 let currentService = self.service
-                let results: [(String, Result<[ChatMessageItem], Error>)] = await withTaskGroup(
-                    of: (String, Result<[ChatMessageItem], Error>).self
+                let results: [(String, Result<[ChatMessageItem], Error>, [ChatWakeupItem]?)] = await withTaskGroup(
+                    of: (String, Result<[ChatMessageItem], Error>, [ChatWakeupItem]?).self
                 ) { group in
                     for tid in batch {
+                        let shouldLoadWakeups = !tid.hasPrefix(ChatThread.issueIDPrefix)
                         group.addTask {
+                            let msgResult: Result<[ChatMessageItem], Error>
                             do {
                                 let msgs = try await currentService.fetchMessages(for: tid)
-                                return (tid, .success(msgs))
+                                msgResult = .success(msgs)
                             } catch {
-                                return (tid, .failure(error))
+                                msgResult = .failure(error)
                             }
+                            let wakeups: [ChatWakeupItem]? = shouldLoadWakeups
+                                ? (try? await currentService.fetchChatWakeups(for: tid))
+                                : nil
+                            return (tid, msgResult, wakeups)
                         }
                     }
-                    var collected: [(String, Result<[ChatMessageItem], Error>)] = []
+                    var collected: [(String, Result<[ChatMessageItem], Error>, [ChatWakeupItem]?)] = []
                     for await result in group {
                         collected.append(result)
                     }
                     return collected
                 }
                 guard generation == loadGeneration else { return }
-                for (tid, result) in results {
+                for (tid, result, wakeups) in results {
                     if case .success(let msgs) = result {
                         applyRestMessages(msgs, for: tid)
+                    }
+                    if let wakeups, !isIssueThread(tid) {
+                        wakeupsByThread[tid] = wakeups.sorted { $0.createdAt < $1.createdAt }
                     }
                     loadingMessageThreadIds.remove(tid)
                 }
@@ -432,6 +561,7 @@ public final class ChatStore {
             let validThreadIds = Set(fetchedThreads.map(\.id))
             for staleId in Array(messagesByThread.keys) where !validThreadIds.contains(staleId) {
                 messagesByThread.removeValue(forKey: staleId)
+                wakeupsByThread.removeValue(forKey: staleId)
                 streamingMessageIdsByThread.removeValue(forKey: staleId)
                 ephemeralStreamMessageIdsByThread.removeValue(forKey: staleId)
                 supersededStreamMessageIdsByThread.removeValue(forKey: staleId)
@@ -467,6 +597,9 @@ public final class ChatStore {
             let fetched = try await service.fetchMessages(for: threadId)
             guard generation == loadGeneration else { return }
             applyRestMessages(fetched, for: threadId)
+            if !isIssueThread(threadId) {
+                await loadWakeups(for: threadId)
+            }
         } catch {
             guard generation == loadGeneration else { return }
             recordErrorIfNeeded(error)
@@ -952,8 +1085,32 @@ public final class ChatStore {
         case .heartbeat, .unknown, .runtimeUpdated, .runtimeStatusUpdated, .syncRefreshRequested:
             break
 
-        case .quickActionsUpdated(let threadId, let actions):
-            quickActionsByThread[threadId] = actions
+        case .quickActionsUpdated(let threadId, let messageId, let taskId, let actions, let failed):
+            guard !failed else { break }
+            let targetMessageId = resolveQuickActionsTargetMessageId(
+                in: threadId,
+                explicitMessageId: messageId,
+                taskId: taskId
+            )
+            if let targetMessageId {
+                quickActionsByMessageId[targetMessageId] = actions
+                if var list = messagesByThread[threadId],
+                   let idx = list.firstIndex(where: { $0.id == targetMessageId }) {
+                    list[idx].quickActions = actions
+                    messagesByThread[threadId] = list
+                }
+                if isLatestConversationalMessage(targetMessageId, in: threadId) {
+                    quickActionsByThread[threadId] = actions
+                }
+            } else if messageId == nil, taskId == nil {
+                quickActionsByThread[threadId] = actions
+            }
+
+        case .chatWakeupChanged(let threadId, _, _, _):
+            guard !isIssueThread(threadId) else { break }
+            Task { [weak self] in
+                await self?.loadWakeups(for: threadId)
+            }
 
         case .pullRequestUpdated(let issueId, let pullRequest):
             if let pullRequest {
@@ -972,6 +1129,9 @@ public final class ChatStore {
 
         case .messageUpserted(let threadId, let rawMessage):
             let message = enrichMessageAuthor(rawMessage, in: threadId)
+            if let actions = message.quickActions {
+                quickActionsByMessageId[message.id] = actions
+            }
             let wasNew = !(messagesByThread[threadId]?.contains(where: { $0.id == message.id }) ?? false)
             switch message.content {
             case .agentText(_, true):
@@ -1037,6 +1197,15 @@ public final class ChatStore {
                 applyStreamUpdate(.upsertMessage(message), in: threadId)
                 if wasNew {
                     incrementUnreadIfUnselected(threadId)
+                }
+
+            case .wakeupDivider(let wakeupId, _):
+                quickActionsByThread[threadId] = []
+                applyStreamUpdate(.upsertMessage(message), in: threadId)
+                if let wakeupId, wakeup(withId: wakeupId, in: threadId) == nil, !isIssueThread(threadId) {
+                    Task { [weak self] in
+                        await self?.loadWakeups(for: threadId)
+                    }
                 }
             }
 
@@ -1605,6 +1774,9 @@ public final class ChatStore {
                 hasActiveRun = true
             }
             copy = enrichMessageAuthor(copy, in: threadId)
+            if let actions = copy.quickActions {
+                quickActionsByMessageId[copy.id] = actions
+            }
 
             if let existingIndex = indexById[copy.id] {
                 sanitized[existingIndex] = copy
@@ -1615,6 +1787,7 @@ public final class ChatStore {
         }
 
         messagesByThread[threadId] = sanitized
+        syncLatestThreadQuickActions(for: threadId)
         streamingMessageIdsByThread.removeValue(forKey: threadId)
         ephemeralStreamMessageIdsByThread.removeValue(forKey: threadId)
         optimisticUserMessageIdsByThread.removeValue(forKey: threadId)
@@ -1781,7 +1954,7 @@ public final class ChatStore {
 
     private func enrichMessageAuthor(_ message: ChatMessageItem, in threadId: String) -> ChatMessageItem {
         switch message.content {
-        case .userPrompt:
+        case .userPrompt, .wakeupDivider:
             return message
         case .agentText:
             var copy = message
@@ -1929,6 +2102,81 @@ public final class ChatStore {
         messagesByThread[threadId] = list
         touchThreadActivity(threadId)
         return false
+    }
+
+    private func resolveQuickActionsTargetMessageId(
+        in threadId: String,
+        explicitMessageId: UUID?,
+        taskId: String?
+    ) -> UUID? {
+        if let explicitMessageId {
+            return explicitMessageId
+        }
+        let list = messagesByThread[threadId] ?? []
+        if let taskId, !taskId.isEmpty,
+           let matched = list.last(where: { item in
+               guard case .agentText = item.content else { return false }
+               return item.taskId == taskId
+           }) {
+            return matched.id
+        }
+        // Fallback for older servers omitting `message_id` and `task_id`: bind ONLY when the
+        // latest conversational message in the thread is a completed non-empty Agent reply.
+        for item in list.reversed() {
+            switch item.content {
+            case .userPrompt, .wakeupDivider:
+                return nil
+            case .agentText(let markdown, false):
+                if !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return item.id
+                }
+            case .agentText(_, true):
+                return nil
+            case .liveRunStatus, .reviewGate, .blockerQuestion:
+                continue
+            }
+        }
+        return nil
+    }
+
+    private func isLatestConversationalMessage(_ messageId: UUID, in threadId: String) -> Bool {
+        let list = messagesByThread[threadId] ?? []
+        guard let idx = list.firstIndex(where: { $0.id == messageId }) else { return false }
+        let hasLater = list[(idx + 1)...].contains { item in
+            switch item.content {
+            case .userPrompt, .wakeupDivider:
+                return true
+            case .agentText(let markdown, _):
+                return !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .liveRunStatus, .reviewGate, .blockerQuestion:
+                return false
+            }
+        }
+        return !hasLater
+    }
+
+    private func syncLatestThreadQuickActions(for threadId: String) {
+        let list = messagesByThread[threadId] ?? []
+        for item in list.reversed() {
+            switch item.content {
+            case .userPrompt, .wakeupDivider:
+                quickActionsByThread[threadId] = []
+                return
+            case .agentText(let markdown, let isStreaming):
+                guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    continue
+                }
+                if isStreaming {
+                    quickActionsByThread[threadId] = []
+                } else {
+                    quickActionsByThread[threadId] = quickActionsByMessageId[item.id] ?? item.quickActions ?? []
+                }
+                return
+            case .liveRunStatus, .reviewGate, .blockerQuestion:
+                continue
+            }
+        }
+        quickActionsByThread[threadId] = []
     }
 
     private func updateParticipantStatus(agentId: String, status: AgentStatus) {

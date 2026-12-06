@@ -809,6 +809,12 @@ extension ChatMessageItem {
         case .blockerQuestion(_, let prompt, _, let selectedOption):
             let plain = String(InlineMarkdown.attributed(prompt).characters)
             return (selectedOption == nil ? "[需要决定] " : "[已回复] ") + plain
+        case .wakeupDivider(_, let title):
+            let clean = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let clean, !clean.isEmpty {
+                return "回调唤醒 · \(clean)"
+            }
+            return "回调唤醒"
         }
     }
 }
