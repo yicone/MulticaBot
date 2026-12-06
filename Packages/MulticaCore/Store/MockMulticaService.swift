@@ -659,13 +659,6 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         return MockDiffLibrary.unifiedDiff(forIssueId: issueId, title: title)
     }
 
-    public func createIssue(_ input: CreateIssueInput) async throws -> CreatedIssueResult {
-        if stepDelayNanoseconds > 0 {
-            try? await Task.sleep(nanoseconds: min(stepDelayNanoseconds, 120_000_000))
-        }
-        return await simulationState.allocateCreatedIssue(input)
-    }
-
     private static func deterministicUUID(_ raw: String) -> UUID {
         UUID(uuidString: raw) ?? UUID()
     }
@@ -724,23 +717,6 @@ private actor MockSimulationState {
         )
         latestActiveRunIdByThread[threadId] = runId
         return (runId, issueId)
-    }
-
-    func allocateCreatedIssue(_ input: CreateIssueInput) -> CreatedIssueResult {
-        nextIssueNumber += 1
-        let issueId = "iss-mock-\(nextIssueNumber)"
-        let identifier = "MUL-\(nextIssueNumber)"
-        let title = input.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        titles[issueId] = title
-        return CreatedIssueResult(
-            issueId: issueId,
-            identifier: identifier,
-            title: title,
-            description: input.description.trimmingCharacters(in: .whitespacesAndNewlines),
-            status: input.status,
-            assigneeAgentId: input.assigneeAgentId,
-            createdAt: Date()
-        )
     }
 
     func title(for issueId: String) -> String? {

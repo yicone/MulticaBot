@@ -1,109 +1,423 @@
 import Foundation
 
-// MARK: - Issue Creation Contract
+// MARK: - Lightweight Agent Option Prompt Card
 
-/// Explicit user-confirmed payload sent to `POST /api/issues`.
-public struct CreateIssueInput: Codable, Sendable, Equatable, Hashable {
-    public var title: String
-    public var description: String
-    public var assigneeAgentId: String?
-    public var status: String
-
-    public init(
-        title: String,
-        description: String = "",
-        assigneeAgentId: String? = nil,
-        status: String = "todo"
-    ) {
-        self.title = title
-        self.description = description
-        self.assigneeAgentId = assigneeAgentId
-        self.status = status
-    }
-}
-
-/// Created Issue metadata returned by `MulticaServiceProtocol.createIssue(_:)`.
-public struct CreatedIssueResult: Codable, Sendable, Equatable, Hashable {
-    public let issueId: String
-    public let identifier: String?
-    public let title: String
-    public let description: String
-    public let status: String
-    public let assigneeAgentId: String?
-    public let createdAt: Date
-
-    public var threadId: String {
-        ChatThread.issueThreadId(issueId: issueId)
-    }
-
-    public var displayLabel: String {
-        if let identifier, !identifier.isEmpty {
-            return "\(identifier) · \(title)"
-        }
-        return title
-    }
-
-    public init(
-        issueId: String,
-        identifier: String? = nil,
-        title: String,
-        description: String = "",
-        status: String = "todo",
-        assigneeAgentId: String? = nil,
-        createdAt: Date = Date()
-    ) {
-        self.issueId = issueId
-        self.identifier = identifier
-        self.title = title
-        self.description = description
-        self.status = status
-        self.assigneeAgentId = assigneeAgentId
-        self.createdAt = createdAt
-    }
-}
-
-// MARK: - Chat-to-Issue Draft Card
-
-/// Editable structured Issue draft shown inside the 「主调度」 conversation before any API call.
-///
-/// Creation is strictly opt-in: nothing is sent to the backend until the user clicks "确认创建".
-public struct ChatIssueDraft: Identifiable, Codable, Sendable, Equatable, Hashable {
-    public enum Source: String, Codable, Sendable, Hashable {
-        case agentSuggestion
-        case manualComposer
-    }
-
+/// A single clickable choice rendered inside an inline `AgentOptionPromptCard`.
+public struct AgentOptionChoice: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
-    public let sourceThreadId: String
-    public let sourceMessageId: UUID?
-    public let source: Source
-    public var title: String
-    public var description: String
-    public var recommendedAgentId: String?
-    public let createdAt: Date
+    /// Short key prefix such as `"A"`, `"B"`, `"1"`, or `nil` for plain confirm actions.
+    public let key: String?
+    /// Concise button label shown on the option pill.
+    public let label: String
+    /// Optional concise explanation shown when space permits or as tooltip/accessibility hint.
+    public let detail: String?
+    /// Exact user message sent back to the Agent when clicked.
+    public let replyText: String
+    /// Highlights the Agent's recommended option.
+    public let isRecommended: Bool
 
     public init(
         id: String,
-        sourceThreadId: String,
-        sourceMessageId: UUID? = nil,
-        source: Source,
-        title: String,
-        description: String = "",
-        recommendedAgentId: String? = nil,
-        createdAt: Date = Date()
+        key: String? = nil,
+        label: String,
+        detail: String? = nil,
+        replyText: String,
+        isRecommended: Bool = false
     ) {
         self.id = id
-        self.sourceThreadId = sourceThreadId
-        self.sourceMessageId = sourceMessageId
-        self.source = source
-        self.title = title
-        self.description = description
-        self.recommendedAgentId = recommendedAgentId
-        self.createdAt = createdAt
+        self.key = key
+        self.label = label
+        self.detail = detail
+        self.replyText = replyText
+        self.isRecommended = isRecommended
     }
 
-    public static func suggestionDraftId(for messageId: UUID) -> String {
-        "draft:\(messageId.uuidString)"
+    public var pillDisplayTitle: String {
+        if let key, !key.isEmpty {
+            return "\(key)  \(label)"
+        }
+        return label
+    }
+}
+
+/// Lightweight confirmation/choice prompt extracted from a completed Agent message.
+///
+/// Clicking any option sends the selected choice directly as a user reply to the Agent,
+/// allowing the Agent (e.g. Mika) to execute Issue creation, assignment, or kickoff itself.
+public struct AgentOptionPrompt: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let sourceMessageId: UUID
+    public let question: String
+    public let choices: [AgentOptionChoice]
+
+    public init(
+        sourceMessageId: UUID,
+        question: String,
+        choices: [AgentOptionChoice]
+    ) {
+        self.id = "prompt:\(sourceMessageId.uuidString)"
+        self.sourceMessageId = sourceMessageId
+        self.question = question
+        self.choices = choices
+    }
+}
+
+/// Pure local, deterministic extractor for lightweight Agent confirmation/choice prompts.
+public enum AgentOptionPromptExtractor: Sendable {
+    private static let decisionQuestionCues: [String] = [
+        "如何", "怎么", "哪种", "哪个", "哪一个", "选择", "请选择", "请确认", "确认",
+        "拍板", "决定", "倾向", "偏好", "开工", "建单", "方案", "回复字母", "回复编号",
+        "回个字母", "选哪个", "要哪", "是否", "要不要",
+        "which option", "choose", "prefer", "proceed", "confirm", "how would you like",
+    ]
+
+    private static let binaryConfirmationCues: [String] = [
+        "是否确认", "确认开工吗", "要现在开工吗", "确认后我就", "确认后我直接",
+        "需要我现在建单吗", "是否按此方案", "按这个方案执行吗", "要现在创建", "确认吗",
+        "是否直接启动", "是否直接建单", "需要我直接开始", "要不要直接开工", "要不要直接建单",
+        "可以开始了吗", "可以开工了吗", "请确认是否",
+        "confirm to proceed", "shall i proceed", "ready to start", "want me to create",
+    ]
+
+    /// Extracts a lightweight option prompt from a completed `.agentText` message, or `nil`
+    /// when the message is still streaming or does not present explicit choices/confirmation.
+    public static func extract(from message: ChatMessageItem) -> AgentOptionPrompt? {
+        guard case .agentText(let markdown, let isStreaming) = message.content, !isStreaming else {
+            return nil
+        }
+
+        let stripped = stripFencedCodeBlocks(from: markdown)
+        let lines = stripped
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+
+        // 1. Prefer explicit lettered options (`A. ...`, `B. ...`, `方案 A：...`, `- **A** ...`).
+        if let prompt = extractLetteredPrompt(from: lines, messageId: message.id) {
+            return prompt
+        }
+
+        // 2. Numbered options (`1. ...`, `2. ...`) ONLY when paired with an explicit decision question.
+        if let prompt = extractNumberedDecisionPrompt(from: lines, messageId: message.id) {
+            return prompt
+        }
+
+        // 3. Explicit binary confirmation question at the end of the reply.
+        if let prompt = extractBinaryConfirmationPrompt(from: lines, messageId: message.id) {
+            return prompt
+        }
+
+        return nil
+    }
+
+    // MARK: - Pattern 1: Lettered Options (A / B / C ...)
+
+    private struct RawOptionLine {
+        let lineIndex: Int
+        let key: String
+        let body: String
+    }
+
+    private static func extractLetteredPrompt(from lines: [String], messageId: UUID) -> AgentOptionPrompt? {
+        let pattern = #"^(?:[-*•>]\s*)?(?:\*\*|__)?(?:(?:选项|方案|Option)\s*)?([A-E])(?:\*\*|__)?\s*[\.\)、:：\-—]\s*(.+)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+
+        var matchedGroups: [[RawOptionLine]] = []
+        var currentGroup: [RawOptionLine] = []
+
+        for (index, line) in lines.enumerated() {
+            if let option = parseOption(line: line, index: index, regex: regex) {
+                let upperKey = option.key.uppercased()
+                if currentGroup.isEmpty {
+                    if upperKey == "A" {
+                        currentGroup = [RawOptionLine(lineIndex: index, key: upperKey, body: option.body)]
+                    }
+                } else {
+                    let expectedChar = UnicodeScalar(Int(("A" as UnicodeScalar).value) + currentGroup.count)
+                    let expectedKey = expectedChar.map(String.init)
+                    if upperKey == expectedKey && currentGroup.count < 5 {
+                        currentGroup.append(RawOptionLine(lineIndex: index, key: upperKey, body: option.body))
+                    } else {
+                        if currentGroup.count >= 2 {
+                            matchedGroups.append(currentGroup)
+                        }
+                        currentGroup = (upperKey == "A")
+                            ? [RawOptionLine(lineIndex: index, key: upperKey, body: option.body)]
+                            : []
+                    }
+                }
+            } else if !currentGroup.isEmpty {
+                // Allow a single short indented/explanatory line between options only if next option follows?
+                // Keep strict adjacency (or 1-line detail continuation) cleanly:
+                if currentGroup.count >= 2 {
+                    matchedGroups.append(currentGroup)
+                    currentGroup = []
+                } else if index - (currentGroup.last?.lineIndex ?? index) > 2 {
+                    currentGroup = []
+                }
+            }
+        }
+        if currentGroup.count >= 2 {
+            matchedGroups.append(currentGroup)
+        }
+
+        // Use the last lettered option group (typically at the end of the Agent's reply).
+        guard let group = matchedGroups.last, group.count >= 2 else { return nil }
+
+        let firstOptionIndex = group[0].lineIndex
+        let question = findQuestionLine(in: lines, before: firstOptionIndex, after: group.last?.lineIndex ?? firstOptionIndex)
+        let hasAnyQuestionOrDecisionContext = (question != nil)
+            || lines.contains { containsDecisionCue($0) || $0.contains("？") || $0.contains("?") }
+        guard hasAnyQuestionOrDecisionContext else { return nil }
+
+        let choices = group.map { raw -> AgentOptionChoice in
+            buildChoice(messageId: messageId, key: raw.key, rawBody: raw.body)
+        }
+        return AgentOptionPrompt(
+            sourceMessageId: messageId,
+            question: question ?? "请选择下一步方案",
+            choices: choices
+        )
+    }
+
+    // MARK: - Pattern 2: Numbered Decision Options (1 / 2 / 3 ...)
+
+    private static func extractNumberedDecisionPrompt(from lines: [String], messageId: UUID) -> AgentOptionPrompt? {
+        let pattern = #"^(?:[-*•>]\s*)?(?:\*\*|__)?(?:(?:选项|方案|Option)\s*)?([1-5])(?:\*\*|__)?\s*[\.\)、:：]\s*(.+)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+
+        var matchedGroups: [[RawOptionLine]] = []
+        var currentGroup: [RawOptionLine] = []
+
+        for (index, line) in lines.enumerated() {
+            if let option = parseOption(line: line, index: index, regex: regex) {
+                let expectedKey = "\(currentGroup.count + 1)"
+                if option.key == expectedKey && currentGroup.count < 5 {
+                    currentGroup.append(RawOptionLine(lineIndex: index, key: option.key, body: option.body))
+                } else {
+                    if currentGroup.count >= 2 {
+                        matchedGroups.append(currentGroup)
+                    }
+                    currentGroup = (option.key == "1")
+                        ? [RawOptionLine(lineIndex: index, key: "1", body: option.body)]
+                        : []
+                }
+            } else if !currentGroup.isEmpty {
+                if currentGroup.count >= 2 {
+                    matchedGroups.append(currentGroup)
+                }
+                currentGroup = []
+            }
+        }
+        if currentGroup.count >= 2 {
+            matchedGroups.append(currentGroup)
+        }
+
+        guard let group = matchedGroups.last, group.count >= 2 else { return nil }
+
+        // Strict guard for numbered lists: MUST have an explicit decision question adjacent to the list
+        // or explicit "方案 1 / 选项 1" labeling so ordinary explanatory lists never misfire.
+        let firstIdx = group[0].lineIndex
+        let lastIdx = group[group.count - 1].lineIndex
+        let hasExplicitOptionPrefix = lines[firstIdx].contains("方案")
+            || lines[firstIdx].contains("选项")
+            || lines[firstIdx].lowercased().contains("option")
+        let question = findQuestionLine(in: lines, before: firstIdx, after: lastIdx)
+
+        guard hasExplicitOptionPrefix || (question != nil && containsDecisionCue(question ?? "")) else {
+            return nil
+        }
+
+        let choices = group.map { raw in
+            buildChoice(messageId: messageId, key: raw.key, rawBody: raw.body)
+        }
+        return AgentOptionPrompt(
+            sourceMessageId: messageId,
+            question: question ?? "请选择执行方案",
+            choices: choices
+        )
+    }
+
+    // MARK: - Pattern 3: Explicit Binary Confirmation Question
+
+    private static func extractBinaryConfirmationPrompt(from lines: [String], messageId: UUID) -> AgentOptionPrompt? {
+        let tailLines = Array(lines.suffix(3))
+        guard let confirmLine = tailLines.reversed().first(where: { line in
+            let lower = line.lowercased()
+            let isQuestion = line.contains("？") || line.contains("?") || lower.contains("请确认")
+            return isQuestion && binaryConfirmationCues.contains(where: { lower.contains($0) })
+        }) else {
+            return nil
+        }
+
+        let cleanQuestion = cleanDisplayText(confirmLine, maxLength: 72)
+        let lower = confirmLine.lowercased()
+        let isCreateOrKickoff = lower.contains("建单") || lower.contains("开工") || lower.contains("创建") || lower.contains("启动")
+        let confirmLabel = isCreateOrKickoff ? "确认建单并开工" : "确认按此方案执行"
+        let confirmReply = isCreateOrKickoff ? "确认，按这个方案建单并开工。" : "确认，按这个方案执行。"
+
+        return AgentOptionPrompt(
+            sourceMessageId: messageId,
+            question: cleanQuestion,
+            choices: [
+                AgentOptionChoice(
+                    id: "\(messageId.uuidString):confirm",
+                    key: nil,
+                    label: confirmLabel,
+                    detail: nil,
+                    replyText: confirmReply,
+                    isRecommended: true
+                ),
+                AgentOptionChoice(
+                    id: "\(messageId.uuidString):hold",
+                    key: nil,
+                    label: "先暂缓，稍后再定",
+                    detail: nil,
+                    replyText: "先暂缓，等我补充调整后再开工。",
+                    isRecommended: false
+                ),
+            ]
+        )
+    }
+
+    // MARK: - Parsing Helpers
+
+    private static func parseOption(
+        line: String,
+        index: Int,
+        regex: NSRegularExpression
+    ) -> RawOptionLine? {
+        let nsLine = line as NSString
+        guard let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)),
+              match.numberOfRanges >= 3 else {
+            return nil
+        }
+        let key = nsLine.substring(with: match.range(at: 1))
+        let body = nsLine.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return nil }
+        return RawOptionLine(lineIndex: index, key: key, body: body)
+    }
+
+    private static func buildChoice(messageId: UUID, key: String, rawBody: String) -> AgentOptionChoice {
+        let lower = rawBody.lowercased()
+        let isRecommended = lower.contains("推荐") || lower.contains("建议") || lower.contains("recommended")
+
+        let plain = cleanMarkdownInline(rawBody)
+        let (shortLabel, detail) = splitLabelAndDetail(from: plain)
+        let conciseLabel = clampText(shortLabel, maxLength: 36)
+        let replyText = "选择 \(key)：\(shortLabel)"
+
+        return AgentOptionChoice(
+            id: "\(messageId.uuidString):\(key)",
+            key: key,
+            label: conciseLabel,
+            detail: detail,
+            replyText: replyText,
+            isRecommended: isRecommended
+        )
+    }
+
+    private static func splitLabelAndDetail(from text: String) -> (String, String?) {
+        // Strip trailing recommendation markers in parentheses from the compact label.
+        var working = text
+            .replacingOccurrences(of: "（推荐）", with: "")
+            .replacingOccurrences(of: "(推荐)", with: "")
+            .replacingOccurrences(of: "（建议）", with: "")
+            .replacingOccurrences(of: "(建议)", with: "")
+            .replacingOccurrences(of: "(Recommended)", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let separators = [" — ", " —— ", " - ", "：", ": "]
+        for sep in separators {
+            if let range = working.range(of: sep) {
+                let head = String(working[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = String(working[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if head.count >= 2 && head.count <= 40 {
+                    return (head, tail.isEmpty ? nil : tail)
+                }
+            }
+        }
+        // Also strip long trailing parenthetical explanation for concise pill text.
+        if let parenStart = working.range(of: "（"), parenStart.lowerBound > working.index(working.startIndex, offsetBy: 2, limitedBy: working.endIndex) ?? working.startIndex {
+            let head = String(working[..<parenStart.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tail = String(working[parenStart.lowerBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "（）() "))
+            if head.count >= 2 {
+                working = head
+                return (working, tail.isEmpty ? nil : tail)
+            }
+        }
+        return (working, nil)
+    }
+
+    private static func findQuestionLine(in lines: [String], before firstOptionIndex: Int, after lastOptionIndex: Int) -> String? {
+        // 1. Check up to 3 lines immediately before the option list.
+        let lowerBound = max(0, firstOptionIndex - 3)
+        if lowerBound < firstOptionIndex {
+            for idx in stride(from: firstOptionIndex - 1, through: lowerBound, by: -1) {
+                let line = lines[idx]
+                if line.contains("？") || line.contains("?") || containsDecisionCue(line) {
+                    return cleanDisplayText(line, maxLength: 72)
+                }
+            }
+        }
+        // 2. Check up to 2 lines immediately after the option list.
+        let upperBound = min(lines.count - 1, lastOptionIndex + 2)
+        if lastOptionIndex + 1 <= upperBound {
+            for idx in (lastOptionIndex + 1)...upperBound {
+                let line = lines[idx]
+                if line.contains("？") || line.contains("?") || containsDecisionCue(line) {
+                    return cleanDisplayText(line, maxLength: 72)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func containsDecisionCue(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        return decisionQuestionCues.contains { lower.contains($0) }
+    }
+
+    private static func stripFencedCodeBlocks(from text: String) -> String {
+        var result: [String] = []
+        var inFence = false
+        for line in text.components(separatedBy: .newlines) {
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                inFence.toggle()
+                continue
+            }
+            if !inFence {
+                result.append(line)
+            }
+        }
+        return result.joined(separator: "\n")
+    }
+
+    private static func cleanMarkdownInline(_ raw: String) -> String {
+        var text = raw
+        while text.hasPrefix("#") || text.hasPrefix(">") || text.hasPrefix("-") || text.hasPrefix("*") {
+            text.removeFirst()
+            text = text.trimmingCharacters(in: .whitespaces)
+        }
+        text = text
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "`", with: "")
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func cleanDisplayText(_ raw: String, maxLength: Int) -> String {
+        clampText(cleanMarkdownInline(raw), maxLength: maxLength)
+    }
+
+    private static func clampText(_ text: String, maxLength: Int) -> String {
+        guard text.count > maxLength else { return text }
+        return String(text.prefix(maxLength - 1)) + "…"
     }
 }
 
@@ -132,7 +446,7 @@ public struct DerivedIssueLink: Identifiable, Codable, Sendable, Equatable, Hash
         issueIdentifier: String? = nil,
         issueTitle: String,
         assigneeAgentId: String? = nil,
-        origin: BindingOrigin,
+        origin: BindingOrigin = .referencedInChat,
         createdAt: Date = Date()
     ) {
         let cleanId = ChatThread.extractResourceId(from: issueId)
@@ -218,10 +532,9 @@ public final class InMemoryDerivedIssueLinkStore: DerivedIssueLinkStoring, @unch
 
 // MARK: - Key-Milestone Feed-Back Cards
 
-/// Key lifecycle milestones surfaced back into the 「主调度」 thread for associated Issues.
+/// Key lifecycle milestones surfaced back into the 「主调度」 thread for tracked Issues.
 /// Routine `todo` / `in_progress` ticks are intentionally omitted to prevent feed spam.
 public enum DerivedIssueMilestone: String, Codable, Sendable, Hashable, CaseIterable {
-    case created
     case inReview
     case blocked
     case failed
@@ -229,7 +542,6 @@ public enum DerivedIssueMilestone: String, Codable, Sendable, Hashable, CaseIter
 
     public var displayLabel: String {
         switch self {
-        case .created: return "已建单"
         case .inReview: return "待审查"
         case .blocked: return "阻塞"
         case .failed: return "运行失败"
@@ -239,7 +551,6 @@ public enum DerivedIssueMilestone: String, Codable, Sendable, Hashable, CaseIter
 
     public var signalCategory: MessageSignalCategory {
         switch self {
-        case .created: return .milestone
         case .inReview: return .reviewApproval
         case .blocked: return .blocked
         case .failed: return .failure
@@ -251,14 +562,14 @@ public enum DerivedIssueMilestone: String, Codable, Sendable, Hashable, CaseIter
         switch self {
         case .inReview, .blocked, .failed:
             return true
-        case .created, .completed:
+        case .completed:
             return false
         }
     }
 }
 
-/// Compact milestone card rendered inside the 「主调度」 stream when a linked Issue is created
-/// or reaches a key milestone (`in_review`, `blocked`, `failed`, or `completed`).
+/// Compact milestone card rendered inside the 「主调度」 stream when a tracked Issue reaches
+/// a key milestone (`in_review`, `blocked`, `failed`, or delivery/acceptance `completed`).
 public struct DerivedIssueProgressCard: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let sourceThreadId: String
@@ -325,162 +636,15 @@ public struct DerivedIssueProgressCard: Identifiable, Codable, Sendable, Equatab
     }
 }
 
-// MARK: - Deterministic Draft & Reference Extractor
+// MARK: - Workspace Issue Identifier Reference Extractor
 
-/// Local, deterministic extractor for Chat-to-Issue draft suggestions, manual composer drafts,
-/// and workspace Issue identifier references (such as `AA-36` or `MUL-42`).
-public enum ChatIssueDraftExtractor: Sendable {
-    private static let explicitCreationKeywords: [String] = [
-        "建议建单", "建单建议", "创建 issue", "新建 issue", "建个 issue", "建一个 issue",
-        "可以建单", "是否建单", "是否创建 issue", "拆成 issue", "拆分 issue", "转成 issue",
-        "派单给", "派发任务", "任务草案", "issue 草案", "issue 建议",
-        "create an issue", "create issue", "open an issue", "file an issue", "issue draft",
+/// Extracts real Issue identifier tokens (e.g. `AA-33`, `AA-38`, `MUL-42`) mentioned in Lead replies.
+public enum DerivedIssueReferenceExtractor: Sendable {
+    private static let ignoredIdentifierPrefixes: [String] = [
+        "UTF-", "ISO-", "SHA-", "HTTP-", "TLS-", "SSL-", "GPT-", "ES-", "IOS-", "MACOS-", "X86-", "ARM-",
     ]
 
-    private static let titleFieldPrefixes: [String] = [
-        "标题:", "标题：", "任务标题:", "任务标题：", "issue 标题:", "issue 标题：",
-        "title:", "issue:", "task:",
-    ]
-
-    private static let descriptionFieldPrefixes: [String] = [
-        "描述:", "描述：", "说明:", "说明：", "内容:", "内容：", "背景:", "背景：",
-        "验收标准:", "验收标准：", "目标:", "目标：", "description:", "details:", "summary:",
-    ]
-
-    private static let assigneeFieldPrefixes: [String] = [
-        "指派:", "指派：", "指派给:", "指派给：", "负责人:", "负责人：", "执行人:", "执行人：",
-        "建议指派:", "建议指派：", "推荐指派:", "推荐指派：", "assignee:", "assign to:", "owner:",
-    ]
-
-    /// Extracts an editable Issue draft suggestion from a completed Lead agent message when it
-    /// contains an explicit issue-creation / dispatch proposal or structured task draft.
-    public static func extractSuggestion(
-        from message: ChatMessageItem,
-        in thread: ChatThread?,
-        availableAgents: [AgentContact]
-    ) -> ChatIssueDraft? {
-        guard let thread else { return nil }
-        guard case .agentText(let markdown, let isStreaming) = message.content, !isStreaming else {
-            return nil
-        }
-
-        let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        let fields = parseStructuredFields(from: trimmed)
-        let lower = trimmed.lowercased()
-        let hasCreationSignal = explicitCreationKeywords.contains { lower.contains($0) }
-        let hasStructuredDraft = fields.title != nil && (fields.description != nil || fields.assigneeRaw != nil)
-
-        guard hasCreationSignal || hasStructuredDraft else {
-            return nil
-        }
-
-        let resolvedTitle = fields.title
-            ?? extractCandidateTitle(from: trimmed)
-            ?? "来自主调度讨论的新任务"
-        let resolvedDescription = fields.description
-            ?? extractCandidateDescription(from: trimmed, excludingTitle: resolvedTitle)
-        let resolvedAgentId = matchAgentId(
-            explicitHint: fields.assigneeRaw,
-            fullText: trimmed,
-            availableAgents: availableAgents
-        )
-
-        return ChatIssueDraft(
-            id: ChatIssueDraft.suggestionDraftId(for: message.id),
-            sourceThreadId: thread.id,
-            sourceMessageId: message.id,
-            source: .agentSuggestion,
-            title: resolvedTitle,
-            description: resolvedDescription,
-            recommendedAgentId: resolvedAgentId,
-            createdAt: message.createdAt
-        )
-    }
-
-    /// Builds an editable draft on demand when the user clicks "从当前讨论建单" in the composer bar.
-    public static func draftFromConversationContext(
-        thread: ChatThread,
-        messages: [ChatMessageItem],
-        availableAgents: [AgentContact],
-        currentComposerText: String
-    ) -> ChatIssueDraft {
-        let trimmedComposer = currentComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedComposer.isEmpty {
-            let title = extractCandidateTitle(from: trimmedComposer) ?? String(trimmedComposer.prefix(80))
-            let agentId = matchAgentId(explicitHint: nil, fullText: trimmedComposer, availableAgents: availableAgents)
-            return ChatIssueDraft(
-                id: "manual:\(UUID().uuidString)",
-                sourceThreadId: thread.id,
-                sourceMessageId: nil,
-                source: .manualComposer,
-                title: title,
-                description: trimmedComposer,
-                recommendedAgentId: agentId,
-                createdAt: Date()
-            )
-        }
-
-        // Reuse the latest Lead agent structured suggestion if one is already present.
-        if let latestSuggestion = messages.reversed().compactMap({
-            extractSuggestion(from: $0, in: thread, availableAgents: availableAgents)
-        }).first {
-            return ChatIssueDraft(
-                id: "manual:\(UUID().uuidString)",
-                sourceThreadId: thread.id,
-                sourceMessageId: latestSuggestion.sourceMessageId,
-                source: .manualComposer,
-                title: latestSuggestion.title,
-                description: latestSuggestion.description,
-                recommendedAgentId: latestSuggestion.recommendedAgentId,
-                createdAt: Date()
-            )
-        }
-
-        // Otherwise synthesize from the most recent user prompt and agent reply.
-        let recentTexts: [String] = messages.suffix(4).compactMap { item in
-            switch item.content {
-            case .userPrompt(let text, _):
-                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return clean.isEmpty ? nil : clean
-            case .agentText(let markdown, false):
-                let clean = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
-                return clean.isEmpty ? nil : clean
-            default:
-                return nil
-            }
-        }
-
-        let latestUserText = messages.reversed().compactMap { item -> String? in
-            if case .userPrompt(let text, _) = item.content {
-                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return clean.isEmpty ? nil : clean
-            }
-            return nil
-        }.first
-
-        let seedForTitle = latestUserText ?? recentTexts.last ?? ""
-        let title = extractCandidateTitle(from: seedForTitle) ?? "来自「\(thread.title)」的新任务"
-        let combinedContext = recentTexts.joined(separator: "\n\n")
-        let description = combinedContext.count > 600
-            ? String(combinedContext.prefix(599)) + "…"
-            : combinedContext
-        let agentId = matchAgentId(explicitHint: nil, fullText: combinedContext, availableAgents: availableAgents)
-
-        return ChatIssueDraft(
-            id: "manual:\(UUID().uuidString)",
-            sourceThreadId: thread.id,
-            sourceMessageId: nil,
-            source: .manualComposer,
-            title: title,
-            description: description,
-            recommendedAgentId: agentId,
-            createdAt: Date()
-        )
-    }
-
-    /// Extracts deduplicated Issue identifier tokens (e.g. `AA-36`, `MUL-42`) from text.
+    /// Extracts deduplicated Issue identifier tokens from text.
     /// Callers MUST verify extracted identifiers against real workspace Issue threads before binding.
     public static func extractReferencedIssueIdentifiers(from text: String) -> [String] {
         guard !text.isEmpty else { return [] }
@@ -493,7 +657,6 @@ public enum ChatIssueDraftExtractor: Sendable {
         var results: [String] = []
         for match in matches where match.numberOfRanges >= 2 {
             let raw = nsText.substring(with: match.range(at: 1)).uppercased()
-            // Ignore common non-issue technical tokens like UTF-8, HTTP-2, SHA-256, GPT-5.
             if ignoredIdentifierPrefixes.contains(where: { raw.hasPrefix($0) }) {
                 continue
             }
@@ -502,184 +665,5 @@ public enum ChatIssueDraftExtractor: Sendable {
             }
         }
         return results
-    }
-
-    private static let ignoredIdentifierPrefixes: [String] = [
-        "UTF-", "ISO-", "SHA-", "HTTP-", "TLS-", "SSL-", "GPT-", "ES-", "IOS-", "MACOS-", "X86-", "ARM-",
-    ]
-
-    // MARK: - Private Parsing Helpers
-
-    private struct ParsedFields {
-        var title: String?
-        var description: String?
-        var assigneeRaw: String?
-    }
-
-    private static func parseStructuredFields(from text: String) -> ParsedFields {
-        var result = ParsedFields()
-        var descriptionLines: [String] = []
-        var collectingDescription = false
-
-        for rawLine in text.components(separatedBy: .newlines) {
-            let cleaned = stripLineDecorations(rawLine)
-            if cleaned.isEmpty {
-                if collectingDescription && !descriptionLines.isEmpty {
-                    collectingDescription = false
-                }
-                continue
-            }
-
-            if let value = matchPrefixValue(in: cleaned, prefixes: titleFieldPrefixes) {
-                result.title = sanitizeTitle(value)
-                collectingDescription = false
-                continue
-            }
-            if let value = matchPrefixValue(in: cleaned, prefixes: assigneeFieldPrefixes) {
-                result.assigneeRaw = value
-                collectingDescription = false
-                continue
-            }
-            if let value = matchPrefixValue(in: cleaned, prefixes: descriptionFieldPrefixes) {
-                if !value.isEmpty {
-                    descriptionLines.append(value)
-                }
-                collectingDescription = true
-                continue
-            }
-
-            if collectingDescription {
-                descriptionLines.append(cleaned)
-            }
-        }
-
-        if !descriptionLines.isEmpty {
-            result.description = descriptionLines.joined(separator: "\n")
-        }
-        return result
-    }
-
-    private static func matchPrefixValue(in line: String, prefixes: [String]) -> String? {
-        let lower = line.lowercased()
-        for prefix in prefixes {
-            if lower.hasPrefix(prefix) {
-                let start = line.index(line.startIndex, offsetBy: prefix.count)
-                return String(line[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-        return nil
-    }
-
-    private static func stripLineDecorations(_ raw: String) -> String {
-        var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while line.hasPrefix("#") || line.hasPrefix("-") || line.hasPrefix("*") || line.hasPrefix(">") || line.hasPrefix("•") {
-            line.removeFirst()
-            line = line.trimmingCharacters(in: .whitespaces)
-        }
-        // Strip leading markdown bold markers around key names like `**标题**：...`
-        line = line.replacingOccurrences(of: "**", with: "")
-        line = line.replacingOccurrences(of: "__", with: "")
-        return line.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func extractCandidateTitle(from text: String) -> String? {
-        for rawLine in text.components(separatedBy: .newlines) {
-            let cleaned = stripLineDecorations(rawLine)
-            guard cleaned.count >= 4 else { continue }
-            let lower = cleaned.lowercased()
-            // Skip meta lead-in sentences when a more concrete line follows.
-            if lower == "建议建单" || lower == "建单建议" || lower == "任务草案" || lower == "issue 草案" {
-                continue
-            }
-            if let afterColon = extractInlineTitleAfterCreationPhrase(cleaned) {
-                return sanitizeTitle(afterColon)
-            }
-            return sanitizeTitle(cleaned)
-        }
-        return nil
-    }
-
-    private static func extractInlineTitleAfterCreationPhrase(_ line: String) -> String? {
-        let separators = ["：", ":"]
-        for sep in separators {
-            guard let range = line.range(of: sep) else { continue }
-            let head = String(line[..<range.lowerBound]).lowercased()
-            let tail = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tail.isEmpty && explicitCreationKeywords.contains(where: { head.contains($0) }) {
-                return tail
-            }
-        }
-        return nil
-    }
-
-    private static func extractCandidateDescription(from text: String, excludingTitle title: String) -> String {
-        let lines = text.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let filtered = lines.filter { line in
-            let plain = stripLineDecorations(line)
-            return plain != title
-        }
-        let body = (filtered.isEmpty ? lines : filtered).joined(separator: "\n")
-        if body.count > 500 {
-            return String(body.prefix(499)) + "…"
-        }
-        return body
-    }
-
-    private static func sanitizeTitle(_ raw: String) -> String {
-        let collapsed = raw
-            .replacingOccurrences(of: "`", with: "")
-            .replacingOccurrences(of: "**", with: "")
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if collapsed.count > 80 {
-            return String(collapsed.prefix(79)) + "…"
-        }
-        return collapsed
-    }
-
-    private static func matchAgentId(
-        explicitHint: String?,
-        fullText: String,
-        availableAgents: [AgentContact]
-    ) -> String? {
-        guard !availableAgents.isEmpty else { return nil }
-
-        // Prefer non-Lead worker agents when scanning general text, unless explicitly named.
-        let orderedAgents = availableAgents.sorted { lhs, rhs in
-            if lhs.isLeadAgent != rhs.isLeadAgent {
-                return !lhs.isLeadAgent && rhs.isLeadAgent
-            }
-            return lhs.name.count > rhs.name.count
-        }
-
-        if let hint = explicitHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
-            let lowerHint = hint.lowercased()
-            if let matched = orderedAgents.first(where: { agent in
-                lowerHint.contains(agent.name.lowercased())
-                    || lowerHint.contains(agent.id.lowercased())
-                    || (!agent.role.isEmpty && lowerHint.contains(agent.role.lowercased()))
-            }) {
-                return matched.id
-            }
-        }
-
-        let lowerText = fullText.lowercased()
-        // 1. Explicit `@AgentName` mention wins.
-        if let mentioned = orderedAgents.first(where: { lowerText.contains("@\($0.name.lowercased())") }) {
-            return mentioned.id
-        }
-        // 2. Named worker agent mention inside the proposal.
-        if let worker = orderedAgents.first(where: { !$0.isLeadAgent && lowerText.contains($0.name.lowercased()) }) {
-            return worker.id
-        }
-        // 3. Explicit role keyword (`codex`, `cursor`, `claude`) for worker agents.
-        if let byRole = orderedAgents.first(where: {
-            !$0.isLeadAgent && $0.role.count >= 3 && lowerText.contains($0.role.lowercased())
-        }) {
-            return byRole.id
-        }
-        return nil
     }
 }

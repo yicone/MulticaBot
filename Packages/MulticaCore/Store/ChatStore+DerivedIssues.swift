@@ -1,174 +1,57 @@
 import Foundation
 
 public extension ChatStore {
-    // MARK: - Chat-to-Issue Draft Triggers (Explicit User Confirmation Only)
+    // MARK: - Lightweight Agent Option Prompt Cards
 
-    /// Returns an auto-extracted editable Issue draft beneath a completed 「主调度」 agent message,
-    /// or `nil` when the message contains no issue-creation proposal, was dismissed, or already created.
-    func suggestedIssueDraft(
+    /// Returns a lightweight confirmation/choice prompt for `message` when:
+    /// - `threadId` is a conversational chat (Lead hub or Agent chat, not an Issue thread),
+    /// - `message` is a completed `.agentText` containing explicit options or a confirmation question, AND
+    /// - either the user clicked an option on this card (shown as a compact answered receipt),
+    ///   or no later `.userPrompt` has been sent yet (so old history never keeps stale clickable buttons).
+    func agentOptionPrompt(
         for message: ChatMessageItem,
-        in threadId: String,
-        availableAgents: [AgentContact] = []
-    ) -> ChatIssueDraft? {
-        guard isLeadThread(threadId) else { return nil }
-        let draftId = ChatIssueDraft.suggestionDraftId(for: message.id)
-        guard !dismissedIssueDraftIds.contains(draftId) else { return nil }
-        guard createdIssueByDraftId[draftId] == nil else { return nil }
-        guard let thread = threads.first(where: { $0.id == threadId }) else { return nil }
+        in threadId: String
+    ) -> AgentOptionPrompt? {
+        guard !isIssueThread(threadId) else { return nil }
+        guard let prompt = AgentOptionPromptExtractor.extract(from: message) else { return nil }
 
-        let agents = resolvedCandidateAgents(explicit: availableAgents, in: thread)
-        return ChatIssueDraftExtractor.extractSuggestion(
-            from: message,
-            in: thread,
-            availableAgents: agents
-        )
-    }
-
-    /// Returns the created Issue result if `message` already produced an Issue via its draft card.
-    func createdIssueResult(forSuggestionMessageId messageId: UUID) -> CreatedIssueResult? {
-        createdIssueByDraftId[ChatIssueDraft.suggestionDraftId(for: messageId)]
-    }
-
-    /// Opens an editable Issue draft from the 「主调度」 composer's "从当前讨论建单" button.
-    /// Does NOT call the backend; creation happens only after explicit `confirmCreateIssue(...)`.
-    @discardableResult
-    func openManualIssueDraft(
-        in threadId: String,
-        availableAgents: [AgentContact] = []
-    ) -> ChatIssueDraft? {
-        guard isLeadThread(threadId),
-              let thread = threads.first(where: { $0.id == threadId }) else {
-            return nil
+        if selectedOptionChoiceByMessageId[message.id] != nil {
+            return prompt
         }
-        let agents = resolvedCandidateAgents(explicit: availableAgents, in: thread)
-        let draft = ChatIssueDraftExtractor.draftFromConversationContext(
-            thread: thread,
-            messages: messages(for: threadId),
-            availableAgents: agents,
-            currentComposerText: composerDraft(for: threadId)
-        )
-        activeManualIssueDraftByThread[threadId] = draft
-        return draft
-    }
 
-    func activeManualIssueDraft(for threadId: String) -> ChatIssueDraft? {
-        activeManualIssueDraftByThread[threadId]
-    }
-
-    func dismissIssueDraft(_ draft: ChatIssueDraft) {
-        if draft.source == .manualComposer {
-            if activeManualIssueDraftByThread[draft.sourceThreadId]?.id == draft.id {
-                activeManualIssueDraftByThread.removeValue(forKey: draft.sourceThreadId)
-            }
-        } else {
-            dismissedIssueDraftIds.insert(draft.id)
+        let threadMessages = messages(for: threadId)
+        guard let idx = threadMessages.firstIndex(where: { $0.id == message.id }) else {
+            return prompt
         }
-    }
-
-    func isCreatingIssue(forDraftId draftId: String) -> Bool {
-        creatingIssueDraftIds.contains(draftId)
-    }
-
-    /// Explicitly creates an Issue after user confirmation ("确认创建"), binds it persistently to
-    /// `threadId`, upserts the new Issue thread into the sidebar, and records a creation card in-stream.
-    @discardableResult
-    func confirmCreateIssue(
-        from draft: ChatIssueDraft,
-        title: String,
-        description: String,
-        assigneeAgentId: String?
-    ) async -> CreatedIssueResult? {
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTitle.isEmpty else {
-            lastErrorMessage = "Issue 标题不能为空。"
-            return nil
+        let hasLaterUserReply = threadMessages[(idx + 1)...].contains { item in
+            if case .userPrompt = item.content { return true }
+            return false
         }
-        guard !creatingIssueDraftIds.contains(draft.id) else { return nil }
+        return hasLaterUserReply ? nil : prompt
+    }
 
-        creatingIssueDraftIds.insert(draft.id)
-        defer { creatingIssueDraftIds.remove(draft.id) }
+    func selectedOptionChoice(for messageId: UUID) -> AgentOptionChoice? {
+        selectedOptionChoiceByMessageId[messageId]
+    }
 
-        let input = CreateIssueInput(
-            title: trimmedTitle,
-            description: description.trimmingCharacters(in: .whitespacesAndNewlines),
-            assigneeAgentId: AgentContact.normalizedAgentId(assigneeAgentId),
-            status: "todo"
-        )
-
-        do {
-            let created = try await performCreateIssue(input)
-            createdIssueByDraftId[draft.id] = created
-            if draft.source == .manualComposer {
-                activeManualIssueDraftByThread.removeValue(forKey: draft.sourceThreadId)
-                // Clear composer draft only if it matches the seed text used to build this manual draft.
-                if !composerDraft(for: draft.sourceThreadId).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   composerDraft(for: draft.sourceThreadId).trimmingCharacters(in: .whitespacesAndNewlines) == draft.description.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    setComposerDraft("", for: draft.sourceThreadId)
-                }
-            }
-
-            upsertCreatedIssueThread(created)
-            bindDerivedIssue(
-                DerivedIssueLink(
-                    sourceThreadId: draft.sourceThreadId,
-                    issueId: created.issueId,
-                    issueIdentifier: created.identifier,
-                    issueTitle: created.title,
-                    assigneeAgentId: created.assigneeAgentId,
-                    origin: .createdFromChat,
-                    createdAt: created.createdAt
-                )
-            )
-
-            let assigneeLabel: String
-            if let assigneeId = created.assigneeAgentId,
-               let resolvedAgent = lookupAgent(byId: assigneeId) {
-                assigneeLabel = "，已指派给 \(resolvedAgent.name)"
-            } else {
-                assigneeLabel = ""
-            }
-            let summary = created.description.isEmpty
-                ? "已从当前主调度讨论创建 Issue\(assigneeLabel)。"
-                : MessageSignalClassifier.compactSnippet(created.description, fallback: "已创建 Issue\(assigneeLabel)。")
-
-            let card = DerivedIssueProgressCard(
-                id: DerivedIssueProgressCard.dedupeId(
-                    sourceThreadId: draft.sourceThreadId,
-                    issueId: created.issueId,
-                    milestone: .created,
-                    token: "created"
-                ),
-                sourceThreadId: draft.sourceThreadId,
-                issueId: created.issueId,
-                issueIdentifier: created.identifier,
-                issueTitle: created.title,
-                milestone: .created,
-                summary: summary,
-                recommendedNextStep: "后续进入待审查、阻塞、失败或关键交付完成时，将自动回流到本会话。",
-                sourceMessageId: nil,
-                actions: [
-                    LeadDispatchAction(
-                        id: "jump:\(created.threadId)",
-                        label: "查看源 Issue",
-                        systemImage: "arrow.up.forward.square",
-                        style: .secondary,
-                        kind: .jumpToSourceThread(threadId: created.threadId)
-                    )
-                ],
-                createdAt: created.createdAt,
-                isResolved: false
-            )
-            upsertDerivedProgressCard(card)
-            return created
-        } catch {
-            recordErrorIfNeeded(error)
-            return nil
+    /// Sends the user's selected option directly as a reply to the Agent so the Agent itself
+    /// executes Issue creation, assignment, or parallel kickoff using Multica's native tools.
+    func selectAgentOptionChoice(
+        _ choice: AgentOptionChoice,
+        for prompt: AgentOptionPrompt,
+        in threadId: String
+    ) async {
+        guard selectedOptionChoiceByMessageId[prompt.sourceMessageId] == nil else { return }
+        selectedOptionChoiceByMessageId[prompt.sourceMessageId] = choice
+        await sendPrompt(choice.replyText, in: threadId)
+        if isLeadThread(threadId) {
+            scanAndBindReferencedIssues(in: threadId)
         }
     }
 
     // MARK: - Thread <-> Derived Issue Binding & Persistence
 
-    /// Linked derived Issues associated with `threadId` (created from chat or referenced by ID).
+    /// Linked derived Issues associated with `threadId` (auto-detected from Agent replies).
     func linkedDerivedIssues(for threadId: String) -> [DerivedIssueLink] {
         derivedIssueLinksByThread[threadId] ?? []
     }
@@ -194,7 +77,6 @@ public extension ChatStore {
     func bindDerivedIssue(_ link: DerivedIssueLink) {
         var list = derivedIssueLinksByThread[link.sourceThreadId] ?? []
         if let idx = list.firstIndex(where: { $0.issueId == link.issueId }) {
-            // Preserve `.createdFromChat` origin if previously created directly from this chat.
             var merged = list[idx]
             if let idf = link.issueIdentifier, !idf.isEmpty {
                 merged.issueIdentifier = idf
@@ -213,8 +95,8 @@ public extension ChatStore {
         persistDerivedIssueLinks()
     }
 
-    /// Scans completed 「主调度」 replies for real workspace Issue identifiers (e.g. `AA-36`) and
-    /// binds matching existing Issue threads into the persistent association list.
+    /// Scans completed 「主调度」 replies for real workspace Issue identifiers (e.g. `AA-33`, `AA-38`)
+    /// and persistently binds matching existing Issue threads for key-milestone feed-back.
     func scanAndBindReferencedIssues(in threadId: String) {
         guard isLeadThread(threadId) else { return }
         let issueThreads = threads.filter { $0.kind == .issue }
@@ -230,10 +112,10 @@ public extension ChatStore {
         guard !issueByIdentifier.isEmpty else { return }
 
         var newlyBoundIssueThreadIds: [String] = []
-        let messages = messages(for: threadId)
-        for item in messages {
+        let threadMessages = messages(for: threadId)
+        for item in threadMessages {
             guard case .agentText(let markdown, false) = item.content else { continue }
-            let refs = ChatIssueDraftExtractor.extractReferencedIssueIdentifiers(from: markdown)
+            let refs = DerivedIssueReferenceExtractor.extractReferencedIssueIdentifiers(from: markdown)
             for ref in refs {
                 guard let matchedThread = issueByIdentifier[ref.uppercased()] else { continue }
                 let issueId = matchedThread.activeIssueId ?? ChatThread.extractResourceId(from: matchedThread.id)
@@ -262,7 +144,7 @@ public extension ChatStore {
 
     // MARK: - Key-Milestone Feed-Back Synchronization & Deduplication
 
-    /// Re-scans the primary Lead hub for referenced Issues and reconciles key milestones for all linked Issues.
+    /// Re-scans the primary Lead hub for referenced/newly created Issues and reconciles key milestones.
     func syncAllDerivedIssues() {
         if let hubId = primaryLeadThreadId {
             scanAndBindReferencedIssues(in: hubId)
@@ -275,8 +157,8 @@ public extension ChatStore {
         }
     }
 
-    /// Reconciles key milestones (`in_review`, `blocked`, `failed`, `completed`) for `issueThreadId`
-    /// across all Lead threads linked to it, deduplicating in-place to avoid feed spam.
+    /// Reconciles key milestones (`in_review`, `blocked`, `failed`, delivery/acceptance `completed`)
+    /// for `issueThreadId` across all Lead threads linked to it, deduplicating in-place.
     func syncDerivedProgressCards(forIssueThreadId issueThreadId: String) {
         let cleanIssueId = ChatThread.extractResourceId(from: issueThreadId)
         let matchingLinks = linkedSourceThreads(forIssueId: cleanIssueId)
@@ -306,8 +188,10 @@ public extension ChatStore {
             }
         }
 
+        var hasActiveDecisionCard = false
+        var hasExplicitCompletedCard = false
+
         // 1. Pending / resolved Review Gate (`in_review` / `approved`)
-        var hasPendingReviewGate = false
         for msg in issueMessages {
             guard case .reviewGate(let gateIssueId, let title, let files, let adds, let dels, let summary, let status) = msg.content else {
                 continue
@@ -317,13 +201,13 @@ public extension ChatStore {
 
             switch status {
             case .pending:
-                hasPendingReviewGate = true
+                hasActiveDecisionCard = true
                 let statsText = (files > 0 || adds > 0 || dels > 0)
                     ? "（\(files) 个文件，+\(adds)/-\(dels)）"
                     : ""
                 let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
                 let resolvedSummary = cleanSummary.isEmpty
-                    ? "派生 Issue 已进入 In Review\(statsText)，等待审查确认。"
+                    ? "关联 Issue 已进入 In Review\(statsText)，等待审查确认。"
                     : "\(MessageSignalClassifier.compactSnippet(cleanSummary, fallback: "已进入待审查"))\(statsText)"
 
                 for link in matchingLinks {
@@ -382,12 +266,12 @@ public extension ChatStore {
                         ? "已确认本轮审查通过（保留 In Review）"
                         : "审查已通过"
                 )
-                // Only emit a separate `.completed` delivery card when truly completed (not confirm-keep-in-review).
                 if !summary.contains("保留 In Review") {
+                    hasExplicitCompletedCard = true
                     recordDerivedCompletedMilestone(
                         issueId: cleanIssueId,
                         issueThreadId: issueThreadId,
-                        summary: "派生 Issue 已通过审查并完成交付。",
+                        summary: "关联 Issue 已通过审查并完成交付。",
                         token: "approved-\(msg.id.uuidString)",
                         createdAt: msg.createdAt
                     )
@@ -408,7 +292,6 @@ public extension ChatStore {
                 )
             }
         }
-        _ = hasPendingReviewGate
 
         // 2. Open / resolved Blockers (`blocked` & `app-request:*`)
         for msg in issueMessages {
@@ -417,6 +300,7 @@ public extension ChatStore {
             }
             let isAppRequest = blockerIssueId.hasPrefix("app-request:")
             if selectedOption == nil {
+                hasActiveDecisionCard = true
                 let resumeOption = options.first(where: { opt in
                     let lower = opt.lowercased()
                     return !lower.contains("cancel") && !lower.contains("reject") && !lower.contains("deny")
@@ -452,7 +336,7 @@ public extension ChatStore {
                             issueIdentifier: issueThread?.issueIdentifier ?? link.issueIdentifier,
                             issueTitle: issueThread?.title ?? link.issueTitle,
                             milestone: .blocked,
-                            summary: MessageSignalClassifier.compactSnippet(prompt, fallback: "派生 Issue 当前处于阻塞状态，等待你的指示。"),
+                            summary: MessageSignalClassifier.compactSnippet(prompt, fallback: "关联 Issue 当前处于阻塞状态，等待你的指示。"),
                             recommendedNextStep: isAppRequest ? "请审批该权限请求以继续执行。" : "可一键继续执行，或跳转源 Issue 补充具体意见。",
                             sourceMessageId: msg.id,
                             actions: actions,
@@ -480,6 +364,9 @@ public extension ChatStore {
                case .liveRunStatus(let runId, _, _, _, _) = latestRun.content {
                 let watchtowerFailureId = "failure:\(issueThreadId):\(runId)"
                 let alreadyAcked = acknowledgedLeadItemIds.contains(watchtowerFailureId)
+                if !alreadyAcked {
+                    hasActiveDecisionCard = true
+                }
                 for link in matchingLinks {
                     let retryPrompt = "请基于最近一次失败日志分析根因并重试修复，完成后汇报验证结果。"
                     let actions: [LeadDispatchAction] = alreadyAcked
@@ -519,6 +406,25 @@ public extension ChatStore {
                 }
             }
         }
+
+        // 4. Acceptance / verification conclusion emitted by the Issue's Agent (when no pending decision or done card covers it)
+        if !hasActiveDecisionCard && !hasExplicitCompletedCard,
+           let latestAgentText = issueMessages.last(where: {
+               if case .agentText(_, false) = $0.content { return true }
+               return false
+           }) {
+            let classification = MessageSignalClassifier.classify(latestAgentText, in: issueThread)
+            if classification.primaryCategory == .verification {
+                recordDerivedCompletedMilestone(
+                    issueId: cleanIssueId,
+                    issueThreadId: issueThreadId,
+                    summary: classification.summary,
+                    token: "verify-\(latestAgentText.id.uuidString)",
+                    createdAt: latestAgentText.createdAt,
+                    resolutionNote: "已产出验收结论"
+                )
+            }
+        }
     }
 
     /// Handles explicit status transitions from WS `issue:updated` even when the Issue's message list
@@ -544,7 +450,7 @@ public extension ChatStore {
             recordDerivedCompletedMilestone(
                 issueId: cleanIssueId,
                 issueThreadId: issueThreadId,
-                summary: "派生 Issue 已完成交付（Done）。",
+                summary: "关联 Issue 已完成交付（Done）。",
                 token: "done",
                 createdAt: Date()
             )
@@ -591,17 +497,6 @@ public extension ChatStore {
 
     // MARK: - Private Helpers
 
-    private func resolvedCandidateAgents(explicit: [AgentContact], in thread: ChatThread) -> [AgentContact] {
-        var seen = Set<String>()
-        var merged: [AgentContact] = []
-        for agent in explicit + thread.participants + threads.flatMap(\.participants) {
-            if seen.insert(agent.id).inserted {
-                merged.append(agent)
-            }
-        }
-        return merged
-    }
-
     private func linkedSourceThreads(forIssueId cleanIssueId: String) -> [DerivedIssueLink] {
         derivedIssueLinksByThread.values.flatMap { links in
             links.filter { $0.issueId == cleanIssueId }
@@ -613,7 +508,8 @@ public extension ChatStore {
         issueThreadId: String,
         summary: String,
         token: String,
-        createdAt: Date
+        createdAt: Date,
+        resolutionNote: String = "关键交付已完成"
     ) {
         let matchingLinks = linkedSourceThreads(forIssueId: cleanIssueId)
         guard !matchingLinks.isEmpty else { return }
@@ -641,7 +537,7 @@ public extension ChatStore {
                     actions: [jumpAction(forIssueThreadId: issueThreadId)],
                     createdAt: createdAt,
                     isResolved: true,
-                    resolutionNote: "关键交付已完成"
+                    resolutionNote: resolutionNote
                 )
             )
         }
@@ -650,7 +546,6 @@ public extension ChatStore {
     private func upsertDerivedProgressCard(_ card: DerivedIssueProgressCard) {
         var list = derivedProgressCardsByThread[card.sourceThreadId] ?? []
         if let index = list.firstIndex(where: { $0.id == card.id }) {
-            // Preserve original timestamp to prevent timeline jump on repeated REST/WS refreshes.
             var updated = card
             updated.createdAt = list[index].createdAt
             list[index] = updated

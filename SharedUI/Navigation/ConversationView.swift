@@ -34,11 +34,6 @@ struct ConversationView: View {
         return agents.map(MentionSuggestion.agent) + MentionSuggestion.placeholderSkills
     }
 
-    private var availableIssueAssignees: [AgentContact] {
-        var seen = Set<String>()
-        return (agentStore.agents + thread.participants).filter { seen.insert($0.id).inserted }
-    }
-
     private func executeLeadAction(_ action: LeadDispatchAction) {
         Task {
             let outcome = await chatStore.executeLeadDispatchAction(action, inLeadThreadId: thread.id)
@@ -66,7 +61,6 @@ struct ConversationView: View {
         let visibleMessages = chatStore.displayedMessages(for: thread.id)
         let derivedCards = chatStore.derivedProgressCards(for: thread.id)
         let linkedDerivedIssues = isLeadSession ? chatStore.linkedDerivedIssues(for: thread.id) : []
-        let manualDraft = isLeadSession ? chatStore.activeManualIssueDraft(for: thread.id) : nil
         let hiddenCount = chatStore.hiddenMessageCount(in: thread.id)
         let isLoadingMessages = chatStore.isLoadingMessages(for: thread.id)
         let pendingChangeRequest = chatStore.pendingChangeRequest(for: thread.id)
@@ -120,10 +114,7 @@ struct ConversationView: View {
                         chatStore: chatStore,
                         agentStore: agentStore,
                         router: router,
-                        onExecuteLeadAction: executeLeadAction,
-                        onIssueCreated: { created in
-                            leadActionNotice = "已创建派生 Issue：\(created.displayLabel)"
-                        }
+                        onExecuteLeadAction: executeLeadAction
                     )
                 }
             }
@@ -142,42 +133,9 @@ struct ConversationView: View {
                 }
             }
 
-            if let manualDraft, pendingChangeRequest == nil {
-                Divider()
-                ChatIssueDraftCard(
-                    draft: manualDraft,
-                    availableAgents: availableIssueAssignees,
-                    isCreating: chatStore.isCreatingIssue(forDraftId: manualDraft.id),
-                    onConfirm: { title, description, assigneeId in
-                        Task {
-                            if let created = await chatStore.confirmCreateIssue(
-                                from: manualDraft,
-                                title: title,
-                                description: description,
-                                assigneeAgentId: assigneeId
-                            ) {
-                                leadActionNotice = "已创建派生 Issue：\(created.displayLabel)"
-                            }
-                        }
-                    },
-                    onDismiss: {
-                        chatStore.dismissIssueDraft(manualDraft)
-                    }
-                )
-                .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
-                .padding(.vertical, 8)
-                .background(.bar)
-            } else if isLeadSession && pendingChangeRequest == nil {
-                LeadComposerUtilityBar(
+            if isLeadSession && !linkedDerivedIssues.isEmpty && pendingChangeRequest == nil {
+                LinkedDerivedIssuesBar(
                     linkedIssues: linkedDerivedIssues,
-                    onCreateDraft: {
-                        withAnimation(.snappy(duration: 0.18)) {
-                            _ = chatStore.openManualIssueDraft(
-                                in: thread.id,
-                                availableAgents: availableIssueAssignees
-                            )
-                        }
-                    },
                     onJumpToIssue: { issueThreadId in
                         router.openThread(issueThreadId, in: chatStore)
                     }
@@ -185,7 +143,7 @@ struct ConversationView: View {
             }
 
             let quickActions = chatStore.quickActions(for: thread.id)
-            if !quickActions.isEmpty && pendingChangeRequest == nil && manualDraft == nil {
+            if !quickActions.isEmpty && pendingChangeRequest == nil {
                 QuickActionsBar(actions: quickActions) { action in
                     Task {
                         await chatStore.sendPrompt(action.prompt, in: thread.id)
@@ -562,7 +520,6 @@ private struct MessageListView: View {
     let agentStore: AgentStore
     let router: MainShellRouter
     let onExecuteLeadAction: (LeadDispatchAction) -> Void
-    let onIssueCreated: (CreatedIssueResult) -> Void
 
     private static let bottomAnchor = "conversation-bottom"
 
@@ -633,8 +590,7 @@ private struct MessageListView: View {
                                 thread: thread,
                                 chatStore: chatStore,
                                 agentStore: agentStore,
-                                router: router,
-                                onIssueCreated: onIssueCreated
+                                router: router
                             )
                             .id(entry.id)
 
@@ -726,12 +682,6 @@ struct ChatMessageRow: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
     let router: MainShellRouter
-    var onIssueCreated: ((CreatedIssueResult) -> Void)? = nil
-
-    private var candidateAgents: [AgentContact] {
-        var seen = Set<String>()
-        return (agentStore.agents + thread.participants).filter { seen.insert($0.id).inserted }
-    }
 
     private var resolvedAgent: AgentContact? {
         AgentContact.resolveAgent(
@@ -780,29 +730,18 @@ struct ChatMessageRow: View {
                 )
 
                 if !isStreaming,
-                   let draft = chatStore.suggestedIssueDraft(
-                       for: item,
-                       in: thread.id,
-                       availableAgents: candidateAgents
-                   ) {
-                    ChatIssueDraftCard(
-                        draft: draft,
-                        availableAgents: candidateAgents,
-                        isCreating: chatStore.isCreatingIssue(forDraftId: draft.id),
-                        onConfirm: { title, description, assigneeId in
+                   let optionPrompt = chatStore.agentOptionPrompt(for: item, in: thread.id) {
+                    AgentOptionPromptCard(
+                        prompt: optionPrompt,
+                        selectedChoice: chatStore.selectedOptionChoice(for: item.id),
+                        onSelect: { choice in
                             Task {
-                                if let created = await chatStore.confirmCreateIssue(
-                                    from: draft,
-                                    title: title,
-                                    description: description,
-                                    assigneeAgentId: assigneeId
-                                ) {
-                                    onIssueCreated?(created)
-                                }
+                                await chatStore.selectAgentOptionChoice(
+                                    choice,
+                                    for: optionPrompt,
+                                    in: thread.id
+                                )
                             }
-                        },
-                        onDismiss: {
-                            chatStore.dismissIssueDraft(draft)
                         }
                     )
                     .padding(.leading, 34)
@@ -1409,178 +1348,138 @@ private struct LeadFilteredEmptyStateView: View {
     }
 }
 
-// MARK: - Chat-to-Issue Draft Card, Composer Bar & Derived Progress Feed-Back Cards
+// MARK: - Linked Derived Issues Strip, Lightweight Option Prompt Card & Progress Feed-Back Cards
 
-private struct LeadComposerUtilityBar: View {
+private struct LinkedDerivedIssuesBar: View {
     let linkedIssues: [DerivedIssueLink]
-    let onCreateDraft: () -> Void
     let onJumpToIssue: (String) -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            Button(action: onCreateDraft) {
-                Label("从当前讨论建单", systemImage: "doc.badge.plus")
-                    .font(.caption.weight(.medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            if !linkedIssues.isEmpty {
-                Menu {
-                    ForEach(linkedIssues) { link in
-                        Button {
-                            onJumpToIssue(link.issueThreadId)
-                        } label: {
-                            let prefix = link.issueIdentifier.map { "\($0) · " } ?? ""
-                            Label("\(prefix)\(link.issueTitle)", systemImage: "arrow.up.forward.square")
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "link")
-                        Text("已关联 \(linkedIssues.count) 个 Issue")
-                            .monospacedDigit()
-                    }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "link")
+                        .font(.caption2)
+                    Text("已追踪 \(linkedIssues.count) 个关联 Issue")
+                        .font(.caption2.weight(.medium))
+                        .monospacedDigit()
                 }
-                .menuStyle(.borderlessButton)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: true, vertical: false)
-            }
 
-            Spacer(minLength: 4)
+                ForEach(linkedIssues) { link in
+                    Button {
+                        onJumpToIssue(link.issueThreadId)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(link.issueIdentifier ?? link.issueTitle)
+                                .font(.caption2.monospaced().weight(.semibold))
+                                .lineLimit(1)
+                            Image(systemName: "arrow.up.forward")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.1), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(link.issueTitle)
+                }
+            }
+            .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+            .padding(.vertical, 6)
         }
-        .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
-        .padding(.vertical, 6)
         .background(Color.primary.opacity(0.025))
     }
 }
 
-private struct ChatIssueDraftCard: View {
-    let draft: ChatIssueDraft
-    let availableAgents: [AgentContact]
-    let isCreating: Bool
-    let onConfirm: (_ title: String, _ description: String, _ assigneeAgentId: String?) -> Void
-    let onDismiss: () -> Void
-
-    @State private var title: String
-    @State private var description: String
-    @State private var selectedAgentId: String
-
-    init(
-        draft: ChatIssueDraft,
-        availableAgents: [AgentContact],
-        isCreating: Bool,
-        onConfirm: @escaping (_ title: String, _ description: String, _ assigneeAgentId: String?) -> Void,
-        onDismiss: @escaping () -> Void
-    ) {
-        self.draft = draft
-        self.availableAgents = availableAgents
-        self.isCreating = isCreating
-        self.onConfirm = onConfirm
-        self.onDismiss = onDismiss
-        self._title = State(initialValue: draft.title)
-        self._description = State(initialValue: draft.description)
-        self._selectedAgentId = State(initialValue: draft.recommendedAgentId ?? "")
-    }
-
-    private var canSubmit: Bool {
-        !isCreating && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+/// Minimal inline option prompt card rendered beneath an Agent reply that asks the user to pick
+/// a direction or confirm kickoff. Clicking a choice sends that reply directly to the Agent.
+private struct AgentOptionPromptCard: View {
+    let prompt: AgentOptionPrompt
+    let selectedChoice: AgentOptionChoice?
+    let onSelect: (AgentOptionChoice) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Label("创建 Issue 草稿", systemImage: "doc.badge.plus")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
+            Text(prompt.question)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
 
-                Text("确认后创建")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
-
-                Spacer(minLength: 4)
-
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.semibold))
+            if let selectedChoice {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                    Text("已选择：\(selectedChoice.pillDisplayTitle)")
+                        .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
-                        .padding(4)
+                        .lineLimit(1)
                 }
-                .buttonStyle(.plain)
-                .disabled(isCreating)
-                .accessibilityLabel("关闭草稿卡")
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                TextField("Issue 标题", text: $title)
-                    .font(.callout.weight(.medium))
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(isCreating)
-
-                TextField("简要说明或验收标准（可选）", text: $description, axis: .vertical)
-                    .font(.caption)
-                    .lineLimit(2...4)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(isCreating)
-            }
-
-            HStack(spacing: 8) {
-                HStack(spacing: 4) {
-                    Image(systemName: "person.crop.circle")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Picker("指派 Agent", selection: $selectedAgentId) {
-                        Text("未指派").tag("")
-                        ForEach(availableAgents) { agent in
-                            Text(agent.role.isEmpty ? agent.name : "\(agent.name) (\(agent.role))")
-                                .tag(agent.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .disabled(isCreating)
-                }
-
-                Spacer(minLength: 8)
-
-                Button("取消", action: onDismiss)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isCreating)
-
-                Button {
-                    onConfirm(
-                        title,
-                        description,
-                        selectedAgentId.isEmpty ? nil : selectedAgentId
-                    )
-                } label: {
-                    HStack(spacing: 4) {
-                        if isCreating {
-                            ProgressView()
-                                .controlSize(.mini)
-                        }
-                        Text(isCreating ? "创建中…" : "确认创建")
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.green.opacity(0.1), in: Capsule())
+            } else {
+                WrappingActionFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    ForEach(prompt.choices) { choice in
+                        optionButton(choice)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(!canSubmit)
             }
         }
-        .padding(10)
-        .background(.background, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 1)
+                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
         )
+    }
+
+    @ViewBuilder
+    private func optionButton(_ choice: AgentOptionChoice) -> some View {
+        Button {
+            onSelect(choice)
+        } label: {
+            HStack(spacing: 5) {
+                if let key = choice.key, !key.isEmpty {
+                    Text(key)
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            choice.isRecommended
+                                ? Color.white.opacity(0.24)
+                                : Color.primary.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 4)
+                        )
+                }
+                Text(choice.label)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .foregroundStyle(choice.isRecommended ? Color.white : Color.primary)
+            .background(
+                choice.isRecommended ? Color.accentColor : Color.primary.opacity(0.06),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        choice.isRecommended ? Color.clear : Color.primary.opacity(0.12),
+                        lineWidth: 0.75
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .help(choice.detail ?? choice.replyText)
     }
 }
 
@@ -1608,7 +1507,6 @@ private struct DerivedIssueProgressCardView: View {
             return .green
         }
         switch card.milestone {
-        case .created: return .accentColor
         case .inReview: return .orange
         case .blocked: return .orange
         case .failed: return .red
@@ -1619,21 +1517,7 @@ private struct DerivedIssueProgressCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                if card.milestone == .created {
-                    HStack(spacing: 3) {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.system(size: 10))
-                        Text("已建单")
-                    }
-                    .font(.caption2.weight(.semibold))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                } else {
-                    MessageSignalTagPill(category: card.milestone.signalCategory, compact: true)
-                }
+                MessageSignalTagPill(category: card.milestone.signalCategory, compact: true)
 
                 if card.milestone == .failed && !card.isResolved {
                     Text("待决策")

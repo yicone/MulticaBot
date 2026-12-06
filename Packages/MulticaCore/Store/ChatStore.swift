@@ -64,14 +64,8 @@ public final class ChatStore {
     public internal(set) var derivedIssueLinksByThread: [String: [DerivedIssueLink]] = [:]
     /// Key-milestone feed-back cards rendered inline inside the 「主调度」 stream, keyed by source thread ID.
     public internal(set) var derivedProgressCardsByThread: [String: [DerivedIssueProgressCard]] = [:]
-    /// Active manually opened "从当前讨论建单" draft editor per thread.
-    public internal(set) var activeManualIssueDraftByThread: [String: ChatIssueDraft] = [:]
-    /// Auto-extracted suggestion draft IDs explicitly dismissed by the user.
-    public internal(set) var dismissedIssueDraftIds: Set<String> = []
-    /// Draft IDs currently submitting `POST /api/issues`.
-    public internal(set) var creatingIssueDraftIds: Set<String> = []
-    /// Created Issue results keyed by draft ID.
-    public internal(set) var createdIssueByDraftId: [String: CreatedIssueResult] = [:]
+    /// User's selected choice for inline `AgentOptionPromptCard`s, keyed by source message ID.
+    public internal(set) var selectedOptionChoiceByMessageId: [UUID: AgentOptionChoice] = [:]
 
     public var onAgentStatusChanged: (@MainActor (String, AgentStatus) -> Void)?
     public var onSSEEvent: (@MainActor (MulticaSSEEvent) -> Void)?
@@ -144,10 +138,7 @@ public final class ChatStore {
         self.pendingChangeRequestByThread = [:]
         self.acknowledgedLeadItemIds = []
         self.derivedProgressCardsByThread = [:]
-        self.activeManualIssueDraftByThread = [:]
-        self.dismissedIssueDraftIds = []
-        self.creatingIssueDraftIds = []
-        self.createdIssueByDraftId = [:]
+        self.selectedOptionChoiceByMessageId = [:]
         self.selectedLeadSignalCategory = nil
         self.designatedLeadHubThreadId = nil
         self.loadingMessageThreadIds = []
@@ -183,10 +174,7 @@ public final class ChatStore {
                 pullRequestsByIssue = [:]
                 acknowledgedLeadItemIds = []
                 derivedProgressCardsByThread = [:]
-                activeManualIssueDraftByThread = [:]
-                dismissedIssueDraftIds = []
-                creatingIssueDraftIds = []
-                createdIssueByDraftId = [:]
+                selectedOptionChoiceByMessageId = [:]
                 selectedLeadSignalCategory = nil
                 designatedLeadHubThreadId = nil
             }
@@ -957,6 +945,8 @@ public final class ChatStore {
                 }
                 if isLeadThread(threadId) {
                     scanAndBindReferencedIssues(in: threadId)
+                } else if isIssueThread(threadId) {
+                    syncDerivedProgressCards(forIssueThreadId: threadId)
                 }
 
             case .userPrompt(let incomingText, _):
@@ -1575,40 +1565,6 @@ public final class ChatStore {
             scanAndBindReferencedIssues(in: threadId)
         } else if isIssueThread(threadId) {
             syncDerivedProgressCards(forIssueThreadId: threadId)
-        }
-    }
-
-    internal func performCreateIssue(_ input: CreateIssueInput) async throws -> CreatedIssueResult {
-        try await service.createIssue(input)
-    }
-
-    internal func upsertCreatedIssueThread(_ result: CreatedIssueResult) {
-        let assignedAgent = result.assigneeAgentId.flatMap { lookupAgent(byId: $0) }
-        let newThread = ChatThread(
-            id: result.threadId,
-            title: result.title,
-            isGroup: false,
-            kind: .issue,
-            participants: assignedAgent.map { [$0] } ?? [],
-            activeIssueId: result.issueId,
-            issueIdentifier: result.identifier,
-            unreadCount: 0,
-            lastActivityAt: result.createdAt
-        )
-        if let existingIndex = threads.firstIndex(where: { $0.id == newThread.id || $0.activeIssueId == result.issueId }) {
-            threads[existingIndex] = newThread
-        } else {
-            threads.insert(newThread, at: 0)
-        }
-        if messagesByThread[newThread.id] == nil {
-            let desc = result.description.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !desc.isEmpty {
-                messagesByThread[newThread.id] = [
-                    ChatMessageItem.userPrompt(createdAt: result.createdAt, text: desc)
-                ]
-            } else {
-                messagesByThread[newThread.id] = []
-            }
         }
     }
 
