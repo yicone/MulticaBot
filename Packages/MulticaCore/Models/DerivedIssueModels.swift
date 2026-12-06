@@ -65,10 +65,13 @@ public struct AgentOptionPrompt: Identifiable, Codable, Sendable, Equatable, Has
 /// Pure local, deterministic extractor for lightweight Agent confirmation/choice prompts.
 public enum AgentOptionPromptExtractor: Sendable {
     private static let decisionQuestionCues: [String] = [
-        "如何", "怎么", "哪种", "哪个", "哪一个", "选一个", "请选一个", "选哪", "选择", "请选择", "请确认", "确认",
-        "拍板", "决定", "倾向", "偏好", "开工", "建单", "方案", "回复字母", "回复编号",
-        "回个字母", "选哪个", "要哪", "是否", "要不要",
-        "which option", "choose", "prefer", "proceed", "confirm", "how would you like",
+        "如何", "怎么", "怎么走", "走哪", "哪种", "哪个", "哪一个", "哪条", "哪项", "哪步",
+        "选一个", "请选一个", "选哪", "选择", "请选择", "请确认", "确认",
+        "拍板", "决定", "倾向", "偏好", "开工", "建单", "方案", "路线", "方向",
+        "回复字母", "回复编号", "回复数字", "回个字母", "回个数字",
+        "选 1", "选 2", "选1", "选2", "选 a", "选 b", "选a", "选b",
+        "选哪个", "要哪", "是否", "要不要",
+        "which option", "choose", "prefer", "proceed", "confirm", "how would you like", "pick", "select",
     ]
 
     private static let binaryConfirmationCues: [String] = [
@@ -79,6 +82,8 @@ public enum AgentOptionPromptExtractor: Sendable {
         "confirm to proceed", "shall i proceed", "ready to start", "want me to create",
     ]
 
+    private static let maxDetailLinesBetweenOptions = 4
+
     /// Extracts a lightweight option prompt from a completed `.agentText` message, or `nil`
     /// when the message is still streaming or does not present explicit choices/confirmation.
     public static func extract(from message: ChatMessageItem) -> AgentOptionPrompt? {
@@ -86,7 +91,8 @@ public enum AgentOptionPromptExtractor: Sendable {
             return nil
         }
 
-        let stripped = stripFencedCodeBlocks(from: markdown)
+        let normalized = normalizeInputText(markdown)
+        let stripped = stripFencedCodeBlocks(from: normalized)
         let lines = stripped
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -111,6 +117,17 @@ public enum AgentOptionPromptExtractor: Sendable {
         return nil
     }
 
+    private static func normalizeInputText(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{200C}", with: "")
+            .replacingOccurrences(of: "\u{200D}", with: "")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+    }
+
     // MARK: - Pattern 1: Lettered Options (A / B / C ...)
 
     private struct RawOptionLine {
@@ -120,16 +137,19 @@ public enum AgentOptionPromptExtractor: Sendable {
     }
 
     private static func extractLetteredPrompt(from lines: [String], messageId: UUID) -> AgentOptionPrompt? {
-        let pattern = #"^(?:[-*•>]\s*)?(?:\*\*|__)?(?:(?:选项|方案|Option)\s*)?([A-E])(?:\*\*|__)?\s*[\.\)、:：\-—]\s*(.+)$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return nil
+        let punctuatedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:(?:选项|方案|Option)\s*)?([A-E])(?:\*\*|__)?\s*[\.\)）、:：\-—](?:\*\*|__)?\s*(.+)$"#
+        let wrappedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?[\(\（\[【]\s*(?:(?:选项|方案|Option)\s*)?([A-E])\s*[\)\）\]】](?:\*\*|__)?\s*[:：\-—]?\s*(.+)$"#
+        let explicitSpacedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:选项|方案|Option)\s*([A-E])(?:\*\*|__)?\s+(.+)$"#
+        let regexes = [punctuatedPattern, wrappedPattern, explicitSpacedPattern].compactMap {
+            try? NSRegularExpression(pattern: $0, options: [.caseInsensitive])
         }
+        guard !regexes.isEmpty else { return nil }
 
         var matchedGroups: [[RawOptionLine]] = []
         var currentGroup: [RawOptionLine] = []
 
         for (index, line) in lines.enumerated() {
-            if let option = parseOption(line: line, index: index, regex: regex) {
+            if let option = parseOption(line: line, index: index, regexes: regexes) {
                 let upperKey = option.key.uppercased()
                 if currentGroup.isEmpty {
                     if upperKey == "A" {
@@ -150,12 +170,11 @@ public enum AgentOptionPromptExtractor: Sendable {
                     }
                 }
             } else if !currentGroup.isEmpty {
-                // Allow a single short indented/explanatory line between options only if next option follows?
-                // Keep strict adjacency (or 1-line detail continuation) cleanly:
-                if currentGroup.count >= 2 {
-                    matchedGroups.append(currentGroup)
-                    currentGroup = []
-                } else if index - (currentGroup.last?.lineIndex ?? index) > 2 {
+                let gap = index - (currentGroup.last?.lineIndex ?? index)
+                if gap > maxDetailLinesBetweenOptions {
+                    if currentGroup.count >= 2 {
+                        matchedGroups.append(currentGroup)
+                    }
                     currentGroup = []
                 }
             }
@@ -185,33 +204,50 @@ public enum AgentOptionPromptExtractor: Sendable {
 
     // MARK: - Pattern 2: Numbered Decision Options (1 / 2 / 3 ...)
 
+    private static let circledNumberMap: [Character: String] = [
+        "①": "1", "②": "2", "③": "3", "④": "4", "⑤": "5",
+    ]
+
     private static func extractNumberedDecisionPrompt(from lines: [String], messageId: UUID) -> AgentOptionPrompt? {
-        let pattern = #"^(?:[-*•>]\s*)?(?:\*\*|__)?(?:(?:选项|方案|Option)\s*)?([1-5])(?:\*\*|__)?\s*[\.\)、:：]\s*(.+)$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return nil
+        let punctuatedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:(?:选项|方案|Option)\s*)?([1-5])(?:\*\*|__)?\s*[\.\)）、:：](?:\*\*|__)?\s*(.+)$"#
+        let wrappedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?[\(\（\[【]\s*(?:(?:选项|方案|Option)\s*)?([1-5])\s*[\)\）\]】](?:\*\*|__)?\s*[:：\-—]?\s*(.+)$"#
+        let explicitSpacedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:选项|方案|Option)\s*([1-5])(?:\*\*|__)?\s+(.+)$"#
+        let circledPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?([①②③④⑤])(?:\*\*|__)?\s*[\.\)）、:：\-—]?\s*(.+)$"#
+        let regexes = [punctuatedPattern, wrappedPattern, explicitSpacedPattern, circledPattern].compactMap {
+            try? NSRegularExpression(pattern: $0, options: [.caseInsensitive])
         }
+        guard !regexes.isEmpty else { return nil }
 
         var matchedGroups: [[RawOptionLine]] = []
         var currentGroup: [RawOptionLine] = []
 
         for (index, line) in lines.enumerated() {
-            if let option = parseOption(line: line, index: index, regex: regex) {
+            if let rawOption = parseOption(line: line, index: index, regexes: regexes) {
+                let normalizedKey: String = {
+                    if let first = rawOption.key.first, rawOption.key.count == 1, let mapped = circledNumberMap[first] {
+                        return mapped
+                    }
+                    return rawOption.key
+                }()
                 let expectedKey = "\(currentGroup.count + 1)"
-                if option.key == expectedKey && currentGroup.count < 5 {
-                    currentGroup.append(RawOptionLine(lineIndex: index, key: option.key, body: option.body))
+                if normalizedKey == expectedKey && currentGroup.count < 5 {
+                    currentGroup.append(RawOptionLine(lineIndex: index, key: normalizedKey, body: rawOption.body))
                 } else {
                     if currentGroup.count >= 2 {
                         matchedGroups.append(currentGroup)
                     }
-                    currentGroup = (option.key == "1")
-                        ? [RawOptionLine(lineIndex: index, key: "1", body: option.body)]
+                    currentGroup = (normalizedKey == "1")
+                        ? [RawOptionLine(lineIndex: index, key: "1", body: rawOption.body)]
                         : []
                 }
             } else if !currentGroup.isEmpty {
-                if currentGroup.count >= 2 {
-                    matchedGroups.append(currentGroup)
+                let gap = index - (currentGroup.last?.lineIndex ?? index)
+                if gap > maxDetailLinesBetweenOptions {
+                    if currentGroup.count >= 2 {
+                        matchedGroups.append(currentGroup)
+                    }
+                    currentGroup = []
                 }
-                currentGroup = []
             }
         }
         if currentGroup.count >= 2 {
@@ -290,17 +326,21 @@ public enum AgentOptionPromptExtractor: Sendable {
     private static func parseOption(
         line: String,
         index: Int,
-        regex: NSRegularExpression
+        regexes: [NSRegularExpression]
     ) -> RawOptionLine? {
         let nsLine = line as NSString
-        guard let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)),
-              match.numberOfRanges >= 3 else {
-            return nil
+        let range = NSRange(location: 0, length: nsLine.length)
+        for regex in regexes {
+            guard let match = regex.firstMatch(in: line, range: range),
+                  match.numberOfRanges >= 3 else {
+                continue
+            }
+            let key = nsLine.substring(with: match.range(at: 1))
+            let body = nsLine.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            return RawOptionLine(lineIndex: index, key: key, body: body)
         }
-        let key = nsLine.substring(with: match.range(at: 1))
-        let body = nsLine.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty else { return nil }
-        return RawOptionLine(lineIndex: index, key: key, body: body)
+        return nil
     }
 
     private static func buildChoice(messageId: UUID, key: String, rawBody: String) -> AgentOptionChoice {
@@ -325,7 +365,7 @@ public enum AgentOptionPromptExtractor: Sendable {
     private static func stripLeadingDuplicateKey(_ key: String, from text: String) -> String {
         var current = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let escapedKey = NSRegularExpression.escapedPattern(for: key)
-        let pattern = #"^(?:(?:选项|方案|Option)\s*)?"# + escapedKey + #"(?:\s*[\.\)、:：\-—]|\s+)"#
+        let pattern = #"^(?:(?:选项|方案|Option)\s*)?"# + escapedKey + #"(?:\s*[\.\)）、:：\-—]|\s+)"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return current
         }
@@ -388,27 +428,36 @@ public enum AgentOptionPromptExtractor: Sendable {
     }
 
     private static func findQuestionLine(in lines: [String], before firstOptionIndex: Int, after lastOptionIndex: Int) -> String? {
-        // 1. Check up to 3 lines immediately before the option list.
-        let lowerBound = max(0, firstOptionIndex - 3)
+        let lowerBound = max(0, firstOptionIndex - 6)
+        let upperBound = min(lines.count - 1, lastOptionIndex + 4)
+
+        var fallbackQuestion: String?
+
+        // 1. Prefer an explicit decision-cue line immediately before the option list.
         if lowerBound < firstOptionIndex {
             for idx in stride(from: firstOptionIndex - 1, through: lowerBound, by: -1) {
                 let line = lines[idx]
-                if line.contains("？") || line.contains("?") || containsDecisionCue(line) {
+                if containsDecisionCue(line) {
                     return cleanDisplayText(line, maxLength: 72)
+                }
+                if fallbackQuestion == nil, (line.contains("？") || line.contains("?")) {
+                    fallbackQuestion = cleanDisplayText(line, maxLength: 72)
                 }
             }
         }
-        // 2. Check up to 2 lines immediately after the option list.
-        let upperBound = min(lines.count - 1, lastOptionIndex + 2)
+        // 2. Check lines immediately after the option list (e.g. "回个数字就行" / "你选哪一个？").
         if lastOptionIndex + 1 <= upperBound {
             for idx in (lastOptionIndex + 1)...upperBound {
                 let line = lines[idx]
-                if line.contains("？") || line.contains("?") || containsDecisionCue(line) {
+                if containsDecisionCue(line) {
                     return cleanDisplayText(line, maxLength: 72)
+                }
+                if fallbackQuestion == nil, (line.contains("？") || line.contains("?")) {
+                    fallbackQuestion = cleanDisplayText(line, maxLength: 72)
                 }
             }
         }
-        return nil
+        return fallbackQuestion
     }
 
     private static func containsDecisionCue(_ line: String) -> Bool {

@@ -543,4 +543,157 @@ final class DerivedIssueFlowTests: XCTestCase {
             )
         )
     }
+
+    // MARK: - 6. App Restart & REST History Reload Preserves Unclicked Last Option Prompt
+
+    @MainActor
+    func testUnclickedLastOptionPromptPersistsAcrossRestartAndRESTHistoryReload() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-restart", workspaceSlug: "eng")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_restart")
+
+        // Realistic multi-line numbered & lettered replies persisted on server (including CRLF & sub-bullets).
+        let agentReplyWithMultiLineNumberedOptions = """
+        我梳理了 AA-38 和 AA-16 接下来的推进路线，先说明下背景：\r
+        AA-38 已提交本地分支，不涉及 push 或部署。\r
+        AA-16 仍在等待只读复核。\r
+        \r
+        1）只修 Turnstile 精确过滤（推荐）\r
+           - 改动面最小，仅改前端过滤与单测\r
+        2）两单一起收尾并归档\r
+           - 需要先补完 AA-16 的复核记录\r
+        \r
+        回个数字就行。
+        """
+
+        let transport = MockHTTPTransport { request in
+            let path = request.url?.path ?? ""
+            let json: String
+            switch path {
+            case "/api/agents":
+                json = #"[{"id":"agent-mika","name":"Mika","runtime_provider":"claude","status":"idle","system_key":"mika"}]"#
+            case "/api/chat/sessions":
+                json = #"[{"id":"sess-mika","title":"Mika","agent_id":"agent-mika","pinned":true,"updated_at":"2026-12-06T17:00:00Z"}]"#
+            case "/api/issues":
+                json = #"{"issues":[],"total":0}"#
+            case "/api/chat/sessions/sess-mika/messages":
+                let escaped = agentReplyWithMultiLineNumberedOptions
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                    .replacingOccurrences(of: "\r", with: "\\r")
+                    .replacingOccurrences(of: "\n", with: "\\n")
+                json = """
+                [
+                  {"id":"msg-u1","role":"user","content":"两单怎么推进？","created_at":"2026-12-06T16:59:00Z"},
+                  {"id":"msg-a1","role":"assistant","agent_id":"agent-mika","content":"\(escaped)","created_at":"2026-12-06T17:00:00Z"}
+                ]
+                """
+            case "/api/chat/sessions/sess-mika/pending-task":
+                json = #"{"task":null}"#
+            case "/api/app-requests":
+                json = #"[]"#
+            default:
+                json = #"[]"#
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (Data(json.utf8), response)
+        }
+
+        // Simulate a fresh app launch / restart: brand-new ChatStore reloads history strictly via REST API.
+        let apiClient = MulticaAPIClient(authManager: auth, transport: transport)
+        let restartedStore = ChatStore(service: apiClient, mode: .live)
+        await restartedStore.loadInitialData()
+
+        let threadId = ChatThread.directChatThreadId(sessionId: "sess-mika")
+        let loadedMessages = restartedStore.messages(for: threadId)
+        XCTAssertEqual(loadedMessages.count, 2)
+
+        let lastAgentMsg = try XCTUnwrap(loadedMessages.last)
+        let prompt = try XCTUnwrap(
+            restartedStore.agentOptionPrompt(for: lastAgentMsg, in: threadId),
+            "Unclicked option-bearing reply at the end of REST history must render AgentOptionPromptCard after restart."
+        )
+        XCTAssertEqual(prompt.choices.count, 2)
+        XCTAssertEqual(prompt.choices[0].key, "1")
+        XCTAssertEqual(prompt.choices[0].label, "只修 Turnstile 精确过滤")
+        XCTAssertTrue(prompt.choices[0].isRecommended)
+        XCTAssertEqual(prompt.choices[1].key, "2")
+        XCTAssertEqual(prompt.choices[1].label, "两单一起收尾并归档")
+        XCTAssertTrue(restartedStore.hasActiveAgentOptionPrompt(in: threadId))
+
+        // Trailing non-conversational run status or empty artifact must NOT hide the last option card.
+        restartedStore.applySSEEvent(
+            .runStatusUpdated(
+                threadId: threadId,
+                messageId: UUID(),
+                senderAgentId: "agent-mika",
+                senderName: "Mika",
+                runId: "run-done",
+                currentStep: "执行完成",
+                elapsedSeconds: 1,
+                logLine: nil,
+                isCompleted: true
+            )
+        )
+        XCTAssertNotNil(restartedStore.agentOptionPrompt(for: lastAgentMsg, in: threadId))
+        XCTAssertTrue(restartedStore.hasActiveAgentOptionPrompt(in: threadId))
+
+        // Once a subsequent non-empty Agent reply arrives, the older unclicked option card is retired.
+        let followUpAgentMsg = ChatMessageItem.agentText(
+            senderAgentId: "agent-mika",
+            senderName: "Mika",
+            markdown: "补充一条状态更新：AA-16 的复核记录已经补齐。",
+            isStreaming: false
+        )
+        restartedStore.applySSEEvent(.messageUpserted(threadId: threadId, message: followUpAgentMsg))
+        XCTAssertNil(restartedStore.agentOptionPrompt(for: lastAgentMsg, in: threadId))
+        XCTAssertFalse(restartedStore.hasActiveAgentOptionPrompt(in: threadId))
+    }
+
+    func testExtractorHandlesMultiLineLetteredWrappedAndCircledOptionFormatsWithoutFalsePositives() throws {
+        // 1. Multi-line 3-option lettered reply (A / B / C) with sub-bullets & zero-width space.
+        let threeChoiceLettered = ChatMessageItem.agentText(
+            markdown: """
+            \u{200B}请选一条路线：
+            （A）只修 Turnstile 过滤
+            - 不改迁移脚本
+            （B）两单一起收尾
+            - 先补复核记录
+            （C）先暂缓，稍后再定
+            - 保持当前分支不变
+            """,
+            isStreaming: false
+        )
+        let letteredPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: threeChoiceLettered))
+        XCTAssertEqual(letteredPrompt.choices.map(\.key), ["A", "B", "C"])
+
+        // 2. Circled numbers ① ② with explicit decision cue.
+        let circledMsg = ChatMessageItem.agentText(
+            markdown: """
+            接下来怎么走？
+            ① 保持本地提交不 push
+            ② 直接推送并触发 CI
+            """,
+            isStreaming: false
+        )
+        let circledPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: circledMsg))
+        XCTAssertEqual(circledPrompt.choices.map(\.key), ["1", "2"])
+
+        // 3. Ordinary numbered summary still MUST NOT trigger.
+        let plainSummary = ChatMessageItem.agentText(
+            markdown: """
+            我已完成以下 3 项改动：
+            1. 优化了侧边栏布局
+            2. 修复了取消请求的错误横幅
+            3. 运行了 macOS 和 iOS 双端构建
+            """,
+            isStreaming: false
+        )
+        XCTAssertNil(AgentOptionPromptExtractor.extract(from: plainSummary))
+    }
 }

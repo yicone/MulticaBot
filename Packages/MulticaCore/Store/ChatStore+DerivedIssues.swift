@@ -7,7 +7,9 @@ public extension ChatStore {
     /// - `threadId` is a conversational chat (Lead hub or Agent chat, not an Issue thread),
     /// - `message` is a completed `.agentText` containing explicit options or a confirmation question, AND
     /// - either the user clicked an option on this card (shown as a compact answered receipt),
-    ///   or no later `.userPrompt` has been sent yet (so old history never keeps stale clickable buttons).
+    ///   or `message` is still the latest conversational message in `threadId` (no later `.userPrompt`
+    ///   and no later non-empty `.agentText`, ignoring non-conversational run pills so restarting the app
+    ///   and reloading history from REST deterministically restores unclicked option cards).
     func agentOptionPrompt(
         for message: ChatMessageItem,
         in threadId: String
@@ -23,11 +25,17 @@ public extension ChatStore {
         guard let idx = threadMessages.firstIndex(where: { $0.id == message.id }) else {
             return prompt
         }
-        let hasLaterUserReply = threadMessages[(idx + 1)...].contains { item in
-            if case .userPrompt = item.content { return true }
-            return false
+        let hasLaterConversationMessage = threadMessages[(idx + 1)...].contains { item in
+            switch item.content {
+            case .userPrompt:
+                return true
+            case .agentText(let markdown, _):
+                return !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .liveRunStatus, .reviewGate, .blockerQuestion:
+                return false
+            }
         }
-        return hasLaterUserReply ? nil : prompt
+        return hasLaterConversationMessage ? nil : prompt
     }
 
     func selectedOptionChoice(for messageId: UUID) -> AgentOptionChoice? {
@@ -35,18 +43,24 @@ public extension ChatStore {
     }
 
     /// Returns `true` when the latest completed Agent reply in `threadId` currently displays
-    /// an active (unanswered) `AgentOptionPromptCard`, so generic composer quick-action pills
-    /// can hide to prevent two competing option bars from appearing simultaneously.
+    /// an active (unanswered) `AgentOptionPromptCard`.
     func hasActiveAgentOptionPrompt(in threadId: String) -> Bool {
         guard !isIssueThread(threadId) else { return false }
         let threadMessages = messages(for: threadId)
         for item in threadMessages.reversed() {
-            if case .userPrompt = item.content {
+            switch item.content {
+            case .userPrompt:
                 return false
-            }
-            if case .agentText(_, false) = item.content {
+            case .agentText(let markdown, false):
+                guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    continue
+                }
                 guard selectedOptionChoiceByMessageId[item.id] == nil else { return false }
                 return agentOptionPrompt(for: item, in: threadId) != nil
+            case .agentText(_, true):
+                return false
+            case .liveRunStatus, .reviewGate, .blockerQuestion:
+                continue
             }
         }
         return false
