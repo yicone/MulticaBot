@@ -1,7 +1,127 @@
 import SwiftUI
 import MulticaCore
+#if os(macOS)
+import AppKit
+typealias PlatformAvatarImage = NSImage
+#elseif os(iOS)
+import UIKit
+typealias PlatformAvatarImage = UIImage
+#endif
 
-/// Circular avatar supporting remote image URL, emoji, or SF Symbol with an optional presence dot.
+// MARK: - In-Memory Avatar Image Cache
+
+@MainActor
+final class AgentAvatarImageCache {
+    static let shared = AgentAvatarImageCache()
+
+    private let cache: NSCache<NSString, PlatformAvatarImage> = {
+        let store = NSCache<NSString, PlatformAvatarImage>()
+        store.countLimit = 200
+        store.totalCostLimit = 32 * 1024 * 1024
+        return store
+    }()
+
+    private var inFlight: [String: Task<PlatformAvatarImage?, Never>] = [:]
+    private let session: URLSession
+
+    init(session: URLSession = .shared) {
+        self.session = session
+    }
+
+    func cachedImage(for key: String) -> PlatformAvatarImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func loadImage(from rawURL: String) async -> PlatformAvatarImage? {
+        if let cached = cachedImage(for: rawURL) {
+            return cached
+        }
+
+        if let dataImage = decodeDataURIImage(rawURL) {
+            cache.setObject(dataImage, forKey: rawURL as NSString)
+            return dataImage
+        }
+
+        guard let url = URL(string: rawURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+
+        if let existingTask = inFlight[rawURL] {
+            return await existingTask.value
+        }
+
+        let sessionRef = session
+        let task = Task<PlatformAvatarImage?, Never> {
+            var request = URLRequest(url: url)
+            request.cachePolicy = .returnCacheDataElseLoad
+            request.timeoutInterval = 15
+            do {
+                let (data, response) = try await sessionRef.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    return nil
+                }
+                return PlatformAvatarImage(data: data)
+            } catch {
+                return nil
+            }
+        }
+        inFlight[rawURL] = task
+
+        let image = await task.value
+        inFlight.removeValue(forKey: rawURL)
+        if let image {
+            cache.setObject(image, forKey: rawURL as NSString)
+        }
+        return image
+    }
+
+    private func decodeDataURIImage(_ raw: String) -> PlatformAvatarImage? {
+        let lower = raw.lowercased()
+        guard lower.hasPrefix("data:image/"),
+              let range = raw.range(of: ";base64,", options: [.caseInsensitive]) else {
+            return nil
+        }
+        let base64String = String(raw[range.upperBound...])
+        guard let data = Data(base64Encoded: base64String, options: .ignoreUnknownCharacters) else {
+            return nil
+        }
+        return PlatformAvatarImage(data: data)
+    }
+}
+
+// MARK: - Hover Card Environment Context
+
+struct AgentHoverCardContext {
+    let runtimeName: @MainActor (AgentContact) -> String?
+    let runtimeStatus: @MainActor (AgentContact) -> RuntimeStatus?
+    let directThreadId: @MainActor (AgentContact) -> String?
+    let openAgentChat: @MainActor (AgentContact) -> Void
+
+    static let empty = AgentHoverCardContext(
+        runtimeName: { _ in nil },
+        runtimeStatus: { _ in nil },
+        directThreadId: { _ in nil },
+        openAgentChat: { _ in }
+    )
+}
+
+private struct AgentHoverCardContextKey: EnvironmentKey {
+    static let defaultValue: AgentHoverCardContext = .empty
+}
+
+extension EnvironmentValues {
+    var agentHoverCardContext: AgentHoverCardContext {
+        get { self[AgentHoverCardContextKey.self] }
+        set { self[AgentHoverCardContextKey.self] = newValue }
+    }
+}
+
+// MARK: - AgentAvatarView
+
+/// Circular avatar supporting remote image URL (with in-memory cache + data URI support),
+/// emoji, or SF Symbol fallback, with an optional presence dot and macOS hover profile card.
 struct AgentAvatarView: View {
     let symbol: String
     var status: AgentStatus?
@@ -9,10 +129,81 @@ struct AgentAvatarView: View {
     var tint: Color = .accentColor
     var avatarUrl: String? = nil
     var avatarEmoji: String? = nil
+    var agent: AgentContact? = nil
+    var enableHoverCard: Bool = false
 
     @Environment(\.isOnEmphasizedSelection) private var isOnEmphasizedSelection
+    @State private var loadedImage: PlatformAvatarImage?
+    @State private var loadedKey: String?
+
+    init(
+        symbol: String,
+        status: AgentStatus? = nil,
+        size: CGFloat = 28,
+        tint: Color = .accentColor,
+        avatarUrl: String? = nil,
+        avatarEmoji: String? = nil,
+        agent: AgentContact? = nil,
+        enableHoverCard: Bool = false
+    ) {
+        self.symbol = symbol
+        self.status = status
+        self.size = size
+        self.tint = tint
+        self.avatarUrl = avatarUrl
+        self.avatarEmoji = avatarEmoji
+        self.agent = agent
+        self.enableHoverCard = enableHoverCard
+    }
+
+    init(
+        agent: AgentContact?,
+        fallbackSymbol: String = "sparkles",
+        showStatus: Bool = true,
+        size: CGFloat = 28,
+        tint: Color = .accentColor,
+        enableHoverCard: Bool = true
+    ) {
+        self.symbol = agent?.avatarSymbol ?? fallbackSymbol
+        self.status = showStatus ? agent?.status : nil
+        self.size = size
+        self.tint = tint
+        self.avatarUrl = agent?.avatarUrl
+        self.avatarEmoji = agent?.avatarEmoji
+        self.agent = agent
+        self.enableHoverCard = enableHoverCard && agent != nil
+    }
+
+    private var effectiveImage: PlatformAvatarImage? {
+        guard let avatarUrl, !avatarUrl.isEmpty else { return nil }
+        if loadedKey == avatarUrl, let loadedImage {
+            return loadedImage
+        }
+        return AgentAvatarImageCache.shared.cachedImage(for: avatarUrl)
+    }
 
     var body: some View {
+        avatarBadge
+            .task(id: avatarUrl) {
+                guard let avatarUrl, !avatarUrl.isEmpty else {
+                    loadedImage = nil
+                    loadedKey = nil
+                    return
+                }
+                if let cached = AgentAvatarImageCache.shared.cachedImage(for: avatarUrl) {
+                    loadedImage = cached
+                    loadedKey = avatarUrl
+                    return
+                }
+                let fetched = await AgentAvatarImageCache.shared.loadImage(from: avatarUrl)
+                guard !Task.isCancelled else { return }
+                loadedImage = fetched
+                loadedKey = avatarUrl
+            }
+            .modifier(AgentHoverPopoverAttachment(agent: enableHoverCard ? agent : nil))
+    }
+
+    private var avatarBadge: some View {
         avatarContent
             .frame(width: size, height: size)
             .background(
@@ -23,7 +214,7 @@ struct AgentAvatarView: View {
                 if let status {
                     Circle()
                         .fill(isOnEmphasizedSelection ? Color.white : status.tint)
-                        .frame(width: size * 0.3, height: size * 0.3)
+                        .frame(width: max(6, size * 0.3), height: max(6, size * 0.3))
                         .overlay {
                             if !isOnEmphasizedSelection {
                                 Circle().stroke(.background, lineWidth: 1.5)
@@ -36,29 +227,30 @@ struct AgentAvatarView: View {
 
     @ViewBuilder
     private var avatarContent: some View {
-        if let avatarUrl,
-           let url = URL(string: avatarUrl) {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image):
-                    image
-                        .resizable()
-                        .scaledToFill()
-                        .clipShape(Circle())
-                default:
-                    fallbackGlyph
-                }
-            }
+        if let image = effectiveImage {
+            platformSwiftUIImage(image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: size, height: size)
+                .clipShape(Circle())
         } else {
             fallbackGlyph
         }
+    }
+
+    private func platformSwiftUIImage(_ image: PlatformAvatarImage) -> Image {
+        #if os(macOS)
+        Image(nsImage: image)
+        #else
+        Image(uiImage: image)
+        #endif
     }
 
     @ViewBuilder
     private var fallbackGlyph: some View {
         if let avatarEmoji, !avatarEmoji.isEmpty {
             Text(avatarEmoji)
-                .font(.system(size: size * 0.52))
+                .font(.system(size: size * 0.56))
                 .minimumScaleFactor(0.5)
         } else {
             Image(systemName: symbol)
@@ -67,6 +259,409 @@ struct AgentAvatarView: View {
         }
     }
 }
+
+// MARK: - macOS Hover Profile Popover
+
+private struct AgentHoverPopoverAttachment: ViewModifier {
+    let agent: AgentContact?
+
+    #if os(macOS)
+    @State private var isPresented = false
+    @State private var isHoveringTrigger = false
+    @State private var isHoveringPopover = false
+    @State private var openTask: Task<Void, Never>?
+    @State private var closeTask: Task<Void, Never>?
+    #endif
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        if let agent {
+            content
+                .contentShape(Circle())
+                .onHover { hovering in
+                    handleTriggerHover(hovering)
+                }
+                .popover(isPresented: $isPresented, arrowEdge: .trailing) {
+                    AgentHoverCardView(agent: agent) {
+                        dismissImmediately()
+                    }
+                    .onHover { hovering in
+                        handlePopoverHover(hovering)
+                    }
+                }
+                .onDisappear {
+                    cancelTasks()
+                }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+
+    #if os(macOS)
+    private func handleTriggerHover(_ hovering: Bool) {
+        isHoveringTrigger = hovering
+        if hovering {
+            closeTask?.cancel()
+            closeTask = nil
+            guard !isPresented else { return }
+            openTask?.cancel()
+            openTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, isHoveringTrigger else { return }
+                isPresented = true
+            }
+        } else {
+            openTask?.cancel()
+            openTask = nil
+            scheduleClose(delayMilliseconds: 240)
+        }
+    }
+
+    private func handlePopoverHover(_ hovering: Bool) {
+        isHoveringPopover = hovering
+        if hovering {
+            closeTask?.cancel()
+            closeTask = nil
+        } else {
+            scheduleClose(delayMilliseconds: 180)
+        }
+    }
+
+    private func scheduleClose(delayMilliseconds: Int) {
+        closeTask?.cancel()
+        closeTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+            guard !Task.isCancelled, !isHoveringTrigger, !isHoveringPopover else { return }
+            isPresented = false
+        }
+    }
+
+    private func dismissImmediately() {
+        cancelTasks()
+        isHoveringTrigger = false
+        isHoveringPopover = false
+        isPresented = false
+    }
+
+    private func cancelTasks() {
+        openTask?.cancel()
+        openTask = nil
+        closeTask?.cancel()
+        closeTask = nil
+    }
+    #endif
+}
+
+#if os(macOS)
+private struct AgentHoverCardView: View {
+    let agent: AgentContact
+    let onDismiss: () -> Void
+
+    @Environment(\.agentHoverCardContext) private var context
+    @Environment(\.multicaOpenAction) private var openInMultica
+
+    private var resolvedDescription: String? {
+        if let desc = agent.descriptionText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !desc.isEmpty {
+            return desc
+        }
+        let role = agent.role.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !role.isEmpty && role.lowercased() != "agent" {
+            return role
+        }
+        return nil
+    }
+
+    private var resolvedRuntimeLabel: String? {
+        if let name = context.runtimeName(agent)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        if agent.runtimeMode?.lowercased() == "cloud" {
+            return "Multica Cloud"
+        }
+        return nil
+    }
+
+    private var resolvedRuntimeStatus: RuntimeStatus? {
+        if let status = context.runtimeStatus(agent) {
+            return status
+        }
+        if agent.runtimeMode?.lowercased() == "cloud" {
+            return .online
+        }
+        switch agent.runtimeAvailability?.lowercased() {
+        case "online": return .online
+        case "unstable": return .unstable
+        case "offline": return .offline
+        default: return nil
+        }
+    }
+
+    private var resolvedModel: String? {
+        let trimmed = agent.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "Multica Agent" else { return nil }
+        return trimmed
+    }
+
+    private var resolvedThinkingLevel: String? {
+        guard let trimmed = agent.thinkingLevel?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private var resolvedOwnerName: String? {
+        guard let trimmed = agent.ownerName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private var hasMetadataRows: Bool {
+        resolvedRuntimeLabel != nil
+            || resolvedModel != nil
+            || resolvedThinkingLevel != nil
+            || !agent.skills.isEmpty
+            || resolvedOwnerName != nil
+    }
+
+    private var canOpenChat: Bool {
+        context.directThreadId(agent) != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            headerSection
+
+            if let description = resolvedDescription {
+                Text(description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if hasMetadataRows {
+                VStack(alignment: .leading, spacing: 7) {
+                    if let runtimeLabel = resolvedRuntimeLabel {
+                        metadataRow(label: "Runtime") {
+                            HStack(spacing: 5) {
+                                if let runtimeStatus = resolvedRuntimeStatus {
+                                    Image(systemName: runtimeStatus == .offline ? "wifi.slash" : "wifi")
+                                        .font(.caption2)
+                                        .foregroundStyle(runtimeStatus.tint)
+                                }
+                                Text(runtimeLabel)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+
+                    if resolvedModel != nil || resolvedThinkingLevel != nil {
+                        metadataRow(label: "Model") {
+                            HStack(spacing: 5) {
+                                if let model = resolvedModel {
+                                    Text(model)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .lineLimit(1)
+                                }
+                                if let effort = resolvedThinkingLevel {
+                                    Text(effort)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.primary.opacity(0.08), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+
+                    if !agent.skills.isEmpty {
+                        metadataRow(label: "Skills", alignment: .top) {
+                            let visible = Array(agent.skills.prefix(4))
+                            let overflow = max(0, agent.skills.count - visible.count)
+                            SkillTagWrapLayout(spacing: 4) {
+                                ForEach(visible, id: \.self) { skill in
+                                    Text(skill)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.primary.opacity(0.08), in: Capsule())
+                                }
+                                if overflow > 0 {
+                                    Text("+\(overflow)")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.primary.opacity(0.08), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+
+                    if let ownerName = resolvedOwnerName {
+                        metadataRow(label: "Owner") {
+                            Text(ownerName)
+                                .font(.caption)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                if canOpenChat {
+                    Button {
+                        context.openAgentChat(agent)
+                        onDismiss()
+                    } label: {
+                        Label("打开会话", systemImage: "bubble.left.and.bubble.right")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                Button {
+                    if let threadId = context.directThreadId(agent) {
+                        openInMultica(.chatSession(sessionId: ChatThread.extractResourceId(from: threadId)))
+                    } else {
+                        openInMultica(.agent(agentId: agent.id))
+                    }
+                    onDismiss()
+                } label: {
+                    Label(
+                        openInMultica.isDesktopAppInstalled ? "在 Multica 中查看" : "在网页中查看",
+                        systemImage: "arrow.up.forward.app"
+                    )
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(14)
+        .frame(width: 292, alignment: .leading)
+    }
+
+    private var headerSection: some View {
+        HStack(alignment: .center, spacing: 10) {
+            AgentAvatarView(
+                agent: agent,
+                showStatus: false,
+                size: 42,
+                enableHoverCard: false
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(agent.name)
+                        .font(.headline)
+                        .lineLimit(1)
+
+                    if agent.visibility?.lowercased() == "private" {
+                        Label("私有", systemImage: "lock.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                    }
+                }
+
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(agent.status.tint)
+                        .frame(width: 7, height: 7)
+                    Text(agent.status.localizedLabel)
+                        .font(.caption)
+                        .fontWeight(.medium)
+                        .foregroundStyle(agent.status.tint)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func metadataRow<Content: View>(
+        label: String,
+        alignment: VerticalAlignment = .center,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(alignment: alignment, spacing: 8) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 52, alignment: .leading)
+
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// Native SwiftUI `Layout` that wraps skill pill badges onto multiple lines cleanly.
+private struct SkillTagWrapLayout: Layout {
+    var spacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentY += lineHeight + spacing
+                currentX = 0
+                lineHeight = 0
+            }
+            maxLineWidth = max(maxLineWidth, currentX + size.width)
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+
+        return CGSize(width: maxLineWidth, height: currentY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentY += lineHeight + spacing
+                currentX = bounds.minX
+                lineHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height)
+            )
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
+#endif
 
 extension EnvironmentValues {
     /// True inside a focused, accent-filled selected row on macOS, where tinted glyphs
@@ -84,7 +679,7 @@ extension EnvironmentValues {
     HStack(spacing: 16) {
         ForEach(MockMulticaService.sampleAgents) { agent in
             VStack(spacing: 6) {
-                AgentAvatarView(symbol: agent.avatarSymbol, status: agent.status, size: 40)
+                AgentAvatarView(agent: agent, size: 40)
                 Text(agent.name)
                     .font(.caption2)
             }

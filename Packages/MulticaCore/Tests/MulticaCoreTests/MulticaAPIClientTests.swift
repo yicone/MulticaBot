@@ -1019,4 +1019,118 @@ final class MulticaAPIClientTests: XCTestCase {
         XCTAssertEqual(agentComment?.senderAgentId, agentId)
         XCTAssertEqual(agentComment?.senderName, "全栈开发运维")
     }
+
+    func testFetchAgentsResolvesRelativeAvatarsEmojiMarkersAndProfileMetadata() async throws {
+        let profile = ServerProfile.cloud(
+            name: "Cloud",
+            baseURL: URL(string: "https://api.multica.ai")!,
+            workspaceId: "ws-meta",
+            workspaceSlug: "team"
+        )
+        let auth = AuthManager.inMemory(
+            profiles: [profile],
+            tokens: [profile.keychainAccountKey: "mul_meta_token"]
+        )
+
+        let transport = MockHTTPTransport { request in
+            let url = request.url!
+            let json: String
+            switch url.path {
+            case "/api/agents":
+                json = """
+                [
+                  {
+                    "id": "agent-relative",
+                    "name": "Mika",
+                    "description": "Coordinates tasks and code reviews.",
+                    "model": "claude-sonnet-4",
+                    "thinking_level": "high",
+                    "runtime_id": "rt-1",
+                    "runtime_mode": "cloud",
+                    "runtime_availability": "online",
+                    "status": "idle",
+                    "visibility": "workspace",
+                    "avatar_url": "/api/avatars/sig123/workspaces/ws-meta/mika.png",
+                    "owner_id": "user-42",
+                    "skills": [
+                      { "id": "s1", "name": "swift", "description": "", "enabled": true },
+                      { "id": "s2", "name": "disabled-skill", "description": "", "enabled": false },
+                      { "id": "s3", "name": "review", "description": "" }
+                    ]
+                  },
+                  {
+                    "id": "agent-emoji",
+                    "name": "Fox Bot",
+                    "model": "gpt-5-codex",
+                    "runtime_id": "rt-2",
+                    "status": "working",
+                    "avatar_url": "emoji:🦊",
+                    "skills": ["postgres", "migrations"]
+                  },
+                  {
+                    "id": "agent-image-url",
+                    "name": "Image Bot",
+                    "status": "idle",
+                    "image_url": "//static.multica.ai/avatars/bot.webp"
+                  },
+                  {
+                    "id": "agent-data-uri",
+                    "name": "Inline Bot",
+                    "status": "idle",
+                    "avatar": "data:image/png;base64,iVBORw0KGgo="
+                  }
+                ]
+                """
+            case "/api/workspaces/ws-meta/members":
+                json = """
+                [
+                  {
+                    "id": "mem-1",
+                    "user_id": "user-42",
+                    "name": "Alex Chen"
+                  }
+                ]
+                """
+            default:
+                json = "[]"
+            }
+            return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+        }
+
+        let client = MulticaAPIClient(authManager: auth, transport: transport)
+        let agents = try await client.fetchAgents()
+        XCTAssertEqual(agents.count, 4)
+
+        let mika = try XCTUnwrap(agents.first { $0.id == "agent-relative" })
+        XCTAssertEqual(mika.avatarUrl, "https://api.multica.ai/api/avatars/sig123/workspaces/ws-meta/mika.png")
+        XCTAssertNil(mika.avatarEmoji)
+        XCTAssertEqual(mika.descriptionText, "Coordinates tasks and code reviews.")
+        XCTAssertEqual(mika.thinkingLevel, "high")
+        XCTAssertEqual(mika.runtimeMode, "cloud")
+        XCTAssertEqual(mika.runtimeAvailability, "online")
+        XCTAssertEqual(mika.visibility, "workspace")
+        XCTAssertEqual(mika.skills, ["swift", "review"])
+        XCTAssertEqual(mika.ownerId, "user-42")
+        XCTAssertEqual(mika.ownerName, "Alex Chen")
+
+        let fox = try XCTUnwrap(agents.first { $0.id == "agent-emoji" })
+        XCTAssertNil(fox.avatarUrl)
+        XCTAssertEqual(fox.avatarEmoji, "🦊")
+        XCTAssertEqual(fox.skills, ["postgres", "migrations"])
+
+        let imgBot = try XCTUnwrap(agents.first { $0.id == "agent-image-url" })
+        XCTAssertEqual(imgBot.avatarUrl, "https://static.multica.ai/avatars/bot.webp")
+
+        let inlineBot = try XCTUnwrap(agents.first { $0.id == "agent-data-uri" })
+        XCTAssertEqual(inlineBot.avatarUrl, "data:image/png;base64,iVBORw0KGgo=")
+    }
+
+    func testResolveAvatarAvoidsDoublingAPIPathPrefixOnSelfHostedBaseURL() {
+        let resolved = AgentContact.resolveAvatar(
+            urlCandidates: ["/api/avatars/sig/key.png"],
+            baseURL: URL(string: "https://self.example.com/api")!
+        )
+        XCTAssertEqual(resolved.avatarUrl, "https://self.example.com/api/avatars/sig/key.png")
+        XCTAssertNil(resolved.avatarEmoji)
+    }
 }

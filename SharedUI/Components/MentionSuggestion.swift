@@ -22,14 +22,27 @@ public struct MentionSuggestion: Identifiable, Hashable, Sendable {
     public let title: String
     public let subtitle: String
     public let symbol: String
+    public let avatarUrl: String?
+    public let avatarEmoji: String?
 
-    public init(id: String, kind: Kind, handle: String, title: String, subtitle: String, symbol: String) {
+    public init(
+        id: String,
+        kind: Kind,
+        handle: String,
+        title: String,
+        subtitle: String,
+        symbol: String,
+        avatarUrl: String? = nil,
+        avatarEmoji: String? = nil
+    ) {
         self.id = id
         self.kind = kind
         self.handle = handle
         self.title = title
         self.subtitle = subtitle
         self.symbol = symbol
+        self.avatarUrl = avatarUrl
+        self.avatarEmoji = avatarEmoji
     }
 
     /// Uses the same space-stripped handle as `ChatStore.requestChanges`.
@@ -40,7 +53,9 @@ public struct MentionSuggestion: Identifiable, Hashable, Sendable {
             handle: agent.name.replacingOccurrences(of: " ", with: ""),
             title: agent.name,
             subtitle: "\(agent.role) · \(agent.status.localizedLabel)",
-            symbol: agent.avatarSymbol
+            symbol: agent.avatarSymbol,
+            avatarUrl: agent.avatarUrl,
+            avatarEmoji: agent.avatarEmoji
         )
     }
 
@@ -141,7 +156,9 @@ private struct MentionSuggestionRow: View {
                 AgentAvatarView(
                     symbol: suggestion.symbol,
                     size: 24,
-                    tint: suggestion.kind == .agent ? .accentColor : .purple
+                    tint: suggestion.kind == .agent ? .accentColor : .purple,
+                    avatarUrl: suggestion.avatarUrl,
+                    avatarEmoji: suggestion.avatarEmoji
                 )
 
                 VStack(alignment: .leading, spacing: 0) {

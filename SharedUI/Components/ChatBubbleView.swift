@@ -13,19 +13,22 @@ public struct ChatBubbleView: View {
     public let avatarSymbol: String
     public let avatarUrl: String?
     public let avatarEmoji: String?
+    public let agent: AgentContact?
 
     public init(
         role: Role,
         createdAt: Date = Date(),
         avatarSymbol: String = "sparkles",
         avatarUrl: String? = nil,
-        avatarEmoji: String? = nil
+        avatarEmoji: String? = nil,
+        agent: AgentContact? = nil
     ) {
         self.role = role
         self.createdAt = createdAt
         self.avatarSymbol = avatarSymbol
-        self.avatarUrl = avatarUrl
-        self.avatarEmoji = avatarEmoji
+        self.avatarUrl = avatarUrl ?? agent?.avatarUrl
+        self.avatarEmoji = avatarEmoji ?? agent?.avatarEmoji
+        self.agent = agent
     }
 
     public var body: some View {
@@ -47,7 +50,8 @@ public struct ChatBubbleView: View {
                 createdAt: createdAt,
                 avatarSymbol: avatarSymbol,
                 avatarUrl: avatarUrl,
-                avatarEmoji: avatarEmoji
+                avatarEmoji: avatarEmoji,
+                agent: agent
             )
         }
     }
@@ -102,6 +106,7 @@ private struct AgentReplyBubble: View {
     let avatarSymbol: String
     let avatarUrl: String?
     let avatarEmoji: String?
+    let agent: AgentContact?
 
     @State private var isVisibleInViewport = true
     @Environment(\.scenePhase) private var scenePhase
@@ -122,7 +127,9 @@ private struct AgentReplyBubble: View {
                 symbol: avatarSymbol,
                 size: 26,
                 avatarUrl: avatarUrl,
-                avatarEmoji: avatarEmoji
+                avatarEmoji: avatarEmoji,
+                agent: agent,
+                enableHoverCard: agent != nil
             )
 
             VStack(alignment: .leading, spacing: 4) {

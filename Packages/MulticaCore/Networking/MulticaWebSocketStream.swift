@@ -135,7 +135,8 @@ public enum MulticaWebSocketEventDecoder: Sendable {
     /// into one or more `MulticaSSEEvent` items for store consumption.
     public static func decodeEvents(
         from text: String,
-        taskContext: [String: TaskStreamContext] = [:]
+        taskContext: [String: TaskStreamContext] = [:],
+        baseURL: URL? = nil
     ) -> [MulticaSSEEvent] {
         let rawData = Data(text.utf8)
         guard let envelope = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
@@ -257,7 +258,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             if let agentObj = payload["agent"] ?? (payload["id"] != nil ? payload : nil),
                let agentData = try? JSONSerialization.data(withJSONObject: agentObj),
                let dto = try? MulticaJSONCoding.makeDecoder().decode(WireAgentDTO.self, from: agentData) {
-                return [.agentUpserted(dto.toDomain())]
+                return [.agentUpserted(dto.toDomain(baseURL: baseURL))]
             }
             return [.syncRefreshRequested(reason: eventType)]
 
@@ -988,7 +989,8 @@ public final class MulticaWebSocketStream: SSEEventStreaming, Sendable {
                                 }
                                 let decoded = MulticaWebSocketEventDecoder.decodeEvents(
                                     from: text,
-                                    taskContext: taskContextById
+                                    taskContext: taskContextById,
+                                    baseURL: profile.baseURL
                                 )
                                 for event in decoded {
                                     continuation.yield(event)

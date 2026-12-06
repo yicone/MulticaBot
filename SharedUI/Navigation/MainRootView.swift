@@ -17,6 +17,7 @@ public struct MainRootView: View {
     private let onProfilesChanged: (() -> Void)?
 
     @State private var router = MainShellRouter()
+    @State private var appLauncher = MulticaAppLauncher()
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -47,6 +48,9 @@ public struct MainRootView: View {
 
     public var body: some View {
         shell
+            .environment(\.agentHoverCardContext, hoverCardContext)
+            .environment(\.multicaOpenAction, openInMulticaAction)
+            .multicaAppLaunchAlerts(launcher: appLauncher)
             .task {
                 // When coordinator is managed by `MulticaBotApp`, `coordinator.bootstrap()` handles initial load.
                 if coordinator == nil {
@@ -76,6 +80,45 @@ public struct MainRootView: View {
     private func consumeDeepLink() {
         guard !chatStore.threads.isEmpty, let link = ShellDeepLinkCenter.shared.take() else { return }
         router.open(link, chatStore: chatStore)
+    }
+
+    private var openInMulticaAction: MulticaOpenAction {
+        let profile = workspace.activeProfile
+        return MulticaOpenAction(
+            isDesktopAppInstalled: appLauncher.isDesktopAppInstalled
+        ) { target, preferWeb in
+            appLauncher.open(target, profile: profile, preferWeb: preferWeb)
+        }
+    }
+
+    private var hoverCardContext: AgentHoverCardContext {
+        AgentHoverCardContext(
+            runtimeName: { agent in
+                guard !agent.runtimeId.isEmpty else { return nil }
+                return runtimeStore.runtimes.first { $0.id == agent.runtimeId }?.hostname
+            },
+            runtimeStatus: { agent in
+                guard !agent.runtimeId.isEmpty else { return nil }
+                return runtimeStore.runtimes.first { $0.id == agent.runtimeId }?.status
+            },
+            directThreadId: { agent in
+                chatStore.threads.first { thread in
+                    thread.kind == .directChat && thread.primaryAgent?.id == agent.id
+                }?.id ?? chatStore.threads.first { thread in
+                    thread.participants.contains { $0.id == agent.id }
+                }?.id
+            },
+            openAgentChat: { agent in
+                let targetId = chatStore.threads.first { thread in
+                    thread.kind == .directChat && thread.primaryAgent?.id == agent.id
+                }?.id ?? chatStore.threads.first { thread in
+                    thread.participants.contains { $0.id == agent.id }
+                }?.id
+                if let targetId {
+                    router.openThread(targetId, in: chatStore)
+                }
+            }
+        )
     }
 
     @ViewBuilder

@@ -101,9 +101,24 @@ public struct WorkspaceSwitcherModel {
 /// with Issues prioritized above Direct Chats, and fixed bottom local daemon/runtime footer.
 struct SidebarView: View {
     let chatStore: ChatStore
+    let agentStore: AgentStore
     let runtimeStore: RuntimeStore
     let workspace: WorkspaceSwitcherModel
     let localRuntimeId: String?
+
+    init(
+        chatStore: ChatStore,
+        agentStore: AgentStore = AgentStore(),
+        runtimeStore: RuntimeStore,
+        workspace: WorkspaceSwitcherModel,
+        localRuntimeId: String?
+    ) {
+        self.chatStore = chatStore
+        self.agentStore = agentStore
+        self.runtimeStore = runtimeStore
+        self.workspace = workspace
+        self.localRuntimeId = localRuntimeId
+    }
 
     @State private var filter: SidebarThreadFilter = .all
     @State private var searchText: String = ""
@@ -275,7 +290,7 @@ struct SidebarView: View {
     }
 
     private func row(for thread: ChatThread, isPinned: Bool = false) -> ThreadRowView {
-        ThreadRowView(thread: thread, chatStore: chatStore, isPinned: isPinned)
+        ThreadRowView(thread: thread, chatStore: chatStore, agentStore: agentStore, isPinned: isPinned)
     }
 }
 
@@ -507,31 +522,57 @@ struct SidebarEmptyFilterState: View {
 
 struct ThreadRowView: View {
     let thread: ChatThread
+    let resolvedPrimaryAgent: AgentContact?
     let preview: String
     let hasPendingReview: Bool
     let hasOpenBlocker: Bool
     var isPinned: Bool = false
 
-    init(thread: ChatThread, chatStore: ChatStore, isPinned: Bool = false) {
+    @Environment(\.multicaOpenAction) private var openInMultica
+
+    init(
+        thread: ChatThread,
+        chatStore: ChatStore,
+        agentStore: AgentStore? = nil,
+        isPinned: Bool = false
+    ) {
         self.thread = thread
+        if let primary = thread.primaryAgent {
+            self.resolvedPrimaryAgent = agentStore?.agent(withId: primary.id) ?? primary
+        } else {
+            self.resolvedPrimaryAgent = nil
+        }
         self.preview = chatStore.messages(for: thread.id).last?.previewText ?? thread.activeIssueId ?? ""
         self.hasPendingReview = chatStore.hasPendingReview(in: thread.id)
         self.hasOpenBlocker = chatStore.hasOpenBlocker(in: thread.id)
         self.isPinned = isPinned
     }
 
+    private var rowAvatar: some View {
+        let fallbackSymbol: String = thread.isGroup
+            ? "person.3.fill"
+            : (thread.kind == .issue ? "doc.text.magnifyingglass" : (resolvedPrimaryAgent?.avatarSymbol ?? "sparkles"))
+        let tint: Color = thread.isGroup ? .purple : (thread.kind == .issue ? .orange : .accentColor)
+
+        return AgentAvatarView(
+            symbol: thread.kind == .issue
+                ? ((resolvedPrimaryAgent?.avatarUrl != nil || resolvedPrimaryAgent?.avatarEmoji != nil)
+                    ? (resolvedPrimaryAgent?.avatarSymbol ?? fallbackSymbol)
+                    : fallbackSymbol)
+                : fallbackSymbol,
+            status: thread.isGroup ? nil : resolvedPrimaryAgent?.status,
+            size: 30,
+            tint: tint,
+            avatarUrl: thread.isGroup ? nil : resolvedPrimaryAgent?.avatarUrl,
+            avatarEmoji: thread.isGroup ? nil : resolvedPrimaryAgent?.avatarEmoji,
+            agent: thread.isGroup ? nil : resolvedPrimaryAgent,
+            enableHoverCard: !thread.isGroup && resolvedPrimaryAgent != nil
+        )
+    }
+
     var body: some View {
         HStack(spacing: 8) {
-            AgentAvatarView(
-                symbol: thread.isGroup
-                    ? "person.3.fill"
-                    : (thread.kind == .issue ? "doc.text.magnifyingglass" : (thread.primaryAgent?.avatarSymbol ?? "sparkles")),
-                status: thread.isGroup ? nil : thread.primaryAgent?.status,
-                size: 30,
-                tint: thread.isGroup ? .purple : (thread.kind == .issue ? .orange : .accentColor),
-                avatarUrl: (thread.isGroup || thread.kind == .issue) ? nil : thread.primaryAgent?.avatarUrl,
-                avatarEmoji: (thread.isGroup || thread.kind == .issue) ? nil : thread.primaryAgent?.avatarEmoji
-            )
+            rowAvatar
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
@@ -570,6 +611,19 @@ struct ThreadRowView: View {
             )
         }
         .padding(.vertical, 2)
+        .contextMenu {
+            let target = MulticaAppLinkBuilder.target(for: thread)
+            Button {
+                openInMultica(target)
+            } label: {
+                Label("在 Multica 应用中打开", systemImage: "arrow.up.forward.app")
+            }
+            Button {
+                openInMultica(target, preferWeb: true)
+            } label: {
+                Label("在浏览器中打开网页版", systemImage: "safari")
+            }
+        }
     }
 }
 

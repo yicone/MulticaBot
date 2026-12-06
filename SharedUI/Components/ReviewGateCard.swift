@@ -87,12 +87,24 @@ private struct ReviewGateHeader: View {
     let issueId: String
     let status: ReviewDecision
 
+    @Environment(\.multicaOpenAction) private var openInMultica
+
     var body: some View {
         HStack {
-            Label(issueId, systemImage: "checkmark.shield")
+            Button {
+                openInMultica(.issue(identifierOrId: issueId))
+            } label: {
+                HStack(spacing: 4) {
+                    Label(issueId, systemImage: "checkmark.shield")
+                    Image(systemName: "arrow.up.forward.app")
+                        .font(.caption2)
+                }
                 .font(.caption)
                 .fontWeight(.semibold)
                 .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("在 Multica 中打开 \(issueId)")
 
             Spacer()
 

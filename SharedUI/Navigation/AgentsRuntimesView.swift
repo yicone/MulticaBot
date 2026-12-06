@@ -35,14 +35,15 @@ private struct AgentRosterRow: View {
     let agent: AgentContact
     let runtimeName: String?
 
+    @Environment(\.multicaOpenAction) private var openInMultica
+
     var body: some View {
         HStack(spacing: 10) {
             AgentAvatarView(
-                symbol: agent.avatarSymbol,
-                status: agent.status,
+                agent: agent,
+                showStatus: true,
                 size: 34,
-                avatarUrl: agent.avatarUrl,
-                avatarEmoji: agent.avatarEmoji
+                enableHoverCard: true
             )
 
             VStack(alignment: .leading, spacing: 1) {
@@ -75,13 +76,37 @@ private struct AgentRosterRow: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(agent.status.tint.opacity(0.14), in: Capsule())
+
+            Button {
+                openInMultica(.agent(agentId: agent.id))
+            } label: {
+                Image(systemName: "arrow.up.forward.app")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .help("在 Multica 中打开此 Agent")
+            .accessibilityLabel("在 Multica 中打开 \(agent.name)")
         }
         .padding(.vertical, 2)
+        .contextMenu {
+            Button {
+                openInMultica(.agent(agentId: agent.id))
+            } label: {
+                Label("在 Multica 应用中打开", systemImage: "arrow.up.forward.app")
+            }
+            Button {
+                openInMultica(.agent(agentId: agent.id), preferWeb: true)
+            } label: {
+                Label("在浏览器中打开网页版", systemImage: "safari")
+            }
+        }
     }
 }
 
 private struct RuntimeCapacityRow: View {
     let runtime: RuntimeNode
+
+    @Environment(\.multicaOpenAction) private var openInMultica
 
     private var load: Double {
         guard runtime.maxConcurrency > 0 else { return 0 }
@@ -111,6 +136,16 @@ private struct RuntimeCapacityRow: View {
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
+
+                Button {
+                    openInMultica(.runtime(runtimeId: runtime.id))
+                } label: {
+                    Image(systemName: "arrow.up.forward.app")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("在 Multica 中打开此 Runtime")
+                .accessibilityLabel("在 Multica 中打开 \(runtime.hostname)")
             }
 
             ProgressView(value: load)
@@ -118,6 +153,18 @@ private struct RuntimeCapacityRow: View {
                 .accessibilityLabel("负载 \(runtime.loadSummary)")
         }
         .padding(.vertical, 2)
+        .contextMenu {
+            Button {
+                openInMultica(.runtime(runtimeId: runtime.id))
+            } label: {
+                Label("在 Multica 应用中打开", systemImage: "arrow.up.forward.app")
+            }
+            Button {
+                openInMultica(.runtime(runtimeId: runtime.id), preferWeb: true)
+            } label: {
+                Label("在浏览器中打开网页版", systemImage: "safari")
+            }
+        }
     }
 }
 

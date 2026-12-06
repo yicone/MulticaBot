@@ -399,6 +399,63 @@ enum WireStatusParser: Sendable {
 
 // MARK: - Wire DTOs (Real Multica Contract)
 
+struct WireAgentSkillDTO: Decodable, Sendable {
+    let name: String
+    let enabled: Bool?
+
+    init(from decoder: any Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let raw = try? single.decode(String.self) {
+            self.name = raw
+            self.enabled = true
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case enabled
+    }
+}
+
+struct WireAgentOwnerDTO: Decodable, Sendable {
+    let id: String?
+    let userId: String?
+    let name: String?
+    let displayName: String?
+}
+
+struct WireWorkspaceMemberDTO: Decodable, Sendable {
+    let id: String?
+    let userId: String?
+    let name: String?
+    let displayName: String?
+    let user: WireAgentOwnerDTO?
+
+    var resolvedUserId: String? {
+        for candidate in [userId, user?.id, user?.userId, id] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    var resolvedName: String? {
+        for candidate in [name, displayName, user?.name, user?.displayName] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+}
+
 struct WireAgentDTO: Decodable, Sendable {
     let id: String
     let name: String
@@ -406,17 +463,29 @@ struct WireAgentDTO: Decodable, Sendable {
     let runtimeProvider: String?
     let systemKey: String?
     let model: String?
+    let thinkingLevel: String?
     let description: String?
     let runtimeId: String?
+    let runtimeMode: String?
+    let runtimeAvailability: String?
     let status: String?
+    let visibility: String?
     let avatarSymbol: String?
     let avatarUrl: String?
+    let imageUrl: String?
     let avatar: String?
     let emoji: String?
     let icon: String?
+    let skills: [WireAgentSkillDTO]?
+    let ownerId: String?
+    let ownerName: String?
+    let owner: WireAgentOwnerDTO?
     let archivedAt: Date?
 
-    func toDomain() -> AgentContact {
+    func toDomain(
+        baseURL: URL? = nil,
+        ownerNamesByUserId: [String: String] = [:]
+    ) -> AgentContact {
         let resolvedRole = nonEmpty(role)
             ?? nonEmpty(runtimeProvider)
             ?? nonEmpty(systemKey)
@@ -424,13 +493,20 @@ struct WireAgentDTO: Decodable, Sendable {
         let resolvedModel = nonEmpty(model)
             ?? nonEmpty(runtimeProvider)
             ?? "Multica Agent"
-        let resolvedAvatarUrl = httpURLString(avatarUrl) ?? httpURLString(avatar) ?? httpURLString(icon)
-        let resolvedEmoji = nonEmpty(emoji)
-            ?? nonURLNonASCIIText(avatar)
-            ?? nonURLNonASCIIText(icon)
-        let explicitSymbol = nonEmpty(avatarSymbol)
-            ?? asciiSymbolCandidate(icon)
-            ?? asciiSymbolCandidate(avatar)
+        let avatarResolution = AgentContact.resolveAvatar(
+            urlCandidates: [avatarUrl, imageUrl, avatar, icon],
+            explicitEmoji: emoji,
+            explicitSymbol: avatarSymbol,
+            baseURL: baseURL
+        )
+        let resolvedSkills = (skills ?? [])
+            .filter { $0.enabled != false }
+            .compactMap { nonEmpty($0.name) }
+        let resolvedOwnerId = nonEmpty(ownerId) ?? nonEmpty(owner?.userId) ?? nonEmpty(owner?.id)
+        let resolvedOwnerName = nonEmpty(ownerName)
+            ?? nonEmpty(owner?.name)
+            ?? nonEmpty(owner?.displayName)
+            ?? resolvedOwnerId.flatMap { nonEmpty(ownerNamesByUserId[$0]) }
         return AgentContact(
             id: id,
             name: name,
@@ -438,42 +514,23 @@ struct WireAgentDTO: Decodable, Sendable {
             model: resolvedModel,
             runtimeId: runtimeId ?? "",
             status: WireStatusParser.agentStatus(from: status ?? "offline"),
-            avatarSymbol: explicitSymbol ?? Self.defaultSymbol(for: resolvedRole, model: resolvedModel),
-            avatarUrl: resolvedAvatarUrl,
-            avatarEmoji: resolvedEmoji
+            avatarSymbol: avatarResolution.explicitSymbol ?? Self.defaultSymbol(for: resolvedRole, model: resolvedModel),
+            avatarUrl: avatarResolution.avatarUrl,
+            avatarEmoji: avatarResolution.avatarEmoji,
+            descriptionText: nonEmpty(description),
+            thinkingLevel: nonEmpty(thinkingLevel),
+            runtimeMode: nonEmpty(runtimeMode),
+            runtimeAvailability: nonEmpty(runtimeAvailability),
+            skills: resolvedSkills,
+            ownerId: resolvedOwnerId,
+            ownerName: resolvedOwnerName,
+            visibility: nonEmpty(visibility)
         )
     }
 
     private func nonEmpty(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else { return nil }
-        return trimmed
-    }
-
-    private func httpURLString(_ value: String?) -> String? {
-        guard let trimmed = nonEmpty(value) else { return nil }
-        let lower = trimmed.lowercased()
-        guard lower.hasPrefix("https://") || lower.hasPrefix("http://") else { return nil }
-        return trimmed
-    }
-
-    private func nonURLNonASCIIText(_ value: String?) -> String? {
-        guard let trimmed = nonEmpty(value),
-              httpURLString(trimmed) == nil,
-              trimmed.unicodeScalars.contains(where: { !$0.isASCII }) else {
-            return nil
-        }
-        return trimmed
-    }
-
-    private func asciiSymbolCandidate(_ value: String?) -> String? {
-        guard let trimmed = nonEmpty(value),
-              httpURLString(trimmed) == nil,
-              trimmed.unicodeScalars.allSatisfy({ $0.isASCII }),
-              !trimmed.contains(" "),
-              !trimmed.contains("/") else {
-            return nil
-        }
         return trimmed
     }
 
@@ -1159,6 +1216,7 @@ private actor MulticaClientCache {
     private var issueStatusesByWorkspace: [String: [MulticaIssueStatus]] = [:]
     private var cachedAgents: [String: AgentContact] = [:]
     private var sessionAgentIds: [String: String] = [:]
+    private var memberNamesByWorkspace: [String: [String: String]] = [:]
 
     func statuses(for workspaceKey: String) -> [MulticaIssueStatus]? {
         issueStatusesByWorkspace[workspaceKey]
@@ -1166,6 +1224,14 @@ private actor MulticaClientCache {
 
     func setStatuses(_ statuses: [MulticaIssueStatus], for workspaceKey: String) {
         issueStatusesByWorkspace[workspaceKey] = statuses
+    }
+
+    func memberNames(for workspaceKey: String) -> [String: String]? {
+        memberNamesByWorkspace[workspaceKey]
+    }
+
+    func setMemberNames(_ names: [String: String], for workspaceKey: String) {
+        memberNamesByWorkspace[workspaceKey] = names
     }
 
     func agentsById() -> [String: AgentContact] {
@@ -1316,14 +1382,66 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
     // MARK: - Agents & Runtimes
 
     public func fetchAgents() async throws -> [AgentContact] {
-        let request = try await buildRequest(method: "GET", relativePath: "agents")
+        let profile = try await resolveActiveProfile()
+        let request = try makeJSONRequest(
+            profile: profile,
+            method: "GET",
+            relativePath: "agents",
+            extraQueryItems: [],
+            bodyData: nil,
+            includeWorkspaceHeaders: true
+        )
         let data = try await execute(request)
         let dtos: [WireAgentDTO] = try decodeCollection(from: data)
-        let allAgents = dtos.map { $0.toDomain() }
+
+        let needsOwnerLookup = dtos.contains { dto in
+            let hasOwnerId = nonEmpty(dto.ownerId) != nil || nonEmpty(dto.owner?.userId) != nil || nonEmpty(dto.owner?.id) != nil
+            let hasInlineName = nonEmpty(dto.ownerName) != nil || nonEmpty(dto.owner?.name) != nil || nonEmpty(dto.owner?.displayName) != nil
+            return hasOwnerId && !hasInlineName
+        }
+        let ownerNamesByUserId: [String: String]
+        if needsOwnerLookup {
+            ownerNamesByUserId = await fetchMemberNamesBestEffort(profile: profile)
+        } else {
+            ownerNamesByUserId = [:]
+        }
+
+        let allAgents = dtos.map {
+            $0.toDomain(baseURL: profile.baseURL, ownerNamesByUserId: ownerNamesByUserId)
+        }
         await cache.setAgents(allAgents)
         return dtos
             .filter { $0.archivedAt == nil }
-            .map { $0.toDomain() }
+            .map { $0.toDomain(baseURL: profile.baseURL, ownerNamesByUserId: ownerNamesByUserId) }
+    }
+
+    private func fetchMemberNamesBestEffort(profile: ServerProfile) async -> [String: String] {
+        let trimmedWorkspaceId = profile.workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWorkspaceId.isEmpty else { return [:] }
+        let cacheKey = "\(profile.baseURL.absoluteString)|\(trimmedWorkspaceId)"
+        if let cached = await cache.memberNames(for: cacheKey) {
+            return cached
+        }
+        guard let request = try? makeJSONRequest(
+            profile: profile,
+            method: "GET",
+            relativePath: "workspaces/\(trimmedWorkspaceId)/members",
+            extraQueryItems: [],
+            bodyData: nil,
+            includeWorkspaceHeaders: true
+        ),
+        let data = try? await execute(request),
+        let members: [WireWorkspaceMemberDTO] = try? decodeCollection(from: data) else {
+            return [:]
+        }
+        var names: [String: String] = [:]
+        for member in members {
+            if let userId = member.resolvedUserId, let name = member.resolvedName {
+                names[userId] = name
+            }
+        }
+        await cache.setMemberNames(names, for: cacheKey)
+        return names
     }
 
     public func fetchRuntimes() async throws -> [RuntimeNode] {

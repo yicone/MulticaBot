@@ -21,6 +21,7 @@ struct DesktopSplitShell: View {
         NavigationSplitView {
             SidebarView(
                 chatStore: chatStore,
+                agentStore: agentStore,
                 runtimeStore: runtimeStore,
                 workspace: workspace,
                 localRuntimeId: localRuntimeId

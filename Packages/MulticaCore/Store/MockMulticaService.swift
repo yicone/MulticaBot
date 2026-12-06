@@ -65,7 +65,14 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
             model: "claude-sonnet-4",
             runtimeId: "rt-cloud-us",
             status: .waitingReview,
-            avatarSymbol: "sparkles"
+            avatarSymbol: "sparkles",
+            avatarEmoji: "🧠",
+            descriptionText: "负责需求拆解、架构评审与多 Agent 协作调度。",
+            thinkingLevel: "high",
+            runtimeMode: "cloud",
+            skills: ["architecture", "code-review", "swift-6"],
+            ownerName: "Alex Chen",
+            visibility: "workspace"
         ),
         AgentContact(
             id: "agent-codex",
@@ -74,7 +81,14 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
             model: "gpt-5-codex",
             runtimeId: "rt-macbook-local",
             status: .running,
-            avatarSymbol: "terminal"
+            avatarSymbol: "terminal",
+            avatarEmoji: "🦊",
+            descriptionText: "专注后端迁移、自动化测试与 CI 故障排查。",
+            thinkingLevel: "medium",
+            runtimeMode: "local",
+            skills: ["postgres", "migrations", "testing", "ci"],
+            ownerName: "Alex Chen",
+            visibility: "workspace"
         ),
         AgentContact(
             id: "agent-cursor",
@@ -83,7 +97,12 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
             model: "cursor-fast",
             runtimeId: "rt-cloud-us",
             status: .idle,
-            avatarSymbol: "chevron.left.forwardslash.chevron.right"
+            avatarSymbol: "chevron.left.forwardslash.chevron.right",
+            descriptionText: "代码风格与安全隐患静态检查助手。",
+            runtimeMode: "cloud",
+            skills: ["security-review", "swiftui"],
+            ownerName: "Mika Team",
+            visibility: "workspace"
         ),
         AgentContact(
             id: "agent-ops",
@@ -92,7 +111,11 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
             model: "claude-haiku-4",
             runtimeId: "rt-edge-eu",
             status: .offline,
-            avatarSymbol: "shield.lefthalf.filled"
+            avatarSymbol: "shield.lefthalf.filled",
+            descriptionText: "生产环境巡检与值班告警值守。",
+            runtimeMode: "local",
+            skills: ["observability"],
+            visibility: "private"
         ),
     ]
 

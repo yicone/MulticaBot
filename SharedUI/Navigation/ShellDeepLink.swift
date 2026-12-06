@@ -1,6 +1,12 @@
 import Foundation
 import Observation
+import SwiftUI
 import MulticaCore
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 /// A place in the shell that something outside the main window asks to show: a notification
 /// tap, a Live Activity tap, the menu bar popover.
@@ -128,6 +134,186 @@ extension MainShellRouter {
             }
             #endif
             return true
+        }
+    }
+}
+
+// MARK: - Outbound Multica Desktop Deep Link Launcher
+
+/// Coordinates opening Issues, Direct Chats, Agents, and Runtimes in the locally installed
+/// native Multica Desktop app (`ai.multica.desktop` / `multica://`), falling back cleanly
+/// to a web URL prompt when Multica Desktop is not installed or fails to launch.
+@MainActor
+@Observable
+final class MulticaAppLauncher {
+    struct FallbackPrompt: Identifiable, Equatable {
+        let id = UUID()
+        let title: String
+        let message: String
+        let webURL: URL?
+    }
+
+    var fallbackPrompt: FallbackPrompt?
+
+    var isDesktopAppInstalled: Bool {
+        installedDesktopAppURL() != nil
+    }
+
+    func installedDesktopAppURL() -> URL? {
+        #if os(macOS)
+        if let appByBundle = NSWorkspace.shared.urlForApplication(
+            withBundleIdentifier: MulticaAppLinkBuilder.desktopBundleIdentifier
+        ) {
+            return appByBundle
+        }
+        if let schemeProbe = URL(string: "\(MulticaAppLinkBuilder.desktopURLScheme)://"),
+           let appByScheme = NSWorkspace.shared.urlForApplication(toOpen: schemeProbe) {
+            return appByScheme
+        }
+        return nil
+        #else
+        return nil
+        #endif
+    }
+
+    func open(
+        _ target: MulticaLinkTarget,
+        profile: ServerProfile?,
+        preferWeb: Bool = false
+    ) {
+        let links = MulticaAppLinkBuilder.links(for: target, profile: profile)
+
+        if preferWeb {
+            if let webURL = links.webURL {
+                openURLDirectly(webURL)
+            } else {
+                fallbackPrompt = FallbackPrompt(
+                    title: "无法构造网页链接",
+                    message: "当前 Workspace 尚未配置有效的服务器地址或 Slug，请在“设置”中完善连接配置。",
+                    webURL: nil
+                )
+            }
+            return
+        }
+
+        #if os(macOS)
+        if let appURL = installedDesktopAppURL() {
+            if let deepLink = links.desktopDeepLink {
+                if NSWorkspace.shared.open(deepLink) {
+                    return
+                }
+                fallbackPrompt = FallbackPrompt(
+                    title: "未能唤起 Multica 应用",
+                    message: "尝试通过 \(MulticaAppLinkBuilder.desktopURLScheme):// 链接打开“\(target.displayTitle)”失败，可改用浏览器打开网页版。",
+                    webURL: links.webURL
+                )
+                return
+            }
+
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] _, error in
+                guard error != nil else { return }
+                Task { @MainActor in
+                    self?.fallbackPrompt = FallbackPrompt(
+                        title: "未能启动 Multica 应用",
+                        message: "无法启动本机 Multica 桌面端，可改用浏览器打开网页版。",
+                        webURL: links.webURL
+                    )
+                }
+            }
+            return
+        }
+
+        fallbackPrompt = FallbackPrompt(
+            title: "未检测到 Multica 应用",
+            message: links.webURL != nil
+                ? "未在本机检测到已安装的 Multica 桌面端（\(MulticaAppLinkBuilder.desktopBundleIdentifier)），可在浏览器中打开网页版查看“\(target.displayTitle)”。"
+                : "未在本机检测到已安装的 Multica 桌面端，且当前未配置可回退的网页地址。",
+            webURL: links.webURL
+        )
+        #elseif os(iOS)
+        if let deepLink = links.desktopDeepLink {
+            UIApplication.shared.open(deepLink, options: [:]) { [weak self] opened in
+                guard !opened else { return }
+                Task { @MainActor in
+                    if let webURL = links.webURL {
+                        self?.openURLDirectly(webURL)
+                    } else {
+                        self?.fallbackPrompt = FallbackPrompt(
+                            title: "未检测到 Multica 应用",
+                            message: "当前设备未安装 Multica 应用，且无可用的网页链接。",
+                            webURL: nil
+                        )
+                    }
+                }
+            }
+            return
+        }
+        if let webURL = links.webURL {
+            openURLDirectly(webURL)
+        } else {
+            fallbackPrompt = FallbackPrompt(
+                title: "无法打开链接",
+                message: "当前 Workspace 缺少可用的 Multica 链接配置。",
+                webURL: nil
+            )
+        }
+        #endif
+    }
+
+    func openURLDirectly(_ url: URL) {
+        #if os(macOS)
+        NSWorkspace.shared.open(url)
+        #elseif os(iOS)
+        UIApplication.shared.open(url)
+        #endif
+    }
+}
+
+struct MulticaOpenAction {
+    let isDesktopAppInstalled: Bool
+    let openHandler: @MainActor (MulticaLinkTarget, Bool) -> Void
+
+    @MainActor
+    func callAsFunction(_ target: MulticaLinkTarget, preferWeb: Bool = false) {
+        openHandler(target, preferWeb)
+    }
+
+    static let noop = MulticaOpenAction(isDesktopAppInstalled: false) { _, _ in }
+}
+
+private struct MulticaOpenActionKey: EnvironmentKey {
+    static let defaultValue: MulticaOpenAction = .noop
+}
+
+extension EnvironmentValues {
+    var multicaOpenAction: MulticaOpenAction {
+        get { self[MulticaOpenActionKey.self] }
+        set { self[MulticaOpenActionKey.self] = newValue }
+    }
+}
+
+extension View {
+    func multicaAppLaunchAlerts(launcher: MulticaAppLauncher) -> some View {
+        alert(
+            launcher.fallbackPrompt?.title ?? "",
+            isPresented: Binding(
+                get: { launcher.fallbackPrompt != nil },
+                set: { if !$0 { launcher.fallbackPrompt = nil } }
+            ),
+            presenting: launcher.fallbackPrompt
+        ) { prompt in
+            if let webURL = prompt.webURL {
+                Button("打开网页版") {
+                    launcher.openURLDirectly(webURL)
+                }
+                Button("取消", role: .cancel) {}
+            } else {
+                Button("好的", role: .cancel) {}
+            }
+        } message: { prompt in
+            Text(prompt.message)
         }
     }
 }

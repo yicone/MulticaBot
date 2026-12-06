@@ -84,7 +84,7 @@ struct MobileTabShell: View {
     private var chatsTab: some View {
         if isCompact {
             NavigationStack(path: $router.chatPath) {
-                CompactChatListView(chatStore: chatStore)
+                CompactChatListView(chatStore: chatStore, agentStore: agentStore)
                     .navigationTitle("消息")
                     .toolbar {
                         settingsButtonItem
@@ -98,6 +98,7 @@ struct MobileTabShell: View {
             NavigationSplitView {
                 SidebarView(
                     chatStore: chatStore,
+                    agentStore: agentStore,
                     runtimeStore: runtimeStore,
                     workspace: workspace,
                     localRuntimeId: localRuntimeId
@@ -175,6 +176,7 @@ struct MobileTabShell: View {
 /// direct chats, and Squad chats.
 private struct CompactChatListView: View {
     let chatStore: ChatStore
+    let agentStore: AgentStore
 
     @State private var filter: SidebarThreadFilter = .all
     @State private var searchText: String = ""
@@ -305,7 +307,7 @@ private struct CompactChatListView: View {
 
     private func link(to thread: ChatThread, isPinned: Bool = false) -> some View {
         NavigationLink(value: thread.id) {
-            ThreadRowView(thread: thread, chatStore: chatStore, isPinned: isPinned)
+            ThreadRowView(thread: thread, chatStore: chatStore, agentStore: agentStore, isPinned: isPinned)
         }
     }
 }

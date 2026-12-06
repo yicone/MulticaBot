@@ -30,6 +30,14 @@ public struct AgentContact: Identifiable, Codable, Sendable, Hashable {
     public var avatarSymbol: String
     public var avatarUrl: String?
     public var avatarEmoji: String?
+    public var descriptionText: String?
+    public var thinkingLevel: String?
+    public var runtimeMode: String?
+    public var runtimeAvailability: String?
+    public var skills: [String]
+    public var ownerId: String?
+    public var ownerName: String?
+    public var visibility: String?
 
     public init(
         id: String,
@@ -40,7 +48,15 @@ public struct AgentContact: Identifiable, Codable, Sendable, Hashable {
         status: AgentStatus,
         avatarSymbol: String,
         avatarUrl: String? = nil,
-        avatarEmoji: String? = nil
+        avatarEmoji: String? = nil,
+        descriptionText: String? = nil,
+        thinkingLevel: String? = nil,
+        runtimeMode: String? = nil,
+        runtimeAvailability: String? = nil,
+        skills: [String] = [],
+        ownerId: String? = nil,
+        ownerName: String? = nil,
+        visibility: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -51,6 +67,148 @@ public struct AgentContact: Identifiable, Codable, Sendable, Hashable {
         self.avatarSymbol = avatarSymbol
         self.avatarUrl = avatarUrl
         self.avatarEmoji = avatarEmoji
+        self.descriptionText = descriptionText
+        self.thinkingLevel = thinkingLevel
+        self.runtimeMode = runtimeMode
+        self.runtimeAvailability = runtimeAvailability
+        self.skills = skills
+        self.ownerId = ownerId
+        self.ownerName = ownerName
+        self.visibility = visibility
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case role
+        case model
+        case runtimeId
+        case status
+        case avatarSymbol
+        case avatarUrl
+        case avatarEmoji
+        case descriptionText
+        case thinkingLevel
+        case runtimeMode
+        case runtimeAvailability
+        case skills
+        case ownerId
+        case ownerName
+        case visibility
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.role = try container.decode(String.self, forKey: .role)
+        self.model = try container.decode(String.self, forKey: .model)
+        self.runtimeId = try container.decode(String.self, forKey: .runtimeId)
+        self.status = try container.decode(AgentStatus.self, forKey: .status)
+        self.avatarSymbol = try container.decode(String.self, forKey: .avatarSymbol)
+        self.avatarUrl = try container.decodeIfPresent(String.self, forKey: .avatarUrl)
+        self.avatarEmoji = try container.decodeIfPresent(String.self, forKey: .avatarEmoji)
+        self.descriptionText = try container.decodeIfPresent(String.self, forKey: .descriptionText)
+        self.thinkingLevel = try container.decodeIfPresent(String.self, forKey: .thinkingLevel)
+        self.runtimeMode = try container.decodeIfPresent(String.self, forKey: .runtimeMode)
+        self.runtimeAvailability = try container.decodeIfPresent(String.self, forKey: .runtimeAvailability)
+        self.skills = try container.decodeIfPresent([String].self, forKey: .skills) ?? []
+        self.ownerId = try container.decodeIfPresent(String.self, forKey: .ownerId)
+        self.ownerName = try container.decodeIfPresent(String.self, forKey: .ownerName)
+        self.visibility = try container.decodeIfPresent(String.self, forKey: .visibility)
+    }
+
+    /// Parses an avatar string using Multica's contract:
+    /// - `emoji:<glyph>` markers (e.g. `"emoji:🦊"`) -> `avatarEmoji`
+    /// - Absolute `http://` / `https://` URLs and `data:image/...` URIs -> `avatarUrl`
+    /// - Protocol-relative `//host/path` -> resolved with `baseURL?.scheme ?? "https"`
+    /// - Site-relative `/api/avatars/...` or `/uploads/...` -> resolved against `baseURL`
+    public static func resolveAvatar(
+        urlCandidates: [String?],
+        explicitEmoji: String? = nil,
+        explicitSymbol: String? = nil,
+        baseURL: URL? = nil
+    ) -> (avatarUrl: String?, avatarEmoji: String?, explicitSymbol: String?) {
+        var resolvedUrl: String?
+        var resolvedEmoji: String? = nonEmptyTrimmed(explicitEmoji)
+        var resolvedSymbol: String? = nonEmptyTrimmed(explicitSymbol)
+
+        for raw in urlCandidates {
+            guard let trimmed = nonEmptyTrimmed(raw) else { continue }
+            if let prefixedEmoji = parseEmojiMarker(trimmed) {
+                if resolvedEmoji == nil { resolvedEmoji = prefixedEmoji }
+                continue
+            }
+            if let imageURL = resolveImageURL(trimmed, baseURL: baseURL) {
+                if resolvedUrl == nil { resolvedUrl = imageURL }
+                continue
+            }
+            if trimmed.unicodeScalars.contains(where: { !$0.isASCII }) {
+                if resolvedEmoji == nil { resolvedEmoji = trimmed }
+                continue
+            }
+            if resolvedSymbol == nil,
+               trimmed.unicodeScalars.allSatisfy({ $0.isASCII }),
+               !trimmed.contains(" "),
+               !trimmed.contains("/") {
+                resolvedSymbol = trimmed
+            }
+        }
+
+        return (resolvedUrl, resolvedEmoji, resolvedSymbol)
+    }
+
+    private static func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func parseEmojiMarker(_ value: String) -> String? {
+        let lower = value.lowercased()
+        guard lower.hasPrefix("emoji:") else { return nil }
+        let suffix = String(value.dropFirst("emoji:".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return suffix.isEmpty ? nil : suffix
+    }
+
+    private static func resolveImageURL(_ value: String, baseURL: URL?) -> String? {
+        let lower = value.lowercased()
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") {
+            return value
+        }
+        if lower.hasPrefix("data:image/") {
+            return value
+        }
+        if value.hasPrefix("//") {
+            let scheme = baseURL?.scheme ?? "https"
+            return "\(scheme):\(value)"
+        }
+        if value.hasPrefix("/") {
+            guard let baseURL else { return nil }
+            return resolveSiteRelativePath(value, against: baseURL)
+        }
+        return nil
+    }
+
+    private static func resolveSiteRelativePath(_ relativePath: String, against baseURL: URL) -> String? {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let basePath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        // Avoid doubling `/api/api/...` if the user configured baseURL with a trailing `/api`.
+        if basePath.lowercased() == "api" && relativePath.lowercased().hasPrefix("/api/") {
+            components.path = relativePath
+        } else if basePath.isEmpty {
+            components.path = relativePath
+        } else {
+            components.path = "/\(basePath)\(relativePath)"
+        }
+        components.query = nil
+        components.fragment = nil
+        return components.url?.absoluteString
     }
 
     /// Returns `true` when `name` is empty or a generic placeholder like `"Agent"` / `"assistant"`.

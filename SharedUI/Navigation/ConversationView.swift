@@ -44,6 +44,7 @@ struct ConversationView: View {
         VStack(spacing: 0) {
             ConversationStatusHeader(
                 thread: thread,
+                agentStore: agentStore,
                 isRunning: isRunning,
                 hasPendingReview: chatStore.hasPendingReview(in: thread.id),
                 isSyncingMessages: isLoadingMessages && !messages.isEmpty
@@ -147,27 +148,61 @@ struct ConversationView: View {
 
 private struct ConversationStatusHeader: View {
     let thread: ChatThread
+    let agentStore: AgentStore
     let isRunning: Bool
     let hasPendingReview: Bool
     let isSyncingMessages: Bool
+
+    @Environment(\.multicaOpenAction) private var openInMultica
+
+    private var primaryAgent: AgentContact? {
+        guard let participant = thread.primaryAgent else { return nil }
+        return agentStore.agent(withId: participant.id) ?? participant
+    }
 
     private var status: AgentStatus {
         if isRunning { return .running }
         if hasPendingReview { return .waitingReview }
         // A Squad has no single agent status; without a run or gate of its own it is idle.
         if thread.isGroup { return .idle }
-        return thread.primaryAgent?.status ?? .offline
+        return primaryAgent?.status ?? .offline
     }
 
     private var detail: String {
         if thread.isGroup {
             return thread.participants.map(\.name).joined(separator: "、")
         }
-        return thread.primaryAgent.map { "\($0.role) · \($0.model)" } ?? ""
+        guard let agent = primaryAgent else { return "" }
+        let model = agent.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !model.isEmpty && model != "Multica Agent" {
+            return "\(agent.name) · \(model)"
+        }
+        return "\(agent.name) · \(agent.role)"
+    }
+
+    private var multicaTarget: MulticaLinkTarget {
+        MulticaAppLinkBuilder.target(for: thread)
     }
 
     var body: some View {
         HStack(spacing: 8) {
+            if thread.isGroup {
+                AgentAvatarView(
+                    symbol: "person.3.fill",
+                    size: 22,
+                    tint: .purple
+                )
+            } else if let agent = primaryAgent {
+                AgentAvatarView(
+                    agent: agent,
+                    fallbackSymbol: thread.kind == .issue ? "doc.text.magnifyingglass" : "sparkles",
+                    showStatus: false,
+                    size: 22,
+                    tint: thread.kind == .issue ? .orange : .accentColor,
+                    enableHoverCard: true
+                )
+            }
+
             Circle()
                 .fill(status.tint)
                 .frame(width: 7, height: 7)
@@ -196,10 +231,49 @@ private struct ConversationStatusHeader: View {
             }
 
             if let issueId = thread.issueIdentifier ?? thread.activeIssueId {
-                Label(issueId, systemImage: "number")
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
+                Button {
+                    openInMultica(.issue(identifierOrId: issueId))
+                } label: {
+                    Label(issueId, systemImage: "number")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help("在 Multica 中打开 \(issueId)")
             }
+
+            #if os(macOS)
+            Menu {
+                Button {
+                    openInMultica(multicaTarget)
+                } label: {
+                    Label("在 Multica 应用中打开", systemImage: "app.badge")
+                }
+
+                Button {
+                    openInMultica(multicaTarget, preferWeb: true)
+                } label: {
+                    Label("在浏览器中打开网页版", systemImage: "safari")
+                }
+            } label: {
+                Label("Multica", systemImage: "arrow.up.forward.app")
+                    .font(.caption)
+            } primaryAction: {
+                openInMultica(multicaTarget)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(openInMultica.isDesktopAppInstalled ? "在 Multica 桌面端中打开" : "打开 Multica（未安装桌面端将提示网页版）")
+            #else
+            Button {
+                openInMultica(multicaTarget)
+            } label: {
+                Label("Multica", systemImage: "arrow.up.forward.app")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            #endif
         }
         .font(.caption)
         .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
@@ -505,7 +579,8 @@ struct ChatMessageRow: View {
                 createdAt: item.createdAt,
                 avatarSymbol: avatarSymbol,
                 avatarUrl: resolvedAgent?.avatarUrl,
-                avatarEmoji: resolvedAgent?.avatarEmoji
+                avatarEmoji: resolvedAgent?.avatarEmoji,
+                agent: resolvedAgent
             )
 
         case .liveRunStatus(let runId, let currentStep, let elapsedSeconds, let logs, let isCompleted):
