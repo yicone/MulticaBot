@@ -1,0 +1,306 @@
+import XCTest
+@testable import MulticaCore
+
+@MainActor
+final class WorkspaceSwitchingAndRenderCacheTests: XCTestCase {
+
+    // MARK: - Mock Mode Workspace Switching
+
+    func testMockModeWorkspaceSwitchReloadsThreadsAgentsRuntimesAndUpdatesActiveProfile() async throws {
+        let authManager = AuthManager.inMemory()
+        let mockService = MockMulticaService(stepDelayNanoseconds: 0)
+        let coordinator = MulticaSyncCoordinator(
+            mode: .mock,
+            authManager: authManager,
+            mockService: mockService,
+            modePreferenceStore: MulticaModePreferenceStore(
+                suiteName: "test.ws.\(UUID().uuidString)"
+            )
+        )
+
+        await coordinator.bootstrap()
+
+        XCTAssertEqual(coordinator.mode, .mock)
+        XCTAssertEqual(coordinator.availableWorkspaces.count, 2)
+        XCTAssertEqual(coordinator.activeWorkspaceProfile?.workspaceId, MockMulticaService.sampleServerProfile.workspaceId)
+        XCTAssertTrue(coordinator.chatStore.threads.contains(where: { $0.id == "thread-lead" }))
+        XCTAssertFalse(coordinator.chatStore.threads.contains(where: { $0.id == "thread-infra-lead" }))
+        XCTAssertTrue(coordinator.agentStore.agents.contains(where: { $0.name == "Lead Bot" }))
+        XCTAssertEqual(coordinator.runtimeStore.runtimes.count, MockMulticaService.sampleRuntimes.count)
+
+        // Switch to Self-hosted Lab (Demo)
+        try await coordinator.switchProfile(MockMulticaService.sampleSelfHostedProfile, switchToLive: false)
+
+        XCTAssertFalse(coordinator.chatStore.isSwitchingWorkspace)
+        XCTAssertNil(coordinator.workspaceSwitchError)
+        XCTAssertEqual(coordinator.activeWorkspaceProfile?.workspaceId, MockMulticaService.sampleSelfHostedProfile.workspaceId)
+        XCTAssertTrue(coordinator.chatStore.threads.contains(where: { $0.id == "thread-infra-lead" }))
+        XCTAssertFalse(coordinator.chatStore.threads.contains(where: { $0.id == "thread-lead" }))
+        XCTAssertTrue(coordinator.agentStore.agents.contains(where: { $0.name == "Infra Lead" }))
+        XCTAssertFalse(coordinator.agentStore.agents.contains(where: { $0.name == "Lead Bot" }))
+        XCTAssertEqual(coordinator.runtimeStore.runtimes.count, MockMulticaService.selfHostedRuntimes.count)
+        XCTAssertTrue(coordinator.chatStore.hasPendingReview(in: "issue:INFRA-209"))
+        XCTAssertFalse(coordinator.chatStore.hasPendingReview(in: "thread-infra-lead"))
+
+        // Switch back to Multica Cloud (Demo)
+        try await coordinator.switchProfile(MockMulticaService.sampleServerProfile, switchToLive: false)
+
+        XCTAssertEqual(coordinator.activeWorkspaceProfile?.workspaceId, MockMulticaService.sampleServerProfile.workspaceId)
+        XCTAssertTrue(coordinator.chatStore.threads.contains(where: { $0.id == "thread-lead" }))
+        XCTAssertFalse(coordinator.chatStore.threads.contains(where: { $0.id == "thread-infra-lead" }))
+        XCTAssertTrue(coordinator.chatStore.hasPendingReview(in: "thread-lead"))
+        XCTAssertTrue(coordinator.chatStore.hasOpenBlocker(in: "thread-codex"))
+    }
+
+    // MARK: - Live Mode Workspace Switching, Peer Token Reuse & Remote Discovery
+
+    func testLiveWorkspaceSwitchUpdatesHeadersReusesPeerTokenReloadsStoresAndDiscoversWorkspaces() async throws {
+        let baseURL = URL(string: "https://api.multica.example")!
+        let profileA = ServerProfile(
+            name: "Alpha Workspace",
+            baseURL: baseURL,
+            workspaceId: "ws-alpha",
+            workspaceSlug: "alpha"
+        )
+        let profileB = ServerProfile(
+            name: "Beta Workspace",
+            baseURL: baseURL,
+            workspaceId: "ws-beta",
+            workspaceSlug: "beta"
+        )
+
+        let authManager = AuthManager.inMemory()
+        // Store token ONLY on profileA; profileB has no direct token and must reuse peer token on same baseURL.
+        _ = try await authManager.upsertProfile(profileA, token: "mul_shared_test_token")
+        _ = try await authManager.upsertProfile(profileB, token: nil)
+        _ = try await authManager.selectActiveProfile(id: profileA.id)
+
+        final class RequestRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var headersByPath: [(path: String, slug: String?, id: String?, auth: String?)] = []
+
+            func record(_ request: URLRequest) {
+                lock.lock()
+                defer { lock.unlock() }
+                headersByPath.append((
+                    path: request.url?.path ?? "",
+                    slug: request.value(forHTTPHeaderField: "X-Workspace-Slug"),
+                    id: request.value(forHTTPHeaderField: "X-Workspace-ID"),
+                    auth: request.value(forHTTPHeaderField: "Authorization")
+                ))
+            }
+
+            func snapshot() -> [(path: String, slug: String?, id: String?, auth: String?)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return headersByPath
+            }
+        }
+
+        let recorder = RequestRecorder()
+        let transport = MockHTTPTransport { request in
+            recorder.record(request)
+            let path = request.url?.path ?? ""
+            let slug = request.value(forHTTPHeaderField: "X-Workspace-Slug")
+            let wsId = request.value(forHTTPHeaderField: "X-Workspace-ID")
+            let isBeta = slug == "beta" || wsId == "ws-beta"
+
+            let json: String
+            switch path {
+            case "/api/me":
+                json = #"{"id":"user-1","name":"Test User","email":"test@example.com"}"#
+            case "/api/workspaces":
+                json = """
+                [
+                  {"id":"ws-alpha","name":"Alpha Workspace","slug":"alpha"},
+                  {"id":"ws-beta","name":"Beta Workspace","slug":"beta"},
+                  {"id":"ws-gamma","name":"Gamma Workspace","slug":"gamma"}
+                ]
+                """
+            case "/api/agents":
+                json = isBeta
+                    ? #"[{"id":"ag-beta","name":"Beta Agent","status":"idle","runtime_id":"rt-beta"}]"#
+                    : #"[{"id":"ag-alpha","name":"Alpha Agent","status":"working","runtime_id":"rt-alpha"}]"#
+            case "/api/runtimes":
+                json = isBeta
+                    ? #"[{"id":"rt-beta","name":"beta-node","status":"online"}]"#
+                    : #"[{"id":"rt-alpha","name":"alpha-node","status":"online"}]"#
+            case "/api/chat/sessions":
+                json = isBeta
+                    ? #"[{"id":"sess-beta-1","agent_id":"ag-beta","title":"Beta Direct Chat","updated_at":"2026-12-07T10:00:00Z"}]"#
+                    : #"[{"id":"sess-alpha-1","agent_id":"ag-alpha","title":"Alpha Direct Chat","updated_at":"2026-12-07T10:00:00Z"}]"#
+            case "/api/issues":
+                json = #"{"issues":[]}"#
+            default:
+                json = #"[]"#
+            }
+
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (Data(json.utf8), response)
+        }
+
+        let apiClient = MulticaAPIClient(authManager: authManager, transport: transport)
+        let coordinator = MulticaSyncCoordinator(
+            mode: .live,
+            authManager: authManager,
+            apiClient: apiClient,
+            modePreferenceStore: MulticaModePreferenceStore(
+                suiteName: "test.live.ws.\(UUID().uuidString)"
+            )
+        )
+
+        // Initial Live load for Alpha
+        try await coordinator.switchProfile(profileA, switchToLive: true, reload: true, autoConnectStream: false)
+        XCTAssertEqual(coordinator.activeWorkspaceProfile?.workspaceId, "ws-alpha")
+        XCTAssertTrue(coordinator.chatStore.threads.contains(where: { $0.id == "chat:sess-alpha-1" }))
+        XCTAssertTrue(coordinator.agentStore.agents.contains(where: { $0.id == "ag-alpha" }))
+        XCTAssertTrue(coordinator.runtimeStore.runtimes.contains(where: { $0.id == "rt-alpha" }))
+
+        // Switch to Beta (no explicit token passed, no token directly stored on profileB -> reuses peer token)
+        try await coordinator.switchProfile(profileB, switchToLive: false, reload: true, autoConnectStream: false)
+
+        XCTAssertNil(coordinator.workspaceSwitchError)
+        XCTAssertFalse(coordinator.chatStore.isSwitchingWorkspace)
+        XCTAssertEqual(coordinator.activeWorkspaceProfile?.workspaceId, "ws-beta")
+        XCTAssertTrue(coordinator.chatStore.threads.contains(where: { $0.id == "chat:sess-beta-1" }))
+        XCTAssertFalse(coordinator.chatStore.threads.contains(where: { $0.id == "chat:sess-alpha-1" }))
+        XCTAssertTrue(coordinator.agentStore.agents.contains(where: { $0.id == "ag-beta" }))
+        XCTAssertFalse(coordinator.agentStore.agents.contains(where: { $0.id == "ag-alpha" }))
+        XCTAssertTrue(coordinator.runtimeStore.runtimes.contains(where: { $0.id == "rt-beta" }))
+        XCTAssertFalse(coordinator.runtimeStore.runtimes.contains(where: { $0.id == "rt-alpha" }))
+
+        // Verify X-Workspace-Slug and X-Workspace-ID headers actually switched to beta
+        let betaRequests = recorder.snapshot().filter { $0.slug == "beta" && $0.id == "ws-beta" }
+        XCTAssertFalse(betaRequests.isEmpty, "Live requests after workspace switch must carry Beta workspace headers")
+        XCTAssertTrue(betaRequests.allSatisfy { $0.auth == "Bearer mul_shared_test_token" })
+
+        // Verify remote workspace discovery adds Gamma without duplicating Alpha/Beta
+        await coordinator.discoverRemoteWorkspaces()
+        let discoveredIds = Set(coordinator.availableWorkspaces.map { $0.workspaceId })
+        XCTAssertEqual(discoveredIds, ["ws-alpha", "ws-beta", "ws-gamma"])
+        XCTAssertEqual(coordinator.availableWorkspaces.count, 3)
+    }
+
+    func testLiveWorkspaceSwitchWithoutTokenSetsErrorAndClearsSwitchingFlag() async throws {
+        let authManager = AuthManager.inMemory()
+        let profile = ServerProfile(
+            name: "Unauthenticated Server",
+            baseURL: URL(string: "https://unauth.multica.example")!,
+            workspaceId: "ws-unauth",
+            workspaceSlug: "unauth"
+        )
+        _ = try await authManager.upsertProfile(profile, token: nil)
+
+        let coordinator = MulticaSyncCoordinator(
+            mode: .live,
+            authManager: authManager,
+            modePreferenceStore: MulticaModePreferenceStore(
+                suiteName: "test.unauth.ws.\(UUID().uuidString)"
+            )
+        )
+
+        do {
+            try await coordinator.switchProfile(profile, switchToLive: true, reload: true, autoConnectStream: false)
+            XCTFail("Expected missingToken error")
+        } catch {
+            // Expected
+        }
+
+        XCTAssertFalse(coordinator.chatStore.isSwitchingWorkspace)
+        XCTAssertNotNil(coordinator.workspaceSwitchError)
+        coordinator.clearWorkspaceSwitchError()
+        XCTAssertNil(coordinator.workspaceSwitchError)
+    }
+
+    // MARK: - MessageRenderCache & SummaryRevision Performance Invariants
+
+    func testMessageRenderCacheSegmentsPlainPreviewAndClearAll() {
+        let cache = MessageRenderCache.shared
+        cache.clearAll()
+
+        let markdown = """
+        Analyzed `AuthMiddleware.swift` and updated **backoff** via [PR #42](https://example.com/pr/42).
+
+        ```swift
+        let delay = min(base * 2, cap)
+        ```
+        """
+        let segments1 = cache.markdownSegments(for: markdown)
+        let segments2 = cache.markdownSegments(for: markdown)
+        XCTAssertEqual(segments1, segments2)
+        XCTAssertEqual(segments1.count, 2)
+        if case .prose(let prose) = segments1[0] {
+            XCTAssertTrue(prose.contains("AuthMiddleware.swift"))
+        } else {
+            XCTFail("Expected prose first")
+        }
+        if case .code(let code) = segments1[1] {
+            XCTAssertEqual(code, "let delay = min(base * 2, cap)")
+        } else {
+            XCTFail("Expected fenced code block second")
+        }
+
+        let preview = cache.plainPreviewText(for: "**Done** — check [diff](https://example.com/diff) in `Core.swift`\nNext line")
+        XCTAssertEqual(preview, "Done — check diff in Core.swift Next line")
+        XCTAssertFalse(preview.contains("**"))
+        XCTAssertFalse(preview.contains("https://"))
+        XCTAssertFalse(preview.contains("\n"))
+
+        cache.clearAll()
+        XCTAssertEqual(cache.markdownSegments(for: markdown), segments1)
+    }
+
+    func testSummaryRevisionDoesNotBumpOnPureStreamingTextContinuations() async {
+        let service = MockMulticaService(stepDelayNanoseconds: 0)
+        let chatStore = ChatStore(service: service)
+        await chatStore.loadInitialData()
+
+        let threadId = "thread-lead"
+        let msgId = UUID()
+        // Initial streaming chunk creates the message -> may bump revision once.
+        chatStore.applySSEEvent(.agentTextDelta(
+            threadId: threadId,
+            messageId: msgId,
+            senderAgentId: "agent-lead",
+            senderName: "Lead Bot",
+            delta: "Hello ",
+            isStreaming: true
+        ))
+        let revisionDuringStream = chatStore.summaryRevision
+
+        // Pure streaming text continuations must NOT bump summaryRevision (prevents per-token iOS rescanning).
+        chatStore.applySSEEvent(.agentTextDelta(
+            threadId: threadId,
+            messageId: msgId,
+            senderAgentId: "agent-lead",
+            senderName: "Lead Bot",
+            delta: "world ",
+            isStreaming: true
+        ))
+        chatStore.applySSEEvent(.agentTextDelta(
+            threadId: threadId,
+            messageId: msgId,
+            senderAgentId: "agent-lead",
+            senderName: "Lead Bot",
+            delta: "from streaming",
+            isStreaming: true
+        ))
+        XCTAssertEqual(chatStore.summaryRevision, revisionDuringStream)
+
+        // Finishing the message DOES bump summaryRevision.
+        chatStore.applySSEEvent(.agentTextDelta(
+            threadId: threadId,
+            messageId: msgId,
+            senderAgentId: "agent-lead",
+            senderName: "Lead Bot",
+            delta: "!",
+            isStreaming: false
+        ))
+        XCTAssertGreaterThan(chatStore.summaryRevision, revisionDuringStream)
+    }
+}

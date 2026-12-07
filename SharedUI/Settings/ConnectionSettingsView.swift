@@ -37,6 +37,7 @@ public struct ConnectionSettingsView: View {
     @State private var hasStoredGitHubToken: Bool = false
 
     @State private var discoveredWorkspaces: [MulticaWorkspace] = []
+    @State private var savedProfiles: [ServerProfile] = []
     @State private var selectedWorkspaceSlug: String = ""
     @State private var selectedWorkspaceId: String = ""
     @State private var selectedWorkspaceName: String = ""
@@ -219,6 +220,26 @@ public struct ConnectionSettingsView: View {
                         selectedWorkspaceName = matched.name
                     }
                 }
+            } else if savedProfiles.count > 1 {
+                Picker("已保存的 Workspace", selection: $selectedWorkspaceId) {
+                    ForEach(savedProfiles) { profile in
+                        Text("\(profile.name) (\(profile.workspaceDisplayLabel ?? profile.workspaceId))")
+                            .tag(profile.workspaceId)
+                    }
+                }
+                .onChange(of: selectedWorkspaceId) { _, newId in
+                    if let matched = savedProfiles.first(where: { $0.workspaceId == newId }) {
+                        selectedWorkspaceSlug = matched.workspaceSlug ?? ""
+                        selectedWorkspaceName = matched.name
+                        baseURLString = matched.baseURL.absoluteString
+                        preset = matched.baseURL.host?.lowercased() == ServerProfile.defaultCloudBaseURL.host?.lowercased()
+                            ? .cloud
+                            : .selfHosted
+                    }
+                }
+                Text("点击上方「测试连接」可从 `GET /api/workspaces` 发现更多工作区。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else if !selectedWorkspaceId.isEmpty || !selectedWorkspaceSlug.isEmpty {
                 LabeledContent("当前已保存") {
                     Text(selectedWorkspaceSlug.isEmpty ? selectedWorkspaceId : "\(selectedWorkspaceName.isEmpty ? selectedWorkspaceSlug : selectedWorkspaceName) (\(selectedWorkspaceSlug))")
@@ -363,6 +384,7 @@ public struct ConnectionSettingsView: View {
     // MARK: - Actions
 
     private func loadExistingConfiguration() async {
+        savedProfiles = await coordinator.authManager.listProfiles()
         if let active = await coordinator.authManager.activeProfile() {
             activeProfileId = active.id
             baseURLString = active.baseURL.absoluteString
@@ -472,7 +494,21 @@ public struct ConnectionSettingsView: View {
                 profileName = preset == .cloud ? "Multica Cloud" : (url.host ?? "Self-Hosted")
             }
 
-            let profileId = activeProfileId ?? UUID()
+            let existingProfiles = await coordinator.authManager.listProfiles()
+            let existingMatch = existingProfiles.first(where: {
+                $0.workspaceId == workspaceId && $0.baseURL == url
+            })
+            let profileId: UUID
+            if let existingMatch {
+                profileId = existingMatch.id
+            } else if let activeProfileId,
+                      let active = existingProfiles.first(where: { $0.id == activeProfileId }),
+                      active.workspaceId.isEmpty || active.workspaceId == workspaceId {
+                profileId = activeProfileId
+            } else {
+                profileId = UUID()
+            }
+
             let profile = ServerProfile(
                 id: profileId,
                 name: profileName,
@@ -482,34 +518,34 @@ public struct ConnectionSettingsView: View {
                 workspaceSlug: workspaceSlug
             )
 
-            let tokenToPersist: String? = multicaTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? nil
-                : multicaTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let typedToken = multicaTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tokenToPersist: String? = typedToken.isEmpty ? (token.isEmpty ? nil : token) : typedToken
 
-            if toLive {
+            if toLive || coordinator.mode == .live {
                 try await coordinator.switchProfile(
                     profile,
                     token: tokenToPersist,
-                    switchToLive: true,
+                    switchToLive: toLive,
                     reload: true,
                     autoConnectStream: true
                 )
+                activeProfileId = profile.id
             } else {
                 let saved = try await coordinator.authManager.upsertProfile(profile, token: tokenToPersist)
                 _ = try await coordinator.authManager.selectActiveProfile(id: saved.id)
                 activeProfileId = saved.id
             }
 
-            if tokenToPersist != nil {
+            if !typedToken.isEmpty {
                 multicaTokenInput = ""
                 hasStoredMulticaToken = true
             }
 
             // Persist all discovered workspaces as selectable profiles (sharing the same server & token).
             if !discoveredWorkspaces.isEmpty, !token.isEmpty {
-                let existingProfiles = await coordinator.authManager.listProfiles()
+                let refreshedProfiles = await coordinator.authManager.listProfiles()
                 for ws in discoveredWorkspaces where ws.id != workspaceId {
-                    let match = existingProfiles.first(where: { $0.workspaceId == ws.id && $0.baseURL == url })
+                    let match = refreshedProfiles.first(where: { $0.workspaceId == ws.id && $0.baseURL == url })
                     let peer = ServerProfile(
                         id: match?.id ?? UUID(),
                         name: ws.name,
@@ -522,6 +558,8 @@ public struct ConnectionSettingsView: View {
                 }
             }
 
+            savedProfiles = await coordinator.authManager.listProfiles()
+            await coordinator.refreshAvailableWorkspaces()
             onProfilesChanged?()
             statusBanner = (
                 false,

@@ -24,7 +24,7 @@ public extension ChatStore {
             return nil
         }
 
-        if let extracted = AgentOptionPromptExtractor.extract(from: message) {
+        if let extracted = MessageRenderCache.shared.extractedOptionPrompt(for: message) {
             return extracted
         }
 

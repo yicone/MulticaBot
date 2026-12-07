@@ -78,13 +78,27 @@ struct MobileTabShell: View {
         }
     }
 
+    private var workspaceWithSettings: WorkspaceSwitcherModel {
+        if coordinator != nil {
+            return workspace.withSettingsHandler {
+                isShowingSettings = true
+            }
+        }
+        return workspace
+    }
+
     // MARK: - Chats tab
 
     @ViewBuilder
     private var chatsTab: some View {
         if isCompact {
             NavigationStack(path: $router.chatPath) {
-                CompactChatListView(chatStore: chatStore, agentStore: agentStore)
+                CompactChatListView(
+                    chatStore: chatStore,
+                    agentStore: agentStore,
+                    workspace: workspaceWithSettings,
+                    onDismissWorkspaceError: { coordinator?.clearWorkspaceSwitchError() }
+                )
                     .navigationTitle("消息")
                     .toolbar {
                         settingsButtonItem
@@ -100,7 +114,7 @@ struct MobileTabShell: View {
                     chatStore: chatStore,
                     agentStore: agentStore,
                     runtimeStore: runtimeStore,
-                    workspace: workspace,
+                    workspace: workspaceWithSettings,
                     localRuntimeId: localRuntimeId,
                     isPendingDecisionsSelected: router.isShowingPendingDecisions,
                     onSelectPendingDecisions: {
@@ -183,11 +197,13 @@ struct MobileTabShell: View {
     }
 }
 
-/// Compact Chats list: filter bar + search, unified 「Agent 会话」(pinned first),
-/// prioritized Issue tasks, and Squad chats.
+/// Compact Chats list: top Workspace switcher + filter bar + search, unified 「Agent 会话」
+/// (pinned first), prioritized Issue tasks, and Squad chats.
 private struct CompactChatListView: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
+    let workspace: WorkspaceSwitcherModel
+    let onDismissWorkspaceError: () -> Void
 
     @State private var filter: SidebarThreadFilter = .all
     @State private var searchText: String = ""
@@ -222,6 +238,37 @@ private struct CompactChatListView: View {
 
         VStack(spacing: 0) {
             VStack(spacing: 8) {
+                WorkspaceSwitcherView(
+                    workspace: workspace,
+                    mode: chatStore.mode,
+                    isSyncing: chatStore.isSwitchingWorkspace || chatStore.isLoadingThreads
+                )
+
+                if let error = workspace.errorMessage, !error.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button {
+                            onDismissWorkspaceError()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭错误提示")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                }
+
                 SidebarFilterBar(
                     selection: $filter,
                     totalCount: allGroups.totalCount,
@@ -232,7 +279,7 @@ private struct CompactChatListView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(.bar)
+            .background(Color(.systemGroupedBackground))
 
             Divider()
 
@@ -296,6 +343,7 @@ private struct CompactChatListView: View {
                         }
                     }
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .clipped()
                 .overlay {
                     let isEmptyFiltered: Bool = {

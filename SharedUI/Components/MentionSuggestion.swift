@@ -136,12 +136,20 @@ struct MentionSuggestionList: View {
         }
         .padding(6)
         .frame(width: 280, alignment: .leading)
+        #if os(iOS)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+        #else
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+        #endif
     }
 }
 
@@ -174,6 +182,9 @@ private struct MentionSuggestionRow: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
             .background(
                 Color.accentColor.opacity(isHighlighted ? 0.18 : 0),
                 in: RoundedRectangle(cornerRadius: 8)

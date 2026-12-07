@@ -38,6 +38,10 @@ public final class MulticaSyncCoordinator {
     public private(set) var connectionState: MulticaConnectionState = .disconnected
     public private(set) var lastStreamErrorMessage: String?
     public private(set) var isSwitchingWorkspace: Bool = false
+    public private(set) var availableWorkspaces: [ServerProfile] = []
+    public private(set) var activeWorkspaceProfile: ServerProfile?
+    public private(set) var isDiscoveringWorkspaces: Bool = false
+    public private(set) var workspaceSwitchError: String?
 
     public let authManager: any AuthManaging
     public let apiClient: MulticaAPIClient
@@ -102,19 +106,106 @@ public final class MulticaSyncCoordinator {
     /// Loads initial data, restoring persisted `.live` mode only when a valid active profile
     /// and Multica PAT token exist in Keychain; otherwise safely boots into `.mock`.
     public func bootstrap() async {
+        await refreshAvailableWorkspaces()
         if let store = modePreferenceStore, store.loadPreferredMode() == .live {
             if let profile = try? await authManager.activeProfileWithToken(),
                !profile.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 await switchMode(to: .live, reload: true, autoConnectStream: true)
+                await discoverRemoteWorkspacesIfNeeded()
                 return
             }
             // Fall back safely to Mock if saved preference was Live but credentials are absent.
             store.savePreferredMode(.mock)
         }
+        if mode == .mock, let active = activeWorkspaceProfile {
+            mockService.setActiveWorkspaceId(active.workspaceId)
+        }
         await loadAll()
         if mode == .live {
             await startEventStream()
+            await discoverRemoteWorkspacesIfNeeded()
         }
+    }
+
+    /// Synchronizes `availableWorkspaces` and `activeWorkspaceProfile` from `authManager`
+    /// (falling back to deterministic demo workspaces when in `.mock` mode with no saved profiles).
+    public func refreshAvailableWorkspaces() async {
+        let stored = await authManager.listProfiles()
+        if !stored.isEmpty {
+            availableWorkspaces = stored
+            let active = await authManager.activeProfile()
+            activeWorkspaceProfile = active ?? stored.first
+        } else if mode == .mock {
+            availableWorkspaces = MockMulticaService.demoServerProfiles
+            if let current = activeWorkspaceProfile,
+               availableWorkspaces.contains(where: { $0.id == current.id }) {
+                activeWorkspaceProfile = current
+            } else {
+                activeWorkspaceProfile = availableWorkspaces.first
+            }
+        } else {
+            availableWorkspaces = []
+            activeWorkspaceProfile = nil
+        }
+    }
+
+    /// Queries `GET /api/workspaces` for the active Live profile and persists all accessible
+    /// workspaces sharing the same server URL & Keychain PAT without duplicating existing IDs.
+    @discardableResult
+    public func discoverRemoteWorkspaces() async -> [ServerProfile] {
+        guard mode == .live else {
+            await refreshAvailableWorkspaces()
+            return availableWorkspaces
+        }
+        guard !isDiscoveringWorkspaces else { return availableWorkspaces }
+
+        isDiscoveringWorkspaces = true
+        defer { isDiscoveringWorkspaces = false }
+
+        guard let active = try? await authManager.activeProfileWithToken(),
+              !active.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            await refreshAvailableWorkspaces()
+            return availableWorkspaces
+        }
+
+        let result = await apiClient.testConnection(baseURL: active.baseURL, apiToken: active.apiToken)
+        guard case .success(_, let workspaces) = result, !workspaces.isEmpty else {
+            await refreshAvailableWorkspaces()
+            return availableWorkspaces
+        }
+
+        let existing = await authManager.listProfiles()
+        for ws in workspaces {
+            let existingMatch = existing.first(where: {
+                $0.baseURL == active.baseURL && (
+                    $0.workspaceId == ws.id
+                        || (!ws.slug.isEmpty && $0.workspaceSlug?.caseInsensitiveCompare(ws.slug) == .orderedSame)
+                )
+            })
+            let profile = ServerProfile(
+                id: existingMatch?.id ?? UUID(),
+                name: ws.name.isEmpty ? ws.slug : ws.name,
+                baseURL: active.baseURL,
+                apiToken: "",
+                workspaceId: ws.id,
+                workspaceSlug: ws.slug
+            )
+            _ = try? await authManager.upsertProfile(profile, token: active.apiToken)
+        }
+
+        await refreshAvailableWorkspaces()
+        return availableWorkspaces
+    }
+
+    private func discoverRemoteWorkspacesIfNeeded() async {
+        guard mode == .live else { return }
+        if availableWorkspaces.count <= 1 {
+            _ = await discoverRemoteWorkspaces()
+        }
+    }
+
+    public func clearWorkspaceSwitchError() {
+        workspaceSwitchError = nil
     }
 
     public func loadAll() async {
@@ -139,6 +230,10 @@ public final class MulticaSyncCoordinator {
         if startedOuterSwitch {
             isSwitchingWorkspace = true
             chatStore.setSwitchingWorkspace(true, clearCachedData: reload)
+            if reload {
+                agentStore.clearForWorkspaceSwitch()
+                runtimeStore.clearForWorkspaceSwitch()
+            }
         }
         defer {
             if startedOuterSwitch {
@@ -149,6 +244,7 @@ public final class MulticaSyncCoordinator {
 
         stopEventStream()
         mode = newMode
+        workspaceSwitchError = nil
         modePreferenceStore?.savePreferredMode(newMode)
         lastStreamErrorMessage = nil
 
@@ -157,6 +253,11 @@ public final class MulticaSyncCoordinator {
         agentStore.setService(targetService, mode: newMode)
         runtimeStore.setService(targetService, mode: newMode)
         onModeChanged?(newMode)
+
+        await refreshAvailableWorkspaces()
+        if newMode == .mock, let active = activeWorkspaceProfile {
+            mockService.setActiveWorkspaceId(active.workspaceId)
+        }
 
         if reload {
             await loadAll()
@@ -168,6 +269,9 @@ public final class MulticaSyncCoordinator {
     }
 
     /// Switches the active Cloud or Self-hosted `ServerProfile`, optionally entering `.live` mode.
+    /// Works seamlessly in both `.live` (updates Keychain/AuthManager active profile, API headers,
+    /// WebSocket connection, and reloads all stores) and `.mock` (switches demo workspace dataset
+    /// and reloads all stores).
     public func switchProfile(
         _ profile: ServerProfile,
         token: String? = nil,
@@ -175,10 +279,14 @@ public final class MulticaSyncCoordinator {
         reload: Bool = true,
         autoConnectStream: Bool = true
     ) async throws {
-        let shouldShowSwitchLoading = (switchToLive || mode == .live) && reload
+        workspaceSwitchError = nil
+        let targetWillBeLive = switchToLive || mode == .live
+        let shouldShowSwitchLoading = reload
         if shouldShowSwitchLoading {
             isSwitchingWorkspace = true
             chatStore.setSwitchingWorkspace(true, clearCachedData: true)
+            agentStore.clearForWorkspaceSwitch()
+            runtimeStore.clearForWorkspaceSwitch()
         }
         defer {
             if shouldShowSwitchLoading {
@@ -187,19 +295,67 @@ public final class MulticaSyncCoordinator {
             }
         }
 
-        let saved = try await authManager.upsertProfile(profile, token: token)
-        _ = try await authManager.selectActiveProfile(id: saved.id)
+        do {
+            let storedProfiles = await authManager.listProfiles()
+            let isDemoOnlyProfile = !targetWillBeLive
+                && !storedProfiles.contains(where: { $0.id == profile.id })
+                && MockMulticaService.demoServerProfiles.contains(where: { $0.id == profile.id })
 
-        if switchToLive {
-            await switchMode(to: .live, reload: reload, autoConnectStream: autoConnectStream)
-        } else if mode == .live {
-            stopEventStream()
-            if reload {
-                await loadAll()
+            var resolvedToken = token
+            if targetWillBeLive {
+                let existingOwnToken = (try? await authManager.token(for: profile.id))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedInputToken = resolvedToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (trimmedInputToken == nil || trimmedInputToken?.isEmpty == true),
+                   (existingOwnToken == nil || existingOwnToken?.isEmpty == true) {
+                    // Reuse token from a peer workspace profile on the same server host when available.
+                    for peer in storedProfiles where peer.baseURL == profile.baseURL {
+                        if let peerToken = try? await authManager.token(for: peer.id),
+                           !peerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            resolvedToken = peerToken
+                            break
+                        }
+                    }
+                    let finalToken = resolvedToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if finalToken.isEmpty {
+                        throw AuthError.tokenNotFound
+                    }
+                }
             }
-            if autoConnectStream {
-                await startEventStream(for: saved)
+
+            let saved: ServerProfile
+            if isDemoOnlyProfile {
+                saved = profile
+                activeWorkspaceProfile = profile
+            } else {
+                saved = try await authManager.upsertProfile(profile, token: resolvedToken)
+                _ = try await authManager.selectActiveProfile(id: saved.id)
+                activeWorkspaceProfile = saved
             }
+
+            if switchToLive {
+                await switchMode(to: .live, reload: reload, autoConnectStream: autoConnectStream)
+            } else if mode == .live {
+                stopEventStream()
+                await refreshAvailableWorkspaces()
+                if reload {
+                    await loadAll()
+                }
+                if autoConnectStream {
+                    await startEventStream(for: saved)
+                }
+            } else {
+                mockService.setActiveWorkspaceId(saved.workspaceId)
+                await refreshAvailableWorkspaces()
+                if isDemoOnlyProfile {
+                    activeWorkspaceProfile = saved
+                }
+                if reload {
+                    await loadAll()
+                }
+            }
+        } catch {
+            workspaceSwitchError = error.localizedDescription
+            throw error
         }
     }
 

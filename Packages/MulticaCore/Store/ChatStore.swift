@@ -32,6 +32,8 @@ public final class ChatStore {
         let items: [LeadDispatchItem]
         let pendingItems: [LeadDispatchItem]
         let pendingSourceThreadIds: Set<String>
+        let pendingReviewThreadIds: Set<String>
+        let openBlockerThreadIds: Set<String>
         let primarySignalByThreadId: [String: MessageSignalCategory]
     }
 
@@ -94,10 +96,18 @@ public final class ChatStore {
         didSet { invalidateLeadDispatchCache() }
     }
 
+    /// Monotonically incremented when structural thread/message state changes (skipped on pure
+    /// streaming text continuations so background observers on iOS do not thrash per token).
+    public private(set) var summaryRevision: UInt64 = 0
+
     @ObservationIgnored
     internal var leadDispatchDataRevision: UInt64 = 0
     @ObservationIgnored
     internal var cachedLeadDispatchSnapshot: LeadDispatchSnapshot?
+    @ObservationIgnored
+    internal var cachedRunActivitySnapshots: (revision: UInt64, items: [RunActivitySnapshot])?
+    @ObservationIgnored
+    internal var cachedPendingReviews: (revision: UInt64, items: [PendingReviewSummary])?
     @ObservationIgnored
     internal var leadDispatchSynthesisCount: Int = 0
     @ObservationIgnored
@@ -105,7 +115,10 @@ public final class ChatStore {
 
     internal func invalidateLeadDispatchCache() {
         leadDispatchDataRevision &+= 1
+        summaryRevision = leadDispatchDataRevision
         cachedLeadDispatchSnapshot = nil
+        cachedRunActivitySnapshots = nil
+        cachedPendingReviews = nil
     }
 
     @ObservationIgnored
@@ -218,6 +231,7 @@ public final class ChatStore {
                 derivedProgressCardsByThread = [:]
                 selectedOptionChoiceByMessageId = [:]
                 selectedLeadSignalCategory = nil
+                MessageRenderCache.shared.clearAll()
             }
         } else if !isLoadingThreads {
             isLoading = false
@@ -233,21 +247,11 @@ public final class ChatStore {
     }
 
     public func hasPendingReview(in threadId: String) -> Bool {
-        messages(for: threadId).contains { item in
-            if case .reviewGate(_, _, _, _, _, _, let status) = item.content {
-                return status == .pending
-            }
-            return false
-        }
+        leadDispatchSnapshot().pendingReviewThreadIds.contains(threadId)
     }
 
     public func hasOpenBlocker(in threadId: String) -> Bool {
-        messages(for: threadId).contains { item in
-            if case .blockerQuestion(_, _, _, let selectedOption) = item.content {
-                return selectedOption == nil
-            }
-            return false
-        }
+        leadDispatchSnapshot().openBlockerThreadIds.contains(threadId)
     }
 
     public func pullRequests(forIssueId issueId: String) -> [MulticaPullRequest] {

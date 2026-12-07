@@ -390,8 +390,14 @@ private struct ComposerAccessoryButtons: View {
     let onPickAttachment: (ComposerAttachmentSource) -> Void
     let onVoice: () -> Void
 
+    #if os(iOS)
+    private static let buttonSize: CGFloat = 44
+    #else
+    private static let buttonSize: CGFloat = 28
+    #endif
+
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 0) {
             Menu {
                 ForEach(ComposerAttachmentSource.allCases) { source in
                     Button(source.title, systemImage: source.symbol) {
@@ -400,7 +406,7 @@ private struct ComposerAccessoryButtons: View {
                 }
             } label: {
                 Image(systemName: "paperclip")
-                    .frame(width: 28, height: 28)
+                    .frame(width: Self.buttonSize, height: Self.buttonSize)
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
@@ -413,7 +419,7 @@ private struct ComposerAccessoryButtons: View {
                 Image(systemName: isVoiceActive ? "mic.fill" : "mic")
                     .symbolEffect(.pulse, isActive: isVoiceActive)
                     .foregroundStyle(isVoiceActive ? Color.red : Color.secondary)
-                    .frame(width: 28, height: 28)
+                    .frame(width: Self.buttonSize, height: Self.buttonSize)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -422,7 +428,9 @@ private struct ComposerAccessoryButtons: View {
         }
         .font(.body)
         .foregroundStyle(.secondary)
+        #if os(macOS)
         .padding(.bottom, 4)
+        #endif
     }
 }
 
@@ -456,12 +464,17 @@ private struct ComposerSendButton: View {
             Image(systemName: iconName)
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.white)
-                .frame(width: 28, height: 28)
+                .frame(width: 30, height: 30)
                 .background(
                     isEnabled ? activeTint : Color.secondary.opacity(0.4),
                     in: Circle()
                 )
+                #if os(iOS)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+                #else
                 .contentShape(Circle())
+                #endif
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)

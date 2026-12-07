@@ -337,7 +337,7 @@ public enum WebhookRouteMatcher: Sendable {
 
 // MARK: - Local Loopback NWListener Server
 
-#if canImport(Network)
+#if os(macOS) && canImport(Network)
 /// Zero-dependency, Swift 6 concurrency-safe local HTTP/1.1 Webhook server backed by `NWListener`.
 ///
 /// Binds strictly to loopback (`127.0.0.1`) so external network hosts cannot reach it directly

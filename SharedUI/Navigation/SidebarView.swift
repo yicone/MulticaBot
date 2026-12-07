@@ -91,20 +91,38 @@ struct ThreadGroups {
 public struct WorkspaceSwitcherModel {
     public var profiles: [ServerProfile]
     public var activeProfileId: UUID?
+    public var isDiscovering: Bool
+    public var errorMessage: String?
+    public var onRefresh: (() -> Void)?
+    public var onOpenSettings: (() -> Void)?
     public var onSelect: (ServerProfile) -> Void
 
     public init(
         profiles: [ServerProfile] = [],
         activeProfileId: UUID? = nil,
+        isDiscovering: Bool = false,
+        errorMessage: String? = nil,
+        onRefresh: (() -> Void)? = nil,
+        onOpenSettings: (() -> Void)? = nil,
         onSelect: @escaping (ServerProfile) -> Void = { _ in }
     ) {
         self.profiles = profiles
         self.activeProfileId = activeProfileId
+        self.isDiscovering = isDiscovering
+        self.errorMessage = errorMessage
+        self.onRefresh = onRefresh
+        self.onOpenSettings = onOpenSettings
         self.onSelect = onSelect
     }
 
     var activeProfile: ServerProfile? {
         profiles.first { $0.id == activeProfileId } ?? profiles.first
+    }
+
+    func withSettingsHandler(_ handler: @escaping () -> Void) -> WorkspaceSwitcherModel {
+        var copy = self
+        copy.onOpenSettings = handler
+        return copy
     }
 }
 
@@ -214,7 +232,11 @@ struct SidebarView: View {
             .padding(.horizontal, 10)
             .padding(.top, 8)
             .padding(.bottom, 8)
+            #if os(iOS)
+            .background(Color(.systemGroupedBackground))
+            #else
             .background(.bar)
+            #endif
 
             Divider()
 
@@ -455,7 +477,12 @@ struct SidebarFilterBar: View {
                 }
             }
             .frame(maxWidth: .infinity)
+            #if os(iOS)
+            .padding(.vertical, 7)
+            .frame(minHeight: 34)
+            #else
             .padding(.vertical, 4)
+            #endif
             .padding(.horizontal, 4)
             .foregroundStyle(isSelected ? Color.white : Color.primary)
             .background(
@@ -480,23 +507,35 @@ struct SidebarSearchField: View {
 
             TextField("搜索会话、Issue 或 Agent…", text: $text)
                 .textFieldStyle(.plain)
+                #if os(iOS)
+                .font(.callout)
+                #else
                 .font(.caption)
+                #endif
 
             if !text.isEmpty {
                 Button {
                     text = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.caption)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
+                        #if os(iOS)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除搜索")
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 10)
+        #if os(iOS)
+        .frame(minHeight: 38)
+        #else
         .padding(.vertical, 5)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+        #endif
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -813,23 +852,23 @@ private struct ThreadRowBadges: View {
 }
 
 extension ChatMessageItem {
-    /// One-line summary for thread rows.
+    /// One-line summary for thread rows. Uses `MessageRenderCache` so thread list scrolling
+    /// never runs `AttributedString(markdown:)` (`cmark-gfm`) or JSON decoding on every tick.
     var previewText: String {
         switch content {
         case .userPrompt(let text, let attachments):
-            if let webhook = WebhookEnvelope.parse(from: text) {
+            if let webhook = MessageRenderCache.shared.webhookEnvelope(for: text) {
                 return "Webhook · \(webhook.source): \(webhook.summary)"
             }
             return text.isEmpty ? "\(attachments.count) 个附件" : "你: \(text)"
         case .agentText(let markdown, _):
-            let plain = String(InlineMarkdown.attributed(markdown).characters)
-            return plain.replacingOccurrences(of: "\n", with: " ")
+            return MessageRenderCache.shared.plainPreviewText(for: markdown)
         case .liveRunStatus(_, let currentStep, _, _, let isCompleted):
             return (isCompleted ? "已完成: " : "正在执行: ") + currentStep
         case .reviewGate(_, let title, _, _, _, _, let status):
             return "[\(status.localizedLabel)] \(title)"
         case .blockerQuestion(_, let prompt, _, let selectedOption):
-            let plain = String(InlineMarkdown.attributed(prompt).characters)
+            let plain = MessageRenderCache.shared.plainPreviewText(for: prompt)
             return (selectedOption == nil ? "[需要决定] " : "[已回复] ") + plain
         case .wakeupDivider(_, let title):
             let clean = title?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -843,12 +882,37 @@ extension ChatMessageItem {
 
 // MARK: - Workspace switcher
 
-private struct WorkspaceSwitcherView: View {
+struct WorkspaceSwitcherView: View {
     let workspace: WorkspaceSwitcherModel
     let mode: MulticaDataSourceMode
     let isSyncing: Bool
 
+    #if os(iOS)
+    @State private var isShowingPickerSheet = false
+    #endif
+
     var body: some View {
+        #if os(iOS)
+        Button {
+            isShowingPickerSheet = true
+        } label: {
+            switcherLabel
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("切换 Workspace，当前：\(workspace.activeProfile?.name ?? "Multica")")
+        .accessibilityHint("轻点以查看并切换工作区")
+        .accessibilityIdentifier("workspaceSwitcherButton")
+        .sheet(isPresented: $isShowingPickerSheet) {
+            WorkspacePickerSheet(
+                workspace: workspace,
+                mode: mode,
+                isSyncing: isSyncing
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        #else
         Menu {
             Section("Workspace") {
                 ForEach(workspace.profiles) { profile in
@@ -863,43 +927,67 @@ private struct WorkspaceSwitcherView: View {
                     }
                 }
             }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .foregroundStyle(Color.accentColor)
-
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(workspace.activeProfile?.name ?? "Multica")
-                        .font(.callout)
-                        .fontWeight(.semibold)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+            if let onRefresh = workspace.onRefresh {
+                Divider()
+                Button {
+                    onRefresh()
+                } label: {
+                    Label("刷新工作区列表", systemImage: "arrow.clockwise")
                 }
-
-                Spacer(minLength: 4)
-
-                if isSyncing {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                .disabled(workspace.isDiscovering)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(RoundedRectangle(cornerRadius: 8))
+        } label: {
+            switcherLabel
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .disabled(workspace.profiles.isEmpty)
         .accessibilityLabel("切换 Workspace")
+        #endif
+    }
+
+    private var switcherLabel: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "square.stack.3d.up.fill")
+                .foregroundStyle(Color.accentColor)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(workspace.activeProfile?.name ?? "Multica")
+                    .font(.callout)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if isSyncing || workspace.isDiscovering {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        #if os(iOS)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+        #else
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        #endif
     }
 
     private var subtitle: String {
@@ -910,6 +998,147 @@ private struct WorkspaceSwitcherView: View {
         return "\(workspaceLabel) · \(mode.displayLabel)"
     }
 }
+
+#if os(iOS)
+private struct WorkspacePickerSheet: View {
+    let workspace: WorkspaceSwitcherModel
+    let mode: MulticaDataSourceMode
+    let isSyncing: Bool
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let error = workspace.errorMessage, !error.isEmpty {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Section {
+                    if workspace.profiles.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("暂未配置 Workspace")
+                                .font(.callout)
+                                .fontWeight(.medium)
+                            Text("请前往“服务器与连接设置”登录或添加工作区。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 6)
+                    } else {
+                        ForEach(workspace.profiles) { profile in
+                            let isActive = profile.id == workspace.activeProfile?.id
+                            Button {
+                                dismiss()
+                                if !isActive {
+                                    workspace.onSelect(profile)
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    let isCloud = profile.baseURL.host?.lowercased() == ServerProfile.defaultCloudBaseURL.host?.lowercased()
+                                    Image(systemName: isCloud ? "cloud.fill" : "server.rack")
+                                        .font(.callout)
+                                        .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                                        .frame(width: 24)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(profile.name)
+                                            .font(.body)
+                                            .fontWeight(isActive ? .semibold : .regular)
+                                            .foregroundStyle(.primary)
+
+                                        HStack(spacing: 6) {
+                                            if !profile.workspaceDisplayLabel.isEmpty {
+                                                Text(profile.workspaceDisplayLabel)
+                                                    .font(.caption.monospaced())
+                                            }
+                                            Text(profile.baseURL.host ?? profile.baseURL.absoluteString)
+                                                .font(.caption)
+                                        }
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    }
+
+                                    Spacer(minLength: 8)
+
+                                    if isActive {
+                                        Image(systemName: "checkmark")
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                            .accessibilityLabel("当前已选中")
+                                    }
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("workspaceOption_\(profile.workspaceId)")
+                        }
+                    }
+                } header: {
+                    Text(mode == .mock ? "演示工作区 (\(workspace.profiles.count))" : "可用工作区 (\(workspace.profiles.count))")
+                } footer: {
+                    if workspace.profiles.count == 1 {
+                        Text(
+                            mode == .live
+                                ? "当前仅检测到 1 个工作区。点按下方“刷新工作区列表”以从服务器拉取全部工作区，或在设置中添加其他服务器。"
+                                : "在设置中可切换至 Live 模式连接真实 Multica 服务器。"
+                        )
+                    }
+                }
+
+                Section {
+                    if let onRefresh = workspace.onRefresh {
+                        Button {
+                            onRefresh()
+                        } label: {
+                            HStack {
+                                Label("刷新远程工作区列表", systemImage: "arrow.clockwise")
+                                Spacer()
+                                if workspace.isDiscovering {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                }
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .disabled(workspace.isDiscovering || isSyncing)
+                    }
+
+                    if let onOpenSettings = workspace.onOpenSettings {
+                        Button {
+                            dismiss()
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(250))
+                                onOpenSettings()
+                            }
+                        } label: {
+                            Label("管理服务器与连接设置…", systemImage: "gearshape")
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("切换 Workspace")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
 
 // MARK: - Local runtime footer
 
@@ -960,7 +1189,7 @@ private struct LocalRuntimeStatusView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
-        .background(.bar)
+        .background(Color(.secondarySystemGroupedBackground))
         .accessibilityElement(children: .combine)
     }
 

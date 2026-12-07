@@ -82,6 +82,10 @@ private struct AgentRosterRow: View {
             } label: {
                 Image(systemName: "arrow.up.forward.app")
                     .font(.caption)
+                    #if os(iOS)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    #endif
             }
             .buttonStyle(.borderless)
             .help("在 Multica 中打开此 Agent")
@@ -142,6 +146,10 @@ private struct RuntimeCapacityRow: View {
                 } label: {
                     Image(systemName: "arrow.up.forward.app")
                         .font(.caption)
+                        #if os(iOS)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.borderless)
                 .help("在 Multica 中打开此 Runtime")

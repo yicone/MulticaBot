@@ -7,8 +7,6 @@ import MulticaCore
 @main
 struct MulticaBotApp: App {
     @State private var coordinator: MulticaSyncCoordinator
-    @State private var workspaceProfiles: [ServerProfile] = []
-    @State private var activeWorkspaceId: UUID?
 
     #if os(macOS)
     @NSApplicationDelegateAdaptor(MacAppDelegate.self) private var appDelegate
@@ -54,17 +52,6 @@ struct MulticaBotApp: App {
         return min(override ?? 700, 60_000) * 1_000_000
     }
 
-    /// Fallback demo profiles shown in the sidebar workspace switcher when in Mock mode and
-    /// no real profiles have been saved yet.
-    private static let demoProfiles: [ServerProfile] = [
-        MockMulticaService.sampleServerProfile,
-        ServerProfile.selfHosted(
-            name: "Self-hosted (Demo)",
-            baseURL: URL(string: "https://multica.example.internal") ?? ServerProfile.defaultCloudBaseURL,
-            workspaceId: "ws-demo-selfhosted"
-        ),
-    ]
-
     var body: some Scene {
         #if os(macOS)
         // No root min-width frame: the Inspector column is added on top of the root's minimum,
@@ -93,7 +80,7 @@ struct MulticaBotApp: App {
                 coordinator: coordinator,
                 daemonMonitor: platform.daemonMonitor,
                 onProfilesChanged: {
-                    Task { await refreshWorkspaces() }
+                    Task { await coordinator.refreshAvailableWorkspaces() }
                 }
             )
         }
@@ -115,43 +102,35 @@ struct MulticaBotApp: App {
             coordinator: coordinator,
             workspace: WorkspaceSwitcherModel(
                 profiles: effectiveWorkspaceProfiles,
-                activeProfileId: activeWorkspaceId ?? effectiveWorkspaceProfiles.first?.id,
+                activeProfileId: coordinator.activeWorkspaceProfile?.id ?? effectiveWorkspaceProfiles.first?.id,
+                isDiscovering: coordinator.isDiscoveringWorkspaces,
+                errorMessage: coordinator.workspaceSwitchError,
+                onRefresh: coordinator.mode == .live ? {
+                    Task { await coordinator.discoverRemoteWorkspaces() }
+                } : nil,
                 onSelect: selectWorkspace
             ),
-            localRuntimeId: coordinator.mode == .mock ? MockMulticaService.sampleRuntimes.first?.id : nil,
+            localRuntimeId: coordinator.mode == .mock ? coordinator.runtimeStore.runtimes.first?.id : nil,
             onProfilesChanged: {
-                Task { await refreshWorkspaces() }
+                Task { await coordinator.refreshAvailableWorkspaces() }
             }
         )
         .task {
             await coordinator.bootstrap()
-            await refreshWorkspaces()
         }
     }
 
     private var effectiveWorkspaceProfiles: [ServerProfile] {
-        if !workspaceProfiles.isEmpty {
-            return workspaceProfiles
+        if !coordinator.availableWorkspaces.isEmpty {
+            return coordinator.availableWorkspaces
         }
-        return coordinator.mode == .mock ? Self.demoProfiles : []
-    }
-
-    private func refreshWorkspaces() async {
-        workspaceProfiles = await coordinator.authManager.listProfiles()
-        activeWorkspaceId = await coordinator.authManager.activeProfile()?.id
+        return coordinator.mode == .mock ? MockMulticaService.demoServerProfiles : []
     }
 
     private func selectWorkspace(_ profile: ServerProfile) {
         Task {
-            // Only persist real saved profiles; ignore demo placeholder switches in Mock mode.
-            let stored = await coordinator.authManager.listProfiles()
-            if stored.contains(where: { $0.id == profile.id }) {
-                activeWorkspaceId = profile.id
-                try? await coordinator.switchProfile(profile, switchToLive: false)
-                await refreshWorkspaces()
-            } else {
-                activeWorkspaceId = profile.id
-            }
+            coordinator.clearWorkspaceSwitchError()
+            _ = try? await coordinator.switchProfile(profile, switchToLive: false)
         }
     }
 }

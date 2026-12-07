@@ -109,8 +109,11 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
 
     private func observe() {
         withObservationTracking {
-            _ = chatStore.pendingReviews
+            // Observe coarse `summaryRevision` instead of rescanning all messages on
+            // every streaming token delta.
+            _ = chatStore.summaryRevision
             _ = chatStore.isLoading
+            _ = chatStore.isSwitchingWorkspace
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.syncPendingReviews()
@@ -120,6 +123,12 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
     }
 
     private func syncPendingReviews() {
+        // Switching workspace swaps the entire thread list; reset baseline so existing
+        // historical gates in the destination workspace are not announced as brand-new.
+        if chatStore.isSwitchingWorkspace {
+            announcedIssueKeys = nil
+            return
+        }
         // Threads arrive before their messages during the first load; a baseline taken in
         // between would announce every gate that was already pending.
         guard !chatStore.isLoading, !chatStore.threads.isEmpty else { return }

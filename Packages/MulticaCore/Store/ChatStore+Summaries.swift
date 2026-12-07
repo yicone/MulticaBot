@@ -62,9 +62,13 @@ public struct PendingReviewSummary: Identifiable, Sendable, Hashable {
 }
 
 public extension ChatStore {
-    /// Every run across threads, newest first, with its lifecycle phase.
+    /// Every run across threads, newest first, with its lifecycle phase (revision-cached).
     var runActivitySnapshots: [RunActivitySnapshot] {
-        threads
+        let _ = (threads.count, messagesByThread.count, summaryRevision)
+        if let cached = cachedRunActivitySnapshots, cached.revision == leadDispatchDataRevision {
+            return cached.items
+        }
+        let computed = threads
             .flatMap { thread in
                 Self.snapshots(
                     in: thread,
@@ -74,6 +78,8 @@ public extension ChatStore {
             }
             .sorted { $0.createdAt > $1.createdAt }
             .map(\.snapshot)
+        cachedRunActivitySnapshots = (leadDispatchDataRevision, computed)
+        return computed
     }
 
     /// Runs that are still executing.
@@ -81,9 +87,13 @@ public extension ChatStore {
         runActivitySnapshots.filter { $0.phase == .running }
     }
 
-    /// Pending review gates across threads, newest first.
+    /// Pending review gates across threads, newest first (revision-cached).
     var pendingReviews: [PendingReviewSummary] {
-        threads
+        let _ = (threads.count, messagesByThread.count, summaryRevision)
+        if let cached = cachedPendingReviews, cached.revision == leadDispatchDataRevision {
+            return cached.items
+        }
+        let computed = threads
             .flatMap { thread in
                 messages(for: thread.id).compactMap { item -> PendingReviewSummary? in
                     guard case .reviewGate(
@@ -112,6 +122,8 @@ public extension ChatStore {
                 }
             }
             .sorted { $0.createdAt > $1.createdAt }
+        cachedPendingReviews = (leadDispatchDataRevision, computed)
+        return computed
     }
 
     /// The default Lead Agent thread that quick dispatch targets.

@@ -10,11 +10,27 @@ import Foundation
 public struct MockMulticaService: MulticaServiceProtocol, Sendable {
     public let stepDelayNanoseconds: UInt64
 
-    /// Tracks generated run/issue IDs, issue titles, and active simulated runs for steering.
+    /// Tracks generated run/issue IDs, issue titles, active workspace, and active simulated runs for steering.
     private let simulationState = MockSimulationState()
+    private let workspaceLock = NSLock()
+    private final class WorkspaceBox: @unchecked Sendable {
+        var workspaceId: String = MockMulticaService.sampleServerProfile.workspaceId
+    }
+    private let workspaceBox = WorkspaceBox()
 
     public init(stepDelayNanoseconds: UInt64 = 180_000_000) {
         self.stepDelayNanoseconds = stepDelayNanoseconds
+    }
+
+    public var activeWorkspaceId: String {
+        workspaceLock.withLock { workspaceBox.workspaceId }
+    }
+
+    public func setActiveWorkspaceId(_ workspaceId: String) {
+        let trimmed = workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        workspaceLock.withLock {
+            workspaceBox.workspaceId = trimmed.isEmpty ? Self.sampleServerProfile.workspaceId : trimmed
+        }
     }
 
     public static let referenceDate = Date(timeIntervalSince1970: 1_764_800_000)
@@ -28,6 +44,21 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
             workspaceId: "ws-demo-multica",
             workspaceSlug: "demo-workspace"
         )
+    }
+
+    public static var sampleSelfHostedProfile: ServerProfile {
+        ServerProfile(
+            id: deterministicUUID("10000000-0000-0000-0000-000000000002"),
+            name: "Self-hosted Lab (Demo)",
+            baseURL: URL(string: "https://multica.example.internal") ?? ServerProfile.defaultCloudBaseURL,
+            apiToken: "",
+            workspaceId: "ws-demo-selfhosted",
+            workspaceSlug: "selfhosted-lab"
+        )
+    }
+
+    public static var demoServerProfiles: [ServerProfile] {
+        [sampleServerProfile, sampleSelfHostedProfile]
     }
 
     public static let sampleRuntimes: [RuntimeNode] = [
@@ -268,20 +299,184 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         }
     }
 
+    // MARK: - Self-Hosted Demo Workspace Dataset
+
+    public static let selfHostedRuntimes: [RuntimeNode] = [
+        RuntimeNode(
+            id: "rt-homelab-studio",
+            hostname: "homelab-mac-studio",
+            os: "macOS 15.3",
+            status: .online,
+            activeRunCount: 2,
+            maxConcurrency: 6
+        ),
+        RuntimeNode(
+            id: "rt-k8s-worker-01",
+            hostname: "k8s-worker-01.internal",
+            os: "Ubuntu 24.04",
+            status: .online,
+            activeRunCount: 1,
+            maxConcurrency: 4
+        ),
+    ]
+
+    public static let selfHostedAgents: [AgentContact] = [
+        AgentContact(
+            id: "agent-infra-lead",
+            name: "Infra Lead",
+            role: "claude",
+            model: "claude-opus-4",
+            runtimeId: "rt-homelab-studio",
+            status: .idle,
+            avatarSymbol: "server.rack",
+            avatarEmoji: "🛠️",
+            descriptionText: "负责私有集群升级、部署编排与灰度发布决策。",
+            thinkingLevel: "high",
+            runtimeMode: "local",
+            skills: ["kubernetes", "terraform", "rollout"],
+            ownerName: "Platform Team",
+            visibility: "workspace"
+        ),
+        AgentContact(
+            id: "agent-k8s-op",
+            name: "K8s Operator",
+            role: "codex",
+            model: "gpt-5-codex",
+            runtimeId: "rt-k8s-worker-01",
+            status: .waitingReview,
+            avatarSymbol: "cube.transparent",
+            avatarEmoji: "🚢",
+            descriptionText: "自动化执行集群巡检、Helm Chart 升级与回滚校验。",
+            thinkingLevel: "medium",
+            runtimeMode: "local",
+            skills: ["helm", "k8s", "prometheus"],
+            ownerName: "Platform Team",
+            visibility: "workspace"
+        ),
+    ]
+
+    public static let selfHostedThreads: [ChatThread] = [
+        ChatThread(
+            id: "thread-infra-lead",
+            title: "Infra Lead",
+            isGroup: false,
+            kind: .directChat,
+            participants: [selfHostedAgents[0]],
+            activeIssueId: "INFRA-209",
+            unreadCount: 1,
+            lastActivityAt: referenceDate.addingTimeInterval(-45),
+            isPinned: true
+        ),
+        ChatThread(
+            id: "issue:INFRA-209",
+            title: "Upgrade Ingress NGINX to v1.12 with canary verification",
+            isGroup: false,
+            kind: .issue,
+            participants: [selfHostedAgents[1]],
+            activeIssueId: "INFRA-209",
+            issueIdentifier: "INFRA-209",
+            unreadCount: 1,
+            lastActivityAt: referenceDate.addingTimeInterval(-120)
+        ),
+        ChatThread(
+            id: "thread-platform-squad",
+            title: "Platform Ops Squad",
+            isGroup: true,
+            kind: .squad,
+            participants: selfHostedAgents,
+            activeIssueId: nil,
+            unreadCount: 0,
+            lastActivityAt: referenceDate.addingTimeInterval(-600)
+        ),
+    ]
+
+    public static func selfHostedMessages(for threadId: String) -> [ChatMessageItem] {
+        switch threadId {
+        case "thread-infra-lead":
+            return [
+                .userPrompt(
+                    id: deterministicUUID("30000000-0000-0000-0000-000000000001"),
+                    createdAt: referenceDate.addingTimeInterval(-320),
+                    text: "帮我看下集群 Ingress 升级方案，给出灰度策略建议。"
+                ),
+                .agentText(
+                    id: deterministicUUID("30000000-0000-0000-0000-000000000002"),
+                    createdAt: referenceDate.addingTimeInterval(-180),
+                    senderAgentId: "agent-infra-lead",
+                    senderName: "Infra Lead",
+                    markdown: """
+                    已完成预检，当前 `homelab-mac-studio` 与 `k8s-worker-01` 均处于健康在线状态。
+
+                    ```yaml
+                    strategy:
+                      canaryWeight: 10
+                      verifyLatencyP99Ms: 120
+                    ```
+
+                    请问你希望按哪种方案推进下一步？
+
+                    A. 10% 灰度放量并持续观测 15 分钟（推荐）
+                    B. 直接全量切换并保留一键回滚快照
+                    C. 仅在 staging 环境演练，暂不动生产流量
+                    """,
+                    isStreaming: false
+                ),
+            ]
+        case "issue:INFRA-209":
+            return [
+                .reviewGate(
+                    id: deterministicUUID("30000000-0000-0000-0000-000000000011"),
+                    createdAt: referenceDate.addingTimeInterval(-120),
+                    senderAgentId: "agent-k8s-op",
+                    senderName: "K8s Operator",
+                    issueId: "INFRA-209",
+                    title: "Upgrade Ingress NGINX to v1.12 with canary verification",
+                    filesChanged: 4,
+                    additions: 86,
+                    deletions: 21,
+                    summary: "Updated Helm values, canary weight policy, and automated rollback smoke tests.",
+                    status: .pending
+                ),
+            ]
+        case "thread-platform-squad":
+            return [
+                .agentText(
+                    id: deterministicUUID("30000000-0000-0000-0000-000000000021"),
+                    createdAt: referenceDate.addingTimeInterval(-600),
+                    senderAgentId: "agent-infra-lead",
+                    senderName: "Infra Lead",
+                    markdown: "Self-hosted Lab 集群巡检完成，所有节点运行正常。",
+                    isStreaming: false
+                ),
+            ]
+        default:
+            return []
+        }
+    }
+
     public func fetchAgents() async throws -> [AgentContact] {
-        Self.sampleAgents
+        activeWorkspaceId == Self.sampleSelfHostedProfile.workspaceId
+            ? Self.selfHostedAgents
+            : Self.sampleAgents
     }
 
     public func fetchRuntimes() async throws -> [RuntimeNode] {
-        Self.sampleRuntimes
+        activeWorkspaceId == Self.sampleSelfHostedProfile.workspaceId
+            ? Self.selfHostedRuntimes
+            : Self.sampleRuntimes
     }
 
     public func fetchThreads() async throws -> [ChatThread] {
-        Self.sampleThreads
+        activeWorkspaceId == Self.sampleSelfHostedProfile.workspaceId
+            ? Self.selfHostedThreads
+            : Self.sampleThreads
     }
 
     public func fetchMessages(for threadId: String) async throws -> [ChatMessageItem] {
-        Self.sampleMessages(for: threadId)
+        if activeWorkspaceId == Self.sampleSelfHostedProfile.workspaceId {
+            return Self.selfHostedMessages(for: threadId)
+        }
+        return Self.sampleMessages(for: threadId)
     }
 
     public func sendMessage(
@@ -292,9 +487,11 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         let trimmedPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachmentCount = attachments.count
         let delay = stepDelayNanoseconds
-        let primaryAgent = Self.sampleThreads
+        let allMockThreads = Self.sampleThreads + Self.selfHostedThreads
+        let allMockAgents = Self.sampleAgents + Self.selfHostedAgents
+        let primaryAgent = allMockThreads
             .first(where: { $0.id == threadId })?
-            .primaryAgent ?? Self.sampleAgents[0]
+            .primaryAgent ?? allMockAgents[0]
 
         let agentId = primaryAgent.id
         let agentName = primaryAgent.name
@@ -501,9 +698,11 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         let trimmedPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachmentCount = attachments.count
         let delay = stepDelayNanoseconds
-        let primaryAgent = Self.sampleThreads
+        let allMockThreads = Self.sampleThreads + Self.selfHostedThreads
+        let allMockAgents = Self.sampleAgents + Self.selfHostedAgents
+        let primaryAgent = allMockThreads
             .first(where: { $0.id == threadId })?
-            .primaryAgent ?? Self.sampleAgents[0]
+            .primaryAgent ?? allMockAgents[0]
 
         let agentId = primaryAgent.id
         let agentName = primaryAgent.name

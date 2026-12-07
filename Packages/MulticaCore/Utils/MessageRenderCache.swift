@@ -1,0 +1,247 @@
+import Foundation
+
+/// Parsed block segment of a message's Markdown body (prose vs fenced code block).
+public enum CachedMarkdownSegment: Equatable, Hashable, Sendable {
+    case prose(String)
+    case code(String)
+}
+
+/// Pure, bounded, thread-safe in-memory cache for expensive message rendering and text processing
+/// work (fenced code splitting, plain-text sidebar previews, inline Markdown stripping, and
+/// per-message classification / option-prompt / webhook-envelope lookups).
+///
+/// Backed by `NSCache` so memory automatically stays bounded under iOS memory pressure without
+/// ever doing synchronous work on unchanged rows during scrolling or streaming deltas.
+public final class MessageRenderCache: @unchecked Sendable {
+    public static let shared = MessageRenderCache()
+
+    private final class SegmentBox {
+        let segments: [CachedMarkdownSegment]
+        init(_ segments: [CachedMarkdownSegment]) { self.segments = segments }
+    }
+
+    private final class PreviewBox {
+        let text: String
+        init(_ text: String) { self.text = text }
+    }
+
+    private final class WebhookBox {
+        let envelope: WebhookEnvelope?
+        init(_ envelope: WebhookEnvelope?) { self.envelope = envelope }
+    }
+
+    private final class ClassificationBox {
+        let classification: MessageSignalClassification
+        init(_ classification: MessageSignalClassification) { self.classification = classification }
+    }
+
+    private final class OptionPromptBox {
+        let prompt: AgentOptionPrompt?
+        init(_ prompt: AgentOptionPrompt?) { self.prompt = prompt }
+    }
+
+    private let segmentCache: NSCache<NSString, SegmentBox> = {
+        let cache = NSCache<NSString, SegmentBox>()
+        cache.countLimit = 400
+        return cache
+    }()
+
+    private let previewCache: NSCache<NSString, PreviewBox> = {
+        let cache = NSCache<NSString, PreviewBox>()
+        cache.countLimit = 500
+        return cache
+    }()
+
+    private let webhookCache: NSCache<NSString, WebhookBox> = {
+        let cache = NSCache<NSString, WebhookBox>()
+        cache.countLimit = 400
+        return cache
+    }()
+
+    private let classificationCache: NSCache<NSString, ClassificationBox> = {
+        let cache = NSCache<NSString, ClassificationBox>()
+        cache.countLimit = 800
+        return cache
+    }()
+
+    private let optionPromptCache: NSCache<NSString, OptionPromptBox> = {
+        let cache = NSCache<NSString, OptionPromptBox>()
+        cache.countLimit = 600
+        return cache
+    }()
+
+    private static let markdownLinkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\[([^\]]+)\]\(([^)]+)\)"#,
+        options: []
+    )
+
+    public init() {}
+
+    public func clearAll() {
+        segmentCache.removeAllObjects()
+        previewCache.removeAllObjects()
+        webhookCache.removeAllObjects()
+        classificationCache.removeAllObjects()
+        optionPromptCache.removeAllObjects()
+    }
+
+    // MARK: - Markdown Segments
+
+    /// Splits `markdown` into alternating `.prose` and `.code` segments on ``` fences,
+    /// returning a cached parse for completed or repeated strings.
+    public func markdownSegments(for markdown: String) -> [CachedMarkdownSegment] {
+        let key = markdown as NSString
+        if let cached = segmentCache.object(forKey: key) {
+            return cached.segments
+        }
+        let parsed = Self.parseMarkdownSegments(markdown)
+        segmentCache.setObject(SegmentBox(parsed), forKey: key)
+        return parsed
+    }
+
+    public static func parseMarkdownSegments(_ markdown: String) -> [CachedMarkdownSegment] {
+        let parts = markdown.components(separatedBy: "```")
+        var segments: [CachedMarkdownSegment] = []
+        segments.reserveCapacity(parts.count)
+        for (index, part) in parts.enumerated() {
+            if index.isMultiple(of: 2) {
+                let prose = part.trimmingCharacters(in: .newlines)
+                if !prose.isEmpty {
+                    segments.append(.prose(prose))
+                }
+            } else {
+                segments.append(.code(strippingLanguageTag(from: part)))
+            }
+        }
+        return segments.isEmpty ? [.prose("")] : segments
+    }
+
+    private static func strippingLanguageTag(from block: String) -> String {
+        guard let newline = block.firstIndex(of: "\n") else {
+            return block.trimmingCharacters(in: .newlines)
+        }
+        let firstLine = block[block.startIndex..<newline]
+        let isLanguageTag = !firstLine.contains(" ") && firstLine.count <= 20
+        let body = isLanguageTag ? block[block.index(after: newline)...] : block[...]
+        return String(body).trimmingCharacters(in: .newlines)
+    }
+
+    // MARK: - Fast Plain-Text Preview (No cmark-gfm / AttributedString overhead)
+
+    /// Fast plain-text one-line summary for thread list rows without invoking Foundation's
+    /// `AttributedString(markdown:)` C parser on the main thread during scroll ticks.
+    public func plainPreviewText(for markdown: String) -> String {
+        let key = markdown as NSString
+        if let cached = previewCache.object(forKey: key) {
+            return cached.text
+        }
+        let plain = Self.stripInlineMarkdownToSingleLine(markdown)
+        previewCache.setObject(PreviewBox(plain), forKey: key)
+        return plain
+    }
+
+    public static func stripInlineMarkdownToSingleLine(_ source: String) -> String {
+        guard !source.isEmpty else { return "" }
+        // Bound work for very large messages: a single-line sidebar preview only ever needs
+        // the leading slice of text.
+        let prefixSlice = source.count > 400 ? String(source.prefix(400)) : source
+        var text = MessageTextSanitizer.normalizeRedundantMailtoLinks(prefixSlice)
+
+        if text.contains("]("), let regex = markdownLinkRegex {
+            let ns = text as NSString
+            text = regex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(location: 0, length: ns.length),
+                withTemplate: "$1"
+            )
+        }
+
+        text = text
+            .replacingOccurrences(of: "```", with: " ")
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "~~", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+
+        var collapsed = ""
+        collapsed.reserveCapacity(min(text.count, 220))
+        var lastWasSpace = true
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                if !lastWasSpace {
+                    collapsed.append(" ")
+                    lastWasSpace = true
+                }
+            } else {
+                collapsed.unicodeScalars.append(scalar)
+                lastWasSpace = false
+            }
+            if collapsed.count >= 220 {
+                break
+            }
+        }
+        return collapsed.trimmingCharacters(in: .whitespaces)
+    }
+
+    // MARK: - Webhook Envelope Cache
+
+    public func webhookEnvelope(for rawText: String) -> WebhookEnvelope? {
+        // Fast reject: ordinary prompts never carry the webhook marker.
+        guard rawText.contains("Webhook") || rawText.contains("[Webhook") || rawText.hasPrefix("⚡") else {
+            return nil
+        }
+        let key = rawText as NSString
+        if let cached = webhookCache.object(forKey: key) {
+            return cached.envelope
+        }
+        let parsed = WebhookEnvelope.parse(from: rawText)
+        webhookCache.setObject(WebhookBox(parsed), forKey: key)
+        return parsed
+    }
+
+    // MARK: - Message Classification Cache
+
+    public func classification(
+        for item: ChatMessageItem,
+        thread: ChatThread?
+    ) -> MessageSignalClassification {
+        // Never cache actively streaming text because content changes every token.
+        if case .agentText(_, true) = item.content {
+            return MessageSignalClassifier.classify(item, in: thread)
+        }
+        let key = Self.cacheKey(for: item, salt: thread?.id ?? "") as NSString
+        if let cached = classificationCache.object(forKey: key) {
+            return cached.classification
+        }
+        let computed = MessageSignalClassifier.classify(item, in: thread)
+        classificationCache.setObject(ClassificationBox(computed), forKey: key)
+        return computed
+    }
+
+    // MARK: - Extracted Option Prompt Cache
+
+    public func extractedOptionPrompt(for item: ChatMessageItem) -> AgentOptionPrompt? {
+        guard case .agentText(_, false) = item.content else {
+            return nil
+        }
+        let key = Self.cacheKey(for: item, salt: "opt") as NSString
+        if let cached = optionPromptCache.object(forKey: key) {
+            return cached.prompt
+        }
+        let computed = AgentOptionPromptExtractor.extract(from: item)
+        optionPromptCache.setObject(OptionPromptBox(computed), forKey: key)
+        return computed
+    }
+
+    private static func cacheKey(for item: ChatMessageItem, salt: String) -> String {
+        var hasher = Hasher()
+        hasher.combine(item.id)
+        hasher.combine(item.content)
+        hasher.combine(item.messageKind)
+        hasher.combine(salt)
+        return "\(item.id.uuidString):\(hasher.finalize())"
+    }
+}

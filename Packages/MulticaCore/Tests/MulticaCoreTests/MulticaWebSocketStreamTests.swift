@@ -12,6 +12,7 @@ actor ScriptedWebSocketConnection: WebSocketConnecting {
     private var steps: [Step]
     private(set) var sentMessages: [WebSocketMessage] = []
     private(set) var closedCount: Int = 0
+    var hasDeliveredAllMessages: Bool { steps.isEmpty }
 
     init(steps: [Step]) {
         self.steps = steps

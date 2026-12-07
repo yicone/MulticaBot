@@ -2,7 +2,7 @@ import SwiftUI
 import MulticaCore
 
 /// User prompt and agent reply bubbles (SPEC.md §2.2).
-public struct ChatBubbleView: View {
+public struct ChatBubbleView: View, Equatable {
     public enum Role: Sendable, Equatable {
         case user(text: String, attachmentCount: Int)
         case agent(senderName: String?, markdown: String, isStreaming: Bool)
@@ -67,7 +67,7 @@ public struct ChatBubbleView: View {
 
 // MARK: - User
 
-private struct UserPromptBubble: View {
+private struct UserPromptBubble: View, Equatable {
     let text: String
     let attachmentCount: Int
     let createdAt: Date
@@ -136,6 +136,14 @@ private struct AgentReplyBubble: View {
         Array(signalTags.filter { $0 != .general && $0 != .milestone }.prefix(2))
     }
 
+    private var bubbleFill: Color {
+        #if os(iOS)
+        Color(.secondarySystemBackground)
+        #else
+        Color.secondary.opacity(0.12)
+        #endif
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
             AgentAvatarView(
@@ -182,9 +190,10 @@ private struct AgentReplyBubble: View {
                     isStreaming: isStreaming,
                     isAnimatingCaret: shouldAnimate
                 )
+                .equatable()
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+                .background(bubbleFill, in: RoundedRectangle(cornerRadius: 14))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14)
                         .strokeBorder(
@@ -222,13 +231,15 @@ private struct StreamingBadge: View {
 }
 
 /// Renders prose with inline Markdown and fenced code blocks as monospaced boxes.
-private struct MarkdownMessageBody: View {
+private struct MarkdownMessageBody: View, Equatable {
     let markdown: String
     let isStreaming: Bool
     let isAnimatingCaret: Bool
 
     var body: some View {
-        let segments = MarkdownSegment.parse(markdown)
+        let segments = isStreaming
+            ? MessageRenderCache.parseMarkdownSegments(markdown)
+            : MessageRenderCache.shared.markdownSegments(for: markdown)
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
                 let isLast = index == segments.count - 1
@@ -247,7 +258,7 @@ private struct MarkdownMessageBody: View {
     }
 }
 
-private struct ProseText: View {
+private struct ProseText: View, Equatable {
     let source: String
     let showsCaret: Bool
     let isAnimatingCaret: Bool
@@ -276,7 +287,7 @@ private struct ProseText: View {
     }
 }
 
-private struct CodeBlockText: View {
+private struct CodeBlockText: View, Equatable {
     let code: String
 
     var body: some View {
@@ -287,38 +298,6 @@ private struct CodeBlockText: View {
                 .padding(8)
         }
         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-    }
-}
-
-enum MarkdownSegment: Equatable {
-    case prose(String)
-    case code(String)
-
-    /// Splits on ``` fences. An unterminated fence (mid-stream) is still treated as code.
-    static func parse(_ markdown: String) -> [MarkdownSegment] {
-        let parts = markdown.components(separatedBy: "```")
-        var segments: [MarkdownSegment] = []
-        for (index, part) in parts.enumerated() {
-            if index.isMultiple(of: 2) {
-                let prose = part.trimmingCharacters(in: .newlines)
-                if !prose.isEmpty {
-                    segments.append(.prose(prose))
-                }
-            } else {
-                segments.append(.code(strippingLanguageTag(from: part)))
-            }
-        }
-        return segments.isEmpty ? [.prose("")] : segments
-    }
-
-    private static func strippingLanguageTag(from block: String) -> String {
-        guard let newline = block.firstIndex(of: "\n") else {
-            return block.trimmingCharacters(in: .newlines)
-        }
-        let firstLine = block[block.startIndex..<newline]
-        let isLanguageTag = !firstLine.contains(" ") && firstLine.count <= 20
-        let body = isLanguageTag ? block[block.index(after: newline)...] : block[...]
-        return String(body).trimmingCharacters(in: .newlines)
     }
 }
 

@@ -1273,11 +1273,12 @@ final class StoreIntegrationTests: XCTestCase {
         await coordinator.startEventStream()
 
         for _ in 0..<40 {
+            let deliveredAll = await wsConn.hasDeliveredAllMessages
             let replies = coordinator.chatStore.messages(for: threadId).filter {
                 if case .agentText(let md, false) = $0.content { return md == "构建全部通过。" }
                 return false
             }
-            if !replies.isEmpty && !coordinator.chatStore.activeStreamingThreadIds.contains(threadId) {
+            if deliveredAll && !replies.isEmpty && !coordinator.chatStore.activeStreamingThreadIds.contains(threadId) {
                 break
             }
             try await Task.sleep(nanoseconds: 25_000_000)

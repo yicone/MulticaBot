@@ -171,13 +171,21 @@ public enum AgentOptionPromptExtractor: Sendable {
         let body: String
     }
 
+    private static let letteredOptionRegexes: [NSRegularExpression] = [
+        #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:(?:选项|方案|Option)\s*)?([A-E])(?:\*\*|__)?\s*[\.\)）、:：\-—](?:\*\*|__)?\s*(.+)$"#,
+        #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?[\(\（\[【]\s*(?:(?:选项|方案|Option)\s*)?([A-E])\s*[\)\）\]】](?:\*\*|__)?\s*[:：\-—]?\s*(.+)$"#,
+        #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:选项|方案|Option)\s*([A-E])(?:\*\*|__)?\s+(.+)$"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
+    private static let numberedOptionRegexes: [NSRegularExpression] = [
+        #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:(?:选项|方案|Option)\s*)?([1-5])(?:\*\*|__)?\s*[\.\)）、:：](?:\*\*|__)?\s*(.+)$"#,
+        #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?[\(\（\[【]\s*(?:(?:选项|方案|Option)\s*)?([1-5])\s*[\)\）\]】](?:\*\*|__)?\s*[:：\-—]?\s*(.+)$"#,
+        #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:选项|方案|Option)\s*([1-5])(?:\*\*|__)?\s+(.+)$"#,
+        #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?([①②③④⑤])(?:\*\*|__)?\s*[\.\)）、:：\-—]?\s*(.+)$"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
     private static func extractLetteredPrompt(from lines: [String], messageId: UUID) -> AgentOptionPrompt? {
-        let punctuatedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:(?:选项|方案|Option)\s*)?([A-E])(?:\*\*|__)?\s*[\.\)）、:：\-—](?:\*\*|__)?\s*(.+)$"#
-        let wrappedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?[\(\（\[【]\s*(?:(?:选项|方案|Option)\s*)?([A-E])\s*[\)\）\]】](?:\*\*|__)?\s*[:：\-—]?\s*(.+)$"#
-        let explicitSpacedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:选项|方案|Option)\s*([A-E])(?:\*\*|__)?\s+(.+)$"#
-        let regexes = [punctuatedPattern, wrappedPattern, explicitSpacedPattern].compactMap {
-            try? NSRegularExpression(pattern: $0, options: [.caseInsensitive])
-        }
+        let regexes = Self.letteredOptionRegexes
         guard !regexes.isEmpty else { return nil }
 
         var matchedGroups: [[RawOptionLine]] = []
@@ -244,13 +252,7 @@ public enum AgentOptionPromptExtractor: Sendable {
     ]
 
     private static func extractNumberedDecisionPrompt(from lines: [String], messageId: UUID) -> AgentOptionPrompt? {
-        let punctuatedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:(?:选项|方案|Option)\s*)?([1-5])(?:\*\*|__)?\s*[\.\)）、:：](?:\*\*|__)?\s*(.+)$"#
-        let wrappedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?[\(\（\[【]\s*(?:(?:选项|方案|Option)\s*)?([1-5])\s*[\)\）\]】](?:\*\*|__)?\s*[:：\-—]?\s*(.+)$"#
-        let explicitSpacedPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?(?:选项|方案|Option)\s*([1-5])(?:\*\*|__)?\s+(.+)$"#
-        let circledPattern = #"^(?:(?:#{1,6}|[-*•>])\s+)*(?:\*\*|__)?([①②③④⑤])(?:\*\*|__)?\s*[\.\)）、:：\-—]?\s*(.+)$"#
-        let regexes = [punctuatedPattern, wrappedPattern, explicitSpacedPattern, circledPattern].compactMap {
-            try? NSRegularExpression(pattern: $0, options: [.caseInsensitive])
-        }
+        let regexes = Self.numberedOptionRegexes
         guard !regexes.isEmpty else { return nil }
 
         var matchedGroups: [[RawOptionLine]] = []
@@ -770,12 +772,14 @@ public enum DerivedIssueReferenceExtractor: Sendable {
         return extractReferencedIssueIdentifiers(from: markdown)
     }
 
+    private static let issueReferenceRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_/-])([A-Za-z][A-Za-z0-9]{1,7}-\d{1,6})(?![A-Za-z0-9_-])"#
+    )
+
     /// Extracts deduplicated Issue identifier tokens from text.
     /// Callers MUST verify extracted identifiers against real workspace Issue threads before binding.
     public static func extractReferencedIssueIdentifiers(from text: String) -> [String] {
-        guard !text.isEmpty else { return [] }
-        let pattern = #"(?<![A-Za-z0-9_/-])([A-Za-z][A-Za-z0-9]{1,7}-\d{1,6})(?![A-Za-z0-9_-])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard !text.isEmpty, let regex = issueReferenceRegex else { return [] }
 
         let nsText = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))

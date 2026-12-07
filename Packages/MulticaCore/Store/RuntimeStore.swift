@@ -40,6 +40,11 @@ public final class RuntimeStore {
         self.lastErrorMessage = nil
     }
 
+    public func clearForWorkspaceSwitch() {
+        runtimes = []
+        lastErrorMessage = nil
+    }
+
     public func loadRuntimes() async {
         isLoading = true
         lastErrorMessage = nil

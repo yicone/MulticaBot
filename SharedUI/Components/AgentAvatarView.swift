@@ -37,9 +37,22 @@ final class AgentAvatarImageCache {
             return cached
         }
 
-        if let dataImage = decodeDataURIImage(rawURL) {
-            cache.setObject(dataImage, forKey: rawURL as NSString)
-            return dataImage
+        if let existingTask = inFlight[rawURL] {
+            return await existingTask.value
+        }
+
+        let isDataURI = rawURL.lowercased().hasPrefix("data:image/")
+        if isDataURI {
+            let task = Task.detached(priority: .utility) { () -> PlatformAvatarImage? in
+                Self.decodeDataURIImageOffMain(rawURL)
+            }
+            inFlight[rawURL] = task
+            let image = await task.value
+            inFlight.removeValue(forKey: rawURL)
+            if let image {
+                cache.setObject(image, forKey: rawURL as NSString)
+            }
+            return image
         }
 
         guard let url = URL(string: rawURL),
@@ -48,12 +61,8 @@ final class AgentAvatarImageCache {
             return nil
         }
 
-        if let existingTask = inFlight[rawURL] {
-            return await existingTask.value
-        }
-
         let sessionRef = session
-        let task = Task<PlatformAvatarImage?, Never> {
+        let task = Task.detached(priority: .utility) { () -> PlatformAvatarImage? in
             var request = URLRequest(url: url)
             request.cachePolicy = .returnCacheDataElseLoad
             request.timeoutInterval = 15
@@ -62,7 +71,7 @@ final class AgentAvatarImageCache {
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     return nil
                 }
-                return PlatformAvatarImage(data: data)
+                return Self.decodeImageOffMain(from: data)
             } catch {
                 return nil
             }
@@ -77,17 +86,24 @@ final class AgentAvatarImageCache {
         return image
     }
 
-    private func decodeDataURIImage(_ raw: String) -> PlatformAvatarImage? {
-        let lower = raw.lowercased()
-        guard lower.hasPrefix("data:image/"),
-              let range = raw.range(of: ";base64,", options: [.caseInsensitive]) else {
+    private nonisolated static func decodeDataURIImageOffMain(_ raw: String) -> PlatformAvatarImage? {
+        guard let range = raw.range(of: ";base64,", options: [.caseInsensitive]) else {
             return nil
         }
         let base64String = String(raw[range.upperBound...])
         guard let data = Data(base64Encoded: base64String, options: .ignoreUnknownCharacters) else {
             return nil
         }
-        return PlatformAvatarImage(data: data)
+        return decodeImageOffMain(from: data)
+    }
+
+    private nonisolated static func decodeImageOffMain(from data: Data) -> PlatformAvatarImage? {
+        #if os(iOS)
+        guard let image = UIImage(data: data) else { return nil }
+        return image.preparingForDisplay() ?? image
+        #else
+        return NSImage(data: data)
+        #endif
     }
 }
 

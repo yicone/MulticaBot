@@ -119,6 +119,69 @@ struct ConversationView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
 
+            #if os(macOS)
+            bottomComposerDock(
+                pendingChangeRequest: pendingChangeRequest,
+                linkedDerivedIssues: linkedDerivedIssues
+            )
+            #endif
+        }
+        #if os(iOS)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            bottomComposerDock(
+                pendingChangeRequest: pendingChangeRequest,
+                linkedDerivedIssues: linkedDerivedIssues
+            )
+            .background(Color(.systemBackground))
+        }
+        #endif
+        .navigationTitle(thread.title)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $isShowingWebhookSheet) {
+            if let webhookStore {
+                NavigationStack {
+                    SessionWebhookConfigView(thread: thread, webhookStore: webhookStore)
+                        .navigationTitle("Webhook 触发器")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") {
+                                    isShowingWebhookSheet = false
+                                }
+                            }
+                        }
+                }
+            }
+        }
+        #endif
+        .task(id: thread.id) {
+            // Marks the visible thread read and refreshes messages without flashing cached content.
+            chatStore.selectThread(thread.id)
+            await chatStore.loadMessages(for: thread.id)
+        }
+        .toolbar {
+            if chatStore.mode == .mock {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task {
+                            await chatStore.runDemoSimulation(in: thread.id)
+                        }
+                    } label: {
+                        Label("模拟运行", systemImage: "play.circle")
+                    }
+                    .help("Mock：模拟一次完整的 Agent 运行")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bottomComposerDock(
+        pendingChangeRequest: PendingChangeRequest?,
+        linkedDerivedIssues: [DerivedIssueLink]
+    ) -> some View {
+        VStack(spacing: 0) {
             if let errorMessage = chatStore.lastErrorMessage {
                 ConversationErrorBanner(message: errorMessage) {
                     chatStore.clearError()
@@ -169,45 +232,6 @@ struct ConversationView: View {
                         // `sendPrompt` steers the active run when the thread is running.
                         await chatStore.sendPrompt(draft, attachments: attachments, in: thread.id)
                     }
-                }
-            }
-        }
-        .navigationTitle(thread.title)
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $isShowingWebhookSheet) {
-            if let webhookStore {
-                NavigationStack {
-                    SessionWebhookConfigView(thread: thread, webhookStore: webhookStore)
-                        .navigationTitle("Webhook 触发器")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") {
-                                    isShowingWebhookSheet = false
-                                }
-                            }
-                        }
-                }
-            }
-        }
-        #endif
-        .task(id: thread.id) {
-            // Marks the visible thread read and refreshes messages without flashing cached content.
-            chatStore.selectThread(thread.id)
-            await chatStore.loadMessages(for: thread.id)
-        }
-        .toolbar {
-            if chatStore.mode == .mock {
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        Task {
-                            await chatStore.runDemoSimulation(in: thread.id)
-                        }
-                    } label: {
-                        Label("模拟运行", systemImage: "play.circle")
-                    }
-                    .help("Mock：模拟一次完整的 Agent 运行")
                 }
             }
         }
@@ -289,6 +313,7 @@ private struct ConversationStatusHeader: View {
             Text(status.localizedLabel)
                 .fontWeight(.medium)
                 .foregroundStyle(status.tint)
+                .fixedSize(horizontal: true, vertical: false)
 
             Text(detail)
                 .foregroundStyle(.secondary)
@@ -389,13 +414,24 @@ private struct ConversationStatusHeader: View {
                 }
                 Image(systemName: isWebhookEnabled ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle")
                     .foregroundStyle(isWebhookEnabled ? activeTint : Color.primary.opacity(0.75))
+                #if os(iOS)
+                Text("Webhook")
+                    .fontWeight(isWebhookEnabled ? .semibold : .regular)
+                    .foregroundStyle(isWebhookEnabled ? Color.primary : Color.primary.opacity(0.78))
+                #else
                 Text("Webhook 触发器")
                     .fontWeight(isWebhookEnabled ? .semibold : .regular)
                     .foregroundStyle(isWebhookEnabled ? Color.primary : Color.primary.opacity(0.78))
+                #endif
             }
             .font(.caption)
             .padding(.horizontal, 8)
+            #if os(iOS)
+            .padding(.vertical, 6)
+            .frame(minHeight: 32)
+            #else
             .padding(.vertical, 3.5)
+            #endif
             .background(
                 isWebhookEnabled ? activeTint.opacity(0.13) : Color.primary.opacity(0.06),
                 in: Capsule()
@@ -517,7 +553,12 @@ private struct ConversationErrorBanner: View {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        #if os(iOS)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        #else
                         .padding(4)
+                        #endif
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭错误提示")
@@ -525,7 +566,11 @@ private struct ConversationErrorBanner: View {
             .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
             .padding(.vertical, 8)
             .background(Color.red.opacity(0.08))
+            #if os(iOS)
+            .background(Color(.secondarySystemGroupedBackground))
+            #else
             .background(.bar)
+            #endif
         }
     }
 }
@@ -574,8 +619,12 @@ private struct MessageListView: View {
     /// Whether the reader is at the end of the thread, and the viewport's last height.
     /// Only read from the callbacks below, so writing it never invalidates the body.
     @State private var follow = BottomFollowState()
+    #if os(iOS)
+    @State private var window = MessageWindow(minimumCount: 60)
+    #else
     @State private var window = MessageWindow()
     @State private var hoveredOptionMessageId: UUID?
+    #endif
 
     private var visibleMessages: ArraySlice<ChatMessageItem> {
         messages[window.visibleRange(of: messages.count)]
@@ -634,6 +683,7 @@ private struct MessageListView: View {
                     ForEach(timelineEntries) { entry in
                         switch entry {
                         case .message(let item):
+                            #if os(macOS)
                             ChatMessageRow(
                                 item: item,
                                 thread: thread,
@@ -650,6 +700,16 @@ private struct MessageListView: View {
                             )
                             .id(entry.id)
                             .zIndex(hoveredOptionMessageId == item.id ? 100 : 0)
+                            #else
+                            ChatMessageRow(
+                                item: item,
+                                thread: thread,
+                                chatStore: chatStore,
+                                agentStore: agentStore,
+                                router: router
+                            )
+                            .id(entry.id)
+                            #endif
 
                         case .derivedProgress(let card):
                             DerivedIssueProgressCardView(
@@ -767,7 +827,7 @@ struct ChatMessageRow: View {
     var body: some View {
         switch item.content {
         case .userPrompt(let text, let attachments):
-            if attachments.isEmpty, let webhook = WebhookEnvelope.parse(from: text) {
+            if attachments.isEmpty, let webhook = MessageRenderCache.shared.webhookEnvelope(for: text) {
                 WebhookTriggerDividerRow(
                     messageId: item.id,
                     envelope: webhook,
@@ -778,6 +838,7 @@ struct ChatMessageRow: View {
                     role: .user(text: text, attachmentCount: attachments.count),
                     createdAt: item.createdAt
                 )
+                .equatable()
             }
 
         case .agentText(let markdown, let isStreaming):
@@ -792,6 +853,7 @@ struct ChatMessageRow: View {
                     signalTags: classification.tags,
                     requiresDecision: classification.requiresDecision
                 )
+                .equatable()
 
                 if !isStreaming,
                    let optionPrompt = chatStore.agentOptionPrompt(for: item, in: thread.id) {
@@ -1937,8 +1999,14 @@ private struct AgentOptionPromptCard: View {
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
             }
+            #if os(iOS)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(minHeight: 40)
+            #else
             .padding(.horizontal, 10)
             .padding(.vertical, 5.5)
+            #endif
             .foregroundStyle(style.foreground)
             .background(style.fill, in: RoundedRectangle(cornerRadius: 8))
             .overlay(
@@ -1948,6 +2016,7 @@ private struct AgentOptionPromptCard: View {
             .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("optionChip_\(choice.key ?? choice.id)")
 
         #if os(macOS)
         chipButton

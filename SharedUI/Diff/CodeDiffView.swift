@@ -326,11 +326,20 @@ private struct DiffFileHeader: View {
             .font(.caption)
             .monospacedDigit()
             .padding(.horizontal, 12)
+            #if os(iOS)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
+            #else
             .padding(.vertical, 7)
+            #endif
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        #if os(iOS)
+        .background(Color(.secondarySystemGroupedBackground))
+        #else
         .background(.bar)
+        #endif
         .overlay(alignment: .bottom) {
             Divider()
         }

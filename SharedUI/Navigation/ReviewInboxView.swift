@@ -32,6 +32,23 @@ struct ReviewInboxView: View {
                 emptyState
             } else {
                 ScrollView {
+                    #if os(iOS)
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(visibleItems) { item in
+                            WorkspaceDecisionCard(
+                                item: item,
+                                hasReviewDiff: reviewDiffContext(for: item) != nil,
+                                onViewDiff: {
+                                    if let context = reviewDiffContext(for: item) {
+                                        router.presentDiff(context)
+                                    }
+                                },
+                                onExecuteAction: executeAction
+                            )
+                        }
+                    }
+                    .padding(16)
+                    #else
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(visibleItems) { item in
                             WorkspaceDecisionCard(
@@ -47,6 +64,7 @@ struct ReviewInboxView: View {
                         }
                     }
                     .padding(16)
+                    #endif
                 }
             }
         }
@@ -95,12 +113,18 @@ struct ReviewInboxView: View {
                         }
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(chatStore.isLeadSessionDecisionsOnly ? Color.white : Color.primary)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 10)
+                        #if os(iOS)
+                        .padding(.vertical, 7)
+                        .frame(minHeight: 34)
+                        #else
                         .padding(.vertical, 4)
+                        #endif
                         .background(
                             chatStore.isLeadSessionDecisionsOnly ? Color.orange : Color.primary.opacity(0.07),
                             in: Capsule()
                         )
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -125,6 +149,10 @@ struct ReviewInboxView: View {
                         Image(systemName: "xmark")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
+                            #if os(iOS)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                            #endif
                     }
                     .buttonStyle(.plain)
                 }
@@ -135,7 +163,11 @@ struct ReviewInboxView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        #if os(iOS)
+        .background(Color(.systemGroupedBackground))
+        #else
         .background(.bar)
+        #endif
     }
 
     private var categoryFilterBar: some View {
@@ -188,12 +220,18 @@ struct ReviewInboxView: View {
             }
             .font(.caption2.weight(isSelected ? .semibold : .medium))
             .foregroundStyle(isSelected ? Color.white : tint)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 10)
+            #if os(iOS)
+            .padding(.vertical, 6)
+            .frame(minHeight: 34)
+            #else
             .padding(.vertical, 3)
+            #endif
             .background(
                 isSelected ? tint : tint.opacity(0.12),
                 in: Capsule()
             )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -355,7 +393,11 @@ private struct WorkspaceDecisionCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        #if os(iOS)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        #else
         .background(.background, in: RoundedRectangle(cornerRadius: 12))
+        #endif
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(item.category.tint.opacity(0.32), lineWidth: 1)

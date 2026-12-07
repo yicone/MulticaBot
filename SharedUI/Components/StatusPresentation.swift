@@ -110,27 +110,60 @@ enum MessageTimestampFormatter {
     }
 }
 
+@MainActor
 enum InlineMarkdown {
+    private final class AttributedBox: @unchecked Sendable {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    private static let inlineCache: NSCache<NSString, AttributedBox> = {
+        let cache = NSCache<NSString, AttributedBox>()
+        cache.countLimit = 600
+        return cache
+    }()
+
+    private static let userBubbleCache: NSCache<NSString, AttributedBox> = {
+        let cache = NSCache<NSString, AttributedBox>()
+        cache.countLimit = 400
+        return cache
+    }()
+
     /// Inline-only Markdown (bold, code, links) that keeps the author's line breaks.
-    /// Falls back to clean text (stripping redundant `[email](mailto:email)` wrappers) for partial Markdown.
+    /// Cached in a bounded `NSCache` so completed bubbles never re-run `cmark-gfm` during scroll.
     static func attributed(_ source: String) -> AttributedString {
+        guard !source.isEmpty else { return AttributedString() }
+        let key = source as NSString
+        if let cached = inlineCache.object(forKey: key) {
+            return cached.value
+        }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
+        let resolved: AttributedString
         if let parsed = try? AttributedString(markdown: source, options: options) {
-            return parsed
+            resolved = parsed
+        } else {
+            resolved = AttributedString(MessageTextSanitizer.normalizeRedundantMailtoLinks(source))
         }
-        return AttributedString(MessageTextSanitizer.normalizeRedundantMailtoLinks(source))
+        inlineCache.setObject(AttributedBox(resolved), forKey: key)
+        return resolved
     }
 
     /// Inline Markdown for the accent-colored user bubble, ensuring clickable links
     /// (including `mailto:` addresses) render in high-contrast underlined white rather than blue-on-blue.
     static func attributedForUserBubble(_ source: String) -> AttributedString {
+        guard !source.isEmpty else { return AttributedString() }
+        let key = source as NSString
+        if let cached = userBubbleCache.object(forKey: key) {
+            return cached.value
+        }
         var result = attributed(source)
         for run in result.runs where run.link != nil {
             result[run.range].foregroundColor = .white
             result[run.range].underlineStyle = .single
         }
+        userBubbleCache.setObject(AttributedBox(result), forKey: key)
         return result
     }
 }

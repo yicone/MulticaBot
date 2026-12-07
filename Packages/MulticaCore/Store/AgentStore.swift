@@ -40,6 +40,11 @@ public final class AgentStore {
         self.lastErrorMessage = nil
     }
 
+    public func clearForWorkspaceSwitch() {
+        agents = []
+        lastErrorMessage = nil
+    }
+
     public func loadAgents() async {
         isLoading = true
         lastErrorMessage = nil

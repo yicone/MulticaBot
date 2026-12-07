@@ -139,7 +139,7 @@ public final class WebhookStore {
     private let persistence: any WebhookConfigStoring
     @ObservationIgnored
     private let allowsLocalServer: Bool
-    #if canImport(Network)
+    #if os(macOS) && canImport(Network)
     @ObservationIgnored
     private var server: LocalWebhookServer?
     @ObservationIgnored
@@ -296,7 +296,7 @@ public final class WebhookStore {
     }
 
     public func stopServer() {
-        #if canImport(Network)
+        #if os(macOS) && canImport(Network)
         serverLifecycleTask?.cancel()
         serverLifecycleTask = nil
         server?.stop()
@@ -310,7 +310,7 @@ public final class WebhookStore {
     /// and awaits bind readiness.
     @discardableResult
     public func startServerAndWait(port: UInt16? = nil) async throws -> UInt16 {
-        #if canImport(Network)
+        #if os(macOS) && canImport(Network)
         let targetPort = port ?? receiverSettings.port
         stopServer()
         serverStatus = .starting
@@ -351,19 +351,22 @@ public final class WebhookStore {
             throw error
         }
         #else
+        _ = port
         throw NSError(domain: "MulticaBot.Webhook", code: -1, userInfo: [
-            NSLocalizedDescriptionKey: "当前平台不支持 Network.framework 本地监听"
+            NSLocalizedDescriptionKey: "本机 HTTP Webhook 监听仅在 macOS 桌面端运行"
         ])
         #endif
     }
 
     private func startServer(on port: UInt16) {
-        #if canImport(Network)
+        #if os(macOS) && canImport(Network)
         serverLifecycleTask?.cancel()
         serverLifecycleTask = Task { @MainActor [weak self] in
             guard let self else { return }
             _ = try? await self.startServerAndWait(port: port)
         }
+        #else
+        _ = port
         #endif
     }
 

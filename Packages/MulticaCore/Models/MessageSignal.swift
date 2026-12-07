@@ -495,14 +495,16 @@ public enum MessageSignalClassifier: Sendable {
 
 /// Pure deterministic text helpers for user message link normalization and sidebar preview cleanup.
 public enum MessageTextSanitizer: Sendable {
+    private static let mailtoLinkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\[([^\[\]\n]+)\]\(mailto:([^)\s]+)\)"#,
+        options: [.caseInsensitive]
+    )
+
     /// Replaces redundant Markdown mailto links `[user@example.com](mailto:user@example.com)`
     /// (case-insensitive) with clean `user@example.com` text when raw Markdown would otherwise leak.
     public static func normalizeRedundantMailtoLinks(_ text: String) -> String {
         guard text.localizedCaseInsensitiveContains("](mailto:") else { return text }
-        guard let regex = try? NSRegularExpression(
-            pattern: #"\[([^\[\]\n]+)\]\(mailto:([^)\s]+)\)"#,
-            options: [.caseInsensitive]
-        ) else {
+        guard let regex = mailtoLinkRegex else {
             return text
         }
 

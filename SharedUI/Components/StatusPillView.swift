@@ -35,7 +35,12 @@ struct StatusPillView: View {
             .fontWeight(.medium)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 10)
+            #if os(iOS)
+            .padding(.vertical, 6)
+            .frame(minHeight: 36)
+            #else
             .padding(.vertical, 5)
+            #endif
             .background(Color.secondary.opacity(0.12), in: Capsule())
             .contentShape(Capsule())
         }

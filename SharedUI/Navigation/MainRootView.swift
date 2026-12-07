@@ -50,9 +50,20 @@ public struct MainRootView: View {
     public var body: some View {
         shell
             .environment(coordinator?.webhookStore ?? fallbackWebhookStore)
+            #if os(macOS)
             .environment(\.agentHoverCardContext, hoverCardContext)
+            #endif
             .environment(\.multicaOpenAction, openInMulticaAction)
             .multicaAppLaunchAlerts(launcher: appLauncher)
+            .onChange(of: workspace.activeProfileId) { oldId, newId in
+                guard oldId != newId else { return }
+                resetNavigationForWorkspaceSwitch()
+            }
+            .onChange(of: chatStore.isSwitchingWorkspace) { _, isSwitching in
+                if isSwitching {
+                    resetNavigationForWorkspaceSwitch()
+                }
+            }
             .task {
                 // When coordinator is managed by `MulticaBotApp`, `coordinator.bootstrap()` handles initial load.
                 if coordinator == nil {
@@ -78,6 +89,15 @@ public struct MainRootView: View {
             }
     }
 
+    private func resetNavigationForWorkspaceSwitch() {
+        if !router.chatPath.isEmpty {
+            router.chatPath = []
+        }
+        if router.isShowingPendingDecisions {
+            router.isShowingPendingDecisions = false
+        }
+    }
+
     /// A link that arrives before the first load stays pending until the load finishes.
     private func consumeDeepLink() {
         guard !chatStore.threads.isEmpty, let link = ShellDeepLinkCenter.shared.take() else { return }
@@ -93,6 +113,7 @@ public struct MainRootView: View {
         }
     }
 
+    #if os(macOS)
     private var hoverCardContext: AgentHoverCardContext {
         AgentHoverCardContext(
             runtimeName: { agent in
@@ -122,6 +143,7 @@ public struct MainRootView: View {
             }
         )
     }
+    #endif
 
     @ViewBuilder
     private var shell: some View {

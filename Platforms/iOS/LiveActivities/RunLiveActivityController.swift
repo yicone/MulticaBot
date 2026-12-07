@@ -98,8 +98,11 @@ final class RunLiveActivityController {
 
     private func observe() {
         withObservationTracking {
-            _ = chatStore.runActivitySnapshots
+            // Observe coarse `summaryRevision` instead of recomputing `runActivitySnapshots`
+            // on every streaming text chunk.
+            _ = chatStore.summaryRevision
             _ = chatStore.isLoading
+            _ = chatStore.isSwitchingWorkspace
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.scheduleSync()
@@ -154,6 +157,10 @@ final class RunLiveActivityController {
     // MARK: - Sync
 
     private func sync() async {
+        if chatStore.isSwitchingWorkspace {
+            baselineRunIds = nil
+            return
+        }
         // Threads arrive before their messages during the first load; a baseline taken in
         // between would make every existing run look new.
         guard !chatStore.isLoading, !chatStore.threads.isEmpty else { return }

@@ -37,7 +37,7 @@ public extension ChatStore {
 
     func classifyMessage(_ item: ChatMessageItem, in threadId: String) -> MessageSignalClassification {
         let thread = threads.first(where: { $0.id == threadId })
-        return MessageSignalClassifier.classify(item, in: thread)
+        return MessageRenderCache.shared.classification(for: item, thread: thread)
     }
 
     /// Returns the full unfiltered message stream for `threadId`.
@@ -82,7 +82,22 @@ public extension ChatStore {
 
         var pendingItems: [LeadDispatchItem] = []
         var pendingSourceThreadIds = Set<String>()
+        var pendingReviewThreadIds = Set<String>()
+        var openBlockerThreadIds = Set<String>()
         var primarySignalByThreadId: [String: MessageSignalCategory] = [:]
+
+        for (threadId, threadMessages) in messagesByThread {
+            for item in threadMessages {
+                switch item.content {
+                case .reviewGate(_, _, _, _, _, _, let status) where status == .pending:
+                    pendingReviewThreadIds.insert(threadId)
+                case .blockerQuestion(_, _, _, let selectedOption) where selectedOption == nil:
+                    openBlockerThreadIds.insert(threadId)
+                default:
+                    break
+                }
+            }
+        }
 
         for item in items {
             if item.requiresDecision {
@@ -99,6 +114,8 @@ public extension ChatStore {
             items: items,
             pendingItems: pendingItems,
             pendingSourceThreadIds: pendingSourceThreadIds,
+            pendingReviewThreadIds: pendingReviewThreadIds,
+            openBlockerThreadIds: openBlockerThreadIds,
             primarySignalByThreadId: primarySignalByThreadId
         )
         cachedLeadDispatchSnapshot = snapshot
