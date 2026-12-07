@@ -1,5 +1,10 @@
 import SwiftUI
 import MulticaCore
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 enum ChatLayoutMetrics {
     #if os(macOS)
@@ -11,21 +16,26 @@ enum ChatLayoutMetrics {
 }
 
 /// One thread: status header, dense message flow, and the composer.
+///
+/// Focuses strictly on this session's own conversation: messages, Webhook trigger dividers,
+/// Wakeup status strips, derived task progress cards, and inline option prompt cards
+/// (including Follow-up `quick_actions` fallback). Workspace-wide pending decisions live in
+/// the workspace-level 「待决策」 panel.
 struct ConversationView: View {
     let thread: ChatThread
     let chatStore: ChatStore
     let agentStore: AgentStore
     let router: MainShellRouter
 
-    @State private var isWatchtowerExpanded: Bool = true
-    @State private var leadActionNotice: String?
+    @Environment(WebhookStore.self) private var webhookStore: WebhookStore?
+    @State private var isShowingWebhookSheet = false
 
     private var isRunning: Bool {
         chatStore.isThreadRunning(thread.id)
     }
 
-    private var isLeadSession: Bool {
-        chatStore.canFilterMessages(in: thread.id)
+    private var isDirectChatSession: Bool {
+        chatStore.isDirectChatThread(thread)
     }
 
     private var mentionCandidates: [MentionSuggestion] {
@@ -34,12 +44,9 @@ struct ConversationView: View {
         return agents.map(MentionSuggestion.agent) + MentionSuggestion.placeholderSkills
     }
 
-    private func executeLeadAction(_ action: LeadDispatchAction) {
+    private func executeDerivedAction(_ action: LeadDispatchAction) {
         Task {
             let outcome = await chatStore.executeLeadDispatchAction(action, inLeadThreadId: thread.id)
-            if let notice = outcome.statusNotice {
-                leadActionNotice = notice
-            }
             if let targetThreadId = outcome.navigateToThreadId {
                 router.openThread(targetThreadId, in: chatStore, focusComposer: outcome.focusComposer)
             }
@@ -56,12 +63,12 @@ struct ConversationView: View {
     }
 
     var body: some View {
+        // Hard invariant: Issue threads and individual Direct Chat sessions always receive
+        // 100% unfiltered raw messages.
         let rawMessages = chatStore.messages(for: thread.id)
-        // Hard invariant: Issue threads always receive 100% unfiltered raw messages.
         let visibleMessages = chatStore.displayedMessages(for: thread.id)
         let derivedCards = chatStore.derivedProgressCards(for: thread.id)
-        let linkedDerivedIssues = isLeadSession ? chatStore.linkedDerivedIssues(for: thread.id) : []
-        let hiddenCount = chatStore.hiddenMessageCount(in: thread.id)
+        let linkedDerivedIssues = isDirectChatSession ? chatStore.linkedDerivedIssues(for: thread.id) : []
         let isLoadingMessages = chatStore.isLoadingMessages(for: thread.id)
         let pendingChangeRequest = chatStore.pendingChangeRequest(for: thread.id)
 
@@ -69,35 +76,14 @@ struct ConversationView: View {
             ConversationStatusHeader(
                 thread: thread,
                 agentStore: agentStore,
+                webhookStore: webhookStore,
                 isRunning: isRunning,
                 hasPendingReview: chatStore.hasPendingReview(in: thread.id),
-                isSyncingMessages: isLoadingMessages && !rawMessages.isEmpty
+                isSyncingMessages: isLoadingMessages && !rawMessages.isEmpty,
+                isShowingWebhookSheet: $isShowingWebhookSheet
             )
 
             Divider()
-
-            if isLeadSession {
-                LeadDispatchWatchtowerSection(
-                    chatStore: chatStore,
-                    isExpanded: $isWatchtowerExpanded,
-                    actionNotice: leadActionNotice,
-                    onExecuteAction: executeLeadAction,
-                    onDismissNotice: {
-                        leadActionNotice = nil
-                    }
-                )
-                Divider()
-            }
-
-            if isLeadSession && hiddenCount > 0 {
-                LeadFilterActiveBanner(
-                    hiddenCount: hiddenCount,
-                    totalCount: rawMessages.count
-                ) {
-                    chatStore.resetLeadSessionFilters()
-                }
-                Divider()
-            }
 
             if thread.kind != .issue {
                 let unanchoredWakeups = chatStore.unanchoredActiveWakeups(in: thread.id)
@@ -118,10 +104,6 @@ struct ConversationView: View {
             ZStack {
                 if isLoadingMessages && rawMessages.isEmpty {
                     ConversationLoadingView()
-                } else if isLeadSession && visibleMessages.isEmpty && derivedCards.isEmpty && !rawMessages.isEmpty {
-                    LeadFilteredEmptyStateView(totalCount: rawMessages.count) {
-                        chatStore.resetLeadSessionFilters()
-                    }
                 } else {
                     MessageListView(
                         thread: thread,
@@ -130,7 +112,7 @@ struct ConversationView: View {
                         chatStore: chatStore,
                         agentStore: agentStore,
                         router: router,
-                        onExecuteLeadAction: executeLeadAction
+                        onExecuteDerivedAction: executeDerivedAction
                     )
                 }
             }
@@ -149,7 +131,7 @@ struct ConversationView: View {
                 }
             }
 
-            if isLeadSession && !linkedDerivedIssues.isEmpty && pendingChangeRequest == nil {
+            if isDirectChatSession && !linkedDerivedIssues.isEmpty && pendingChangeRequest == nil {
                 LinkedDerivedIssuesBar(
                     linkedIssues: linkedDerivedIssues,
                     onJumpToIssue: { issueThreadId in
@@ -193,6 +175,22 @@ struct ConversationView: View {
         .navigationTitle(thread.title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $isShowingWebhookSheet) {
+            if let webhookStore {
+                NavigationStack {
+                    SessionWebhookConfigView(thread: thread, webhookStore: webhookStore)
+                        .navigationTitle("Webhook 触发器")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") {
+                                    isShowingWebhookSheet = false
+                                }
+                            }
+                        }
+                }
+            }
+        }
         #endif
         .task(id: thread.id) {
             // Marks the visible thread read and refreshes messages without flashing cached content.
@@ -221,9 +219,11 @@ struct ConversationView: View {
 private struct ConversationStatusHeader: View {
     let thread: ChatThread
     let agentStore: AgentStore
+    let webhookStore: WebhookStore?
     let isRunning: Bool
     let hasPendingReview: Bool
     let isSyncingMessages: Bool
+    @Binding var isShowingWebhookSheet: Bool
 
     @Environment(\.multicaOpenAction) private var openInMultica
 
@@ -235,7 +235,6 @@ private struct ConversationStatusHeader: View {
     private var status: AgentStatus {
         if isRunning { return .running }
         if hasPendingReview { return .waitingReview }
-        // A Squad has no single agent status; without a run or gate of its own it is idle.
         if thread.isGroup { return .idle }
         return primaryAgent?.status ?? .offline
     }
@@ -254,6 +253,14 @@ private struct ConversationStatusHeader: View {
 
     private var multicaTarget: MulticaLinkTarget {
         MulticaAppLinkBuilder.target(for: thread)
+    }
+
+    private var isDirectChat: Bool {
+        !thread.isGroup && thread.kind != .issue
+    }
+
+    private var isWebhookEnabled: Bool {
+        webhookStore?.isSessionEnabled(thread) == true
     }
 
     var body: some View {
@@ -300,6 +307,10 @@ private struct ConversationStatusHeader: View {
                 .padding(.vertical, 2)
                 .background(Color.primary.opacity(0.06), in: Capsule())
                 .transition(.opacity)
+            }
+
+            if isDirectChat, let webhookStore {
+                webhookTriggerButton(webhookStore: webhookStore)
             }
 
             if let issueId = thread.issueIdentifier ?? thread.activeIssueId {
@@ -350,6 +361,45 @@ private struct ConversationStatusHeader: View {
         .font(.caption)
         .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
         .padding(.vertical, 6)
+    }
+
+    @ViewBuilder
+    private func webhookTriggerButton(webhookStore: WebhookStore) -> some View {
+        let button = Button {
+            _ = webhookStore.ensureConfig(for: thread)
+            isShowingWebhookSheet.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                if isWebhookEnabled {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                }
+                Image(systemName: "bolt.horizontal.circle")
+                Text("Webhook 触发器")
+            }
+            .font(.caption)
+            .foregroundStyle(isWebhookEnabled ? Color.accentColor : Color.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                isWebhookEnabled ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.06),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("配置此会话的专属 HTTP Webhook 触发器")
+
+        #if os(macOS)
+        button
+            .popover(isPresented: $isShowingWebhookSheet, arrowEdge: .bottom) {
+                SessionWebhookConfigView(thread: thread, webhookStore: webhookStore)
+                    .frame(width: 440, height: 520)
+            }
+        #else
+        button
+        #endif
     }
 }
 
@@ -496,7 +546,7 @@ private struct MessageListView: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
     let router: MainShellRouter
-    let onExecuteLeadAction: (LeadDispatchAction) -> Void
+    let onExecuteDerivedAction: (LeadDispatchAction) -> Void
 
     private static let bottomAnchor = "conversation-bottom"
 
@@ -574,7 +624,7 @@ private struct MessageListView: View {
                         case .derivedProgress(let card):
                             DerivedIssueProgressCardView(
                                 card: card,
-                                onExecuteAction: onExecuteLeadAction
+                                onExecuteAction: onExecuteDerivedAction
                             )
                             .id(entry.id)
                         }
@@ -629,8 +679,6 @@ private struct MessageListView: View {
         let firstVisibleId = visibleMessages.first.map { "msg:\($0.id.uuidString)" }
         window.showEarlier()
         guard let firstVisibleId else { return }
-        // The revealed rows are laid out after this action returns. Scrolling before that
-        // would aim at where the message used to be, which is the top.
         Task { @MainActor in
             proxy.scrollTo(firstVisibleId, anchor: .top)
         }
@@ -688,10 +736,17 @@ struct ChatMessageRow: View {
     var body: some View {
         switch item.content {
         case .userPrompt(let text, let attachments):
-            ChatBubbleView(
-                role: .user(text: text, attachmentCount: attachments.count),
-                createdAt: item.createdAt
-            )
+            if attachments.isEmpty, let webhook = WebhookEnvelope.parse(from: text) {
+                WebhookTriggerDividerRow(
+                    envelope: webhook,
+                    createdAt: item.createdAt
+                )
+            } else {
+                ChatBubbleView(
+                    role: .user(text: text, attachmentCount: attachments.count),
+                    createdAt: item.createdAt
+                )
+            }
 
         case .agentText(let markdown, let isStreaming):
             VStack(alignment: .leading, spacing: 6) {
@@ -860,391 +915,503 @@ struct ChatMessageRow: View {
     }
 }
 
-// MARK: - Lead Dispatch Watchtower & Non-Destructive Filter
+// MARK: - Webhook Trigger Timeline Divider Row
 
-private struct LeadDispatchWatchtowerSection: View {
-    let chatStore: ChatStore
-    @Binding var isExpanded: Bool
-    let actionNotice: String?
-    let onExecuteAction: (LeadDispatchAction) -> Void
-    let onDismissNotice: () -> Void
+/// Compact timeline divider rendered for webhook-injected `.userPrompt` messages so raw JSON
+/// payloads never blow up normal blue user bubbles.
+private struct WebhookTriggerDividerRow: View {
+    let envelope: WebhookEnvelope
+    let createdAt: Date
 
-    private var allItems: [LeadDispatchItem] {
-        chatStore.leadDispatchItems
-    }
+    @State private var isExpanded = false
+    @State private var didCopyJSON = false
 
-    private var visibleItems: [LeadDispatchItem] {
-        chatStore.filteredLeadDispatchItems
-    }
-
-    private var pendingCount: Int {
-        chatStore.pendingDecisionCount
+    private var sourceTint: Color {
+        switch envelope.source.lowercased() {
+        case "github": return .purple
+        case "sentry": return .red
+        case "vercel": return .primary
+        default: return .accentColor
+        }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .center, spacing: 6) {
             HStack(spacing: 8) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 1)
+
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) {
+                    withAnimation(.snappy(duration: 0.18)) {
                         isExpanded.toggle()
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        Image(systemName: "bolt.horizontal.fill")
+                            .font(.caption2)
+                            .foregroundStyle(sourceTint)
+
+                        Text(envelope.headerBadgeText)
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Label("主调度决策台", systemImage: "scope")
-                            .font(.caption.weight(.semibold))
-                        if pendingCount > 0 {
-                            Text("\(pendingCount) 待决策")
-                                .font(.caption2.weight(.semibold))
-                                .monospacedDigit()
-                                .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(.orange)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Color.orange.opacity(0.15), in: Capsule())
-                        } else {
-                            Text("暂无待决策")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                Spacer(minLength: 6)
-
-                Button {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        chatStore.isLeadSessionDecisionsOnly.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(
-                            systemName: chatStore.isLeadSessionDecisionsOnly
-                                ? "line.3.horizontal.decrease.circle.fill"
-                                : "line.3.horizontal.decrease.circle"
-                        )
-                        Text(chatStore.isLeadSessionDecisionsOnly ? "已仅看决策消息" : "只看决策消息")
+                            .foregroundStyle(sourceTint)
                             .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(chatStore.isLeadSessionDecisionsOnly ? Color.white : Color.primary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        chatStore.isLeadSessionDecisionsOnly ? Color.orange : Color.primary.opacity(0.07),
-                        in: Capsule()
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("非破坏性筛选当前主调度会话消息，隐藏常规闲聊，不影响任何 Issue 会话")
-                .accessibilityLabel(chatStore.isLeadSessionDecisionsOnly ? "已开启主调度只看决策消息" : "开启主调度只看决策消息")
-            }
 
-            if chatStore.shouldShowLeadCategoryFilterBar {
-                categoryFilterBar
-            }
+                        Text(envelope.summary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
 
-            if let actionNotice, !actionNotice.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                    Text(actionNotice)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button {
-                        onDismissNotice()
-                    } label: {
-                        Image(systemName: "xmark")
+                        Text(createdAt, style: .time)
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.045), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(sourceTint.opacity(0.22), lineWidth: 0.75)
+                    )
+                    .contentShape(Capsule())
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                .buttonStyle(.plain)
+                .help(isExpanded ? "收起 Webhook 原始 JSON" : "展开查看 Webhook 原始 JSON")
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 1)
             }
 
             if isExpanded {
-                if visibleItems.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.seal.fill")
-                            .foregroundStyle(.green)
-                            .font(.caption)
-                        Text(
-                            allItems.isEmpty
-                                ? "当前所有 Issue 与运行均无阻塞或待审批事项。"
-                                : "当前筛选条件下暂无匹配的高价值事件。"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        if !allItems.isEmpty && (chatStore.isLeadSessionDecisionsOnly || chatStore.selectedLeadSignalCategory != nil) {
-                            Button("显示全部") {
-                                chatStore.resetLeadSessionFilters()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Label("Webhook Payload · \(envelope.headerBadgeText)", systemImage: "curlybraces")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        Spacer(minLength: 8)
+
+                        Button {
+                            WebhookClipboard.copy(envelope.rawPayloadJSON)
+                            didCopyJSON = true
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                didCopyJSON = false
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                        } label: {
+                            Label(didCopyJSON ? "已复制" : "复制 JSON", systemImage: didCopyJSON ? "checkmark" : "doc.on.doc")
+                                .font(.caption2)
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
-                    .padding(.vertical, 4)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(alignment: .top, spacing: 10) {
-                            ForEach(visibleItems) { item in
-                                LeadDispatchAdvisoryCard(
-                                    item: item,
-                                    onExecuteAction: onExecuteAction
-                                )
-                            }
-                        }
-                        .padding(.vertical, 2)
+
+                    ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                        Text(envelope.rawPayloadJSON)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
                     }
+                    .frame(maxHeight: 220)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
                 }
+                .padding(10)
+                .frame(maxWidth: 620, alignment: .leading)
+                .background(.background, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.75)
+                )
             }
         }
-        .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
-        .padding(.vertical, 8)
-        .background(Color.primary.opacity(0.03))
-    }
-
-    private var categoryFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                categoryPill(
-                    title: "全部",
-                    count: allItems.count,
-                    tint: .accentColor,
-                    isSelected: chatStore.selectedLeadSignalCategory == nil
-                ) {
-                    chatStore.selectedLeadSignalCategory = nil
-                }
-
-                ForEach(chatStore.populatedLeadCategories, id: \.category) { entry in
-                    categoryPill(
-                        title: entry.category.displayLabel,
-                        count: entry.count,
-                        tint: entry.category.tint,
-                        isSelected: chatStore.selectedLeadSignalCategory == entry.category
-                    ) {
-                        if chatStore.selectedLeadSignalCategory == entry.category {
-                            chatStore.selectedLeadSignalCategory = nil
-                        } else {
-                            chatStore.selectedLeadSignalCategory = entry.category
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func categoryPill(
-        title: String,
-        count: Int,
-        tint: Color,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button {
-            withAnimation(.snappy(duration: 0.16)) {
-                action()
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(title)
-                Text("\(count)")
-                    .monospacedDigit()
-                    .opacity(isSelected ? 0.9 : 0.75)
-            }
-            .font(.caption2.weight(isSelected ? .semibold : .medium))
-            .foregroundStyle(isSelected ? Color.white : tint)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(
-                isSelected ? tint : tint.opacity(0.12),
-                in: Capsule()
-            )
-        }
-        .buttonStyle(.plain)
+        .padding(.vertical, 4)
     }
 }
 
-private struct LeadDispatchAdvisoryCard: View {
-    let item: LeadDispatchItem
-    let onExecuteAction: (LeadDispatchAction) -> Void
+// MARK: - Per-Session Webhook Configuration Popover / Sheet
 
-    private var cardWidth: CGFloat {
-        #if os(macOS)
-        return 340
-        #else
-        return 304
-        #endif
-    }
+private struct SessionWebhookConfigView: View {
+    let thread: ChatThread
+    let webhookStore: WebhookStore
 
-    private var jumpAction: LeadDispatchAction? {
-        item.actions.first {
-            if case .jumpToSourceThread = $0.kind { return true }
-            return false
-        }
-    }
+    @State private var isTokenRevealed = false
+    @State private var useQueryTokenInCurl = false
+    @State private var copiedTag: String?
+    @State private var isSendingTest = false
+    @State private var testResult: WebhookTestTriggerResult?
+    @State private var showResetConfirmation = false
 
-    private var primaryFlowActions: [LeadDispatchAction] {
-        item.actions.filter {
-            if case .jumpToSourceThread = $0.kind { return false }
-            return true
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                ForEach(item.primaryDisplayTags) { tag in
-                    MessageSignalTagPill(category: tag, compact: true)
-                }
-
-                if item.showsSeparateDecisionHint {
-                    Text("待决策")
-                        .font(.caption2.weight(.semibold))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.orange.opacity(0.14), in: Capsule())
-                }
-
-                Spacer(minLength: 4)
-
-                if let jumpAction {
-                    Button {
-                        onExecuteAction(jumpAction)
-                    } label: {
-                        HStack(spacing: 2) {
-                            Text(jumpAction.label)
-                            Image(systemName: "arrow.up.forward")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .font(.caption2.weight(.medium))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(Color.accentColor)
-                    }
-                    .buttonStyle(.plain)
-                    .help("跳转到源会话查看完整上下文")
-                } else {
-                    Text(MessageTimestampFormatter.string(for: item.createdAt))
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(item.sourceLabel)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                    if jumpAction != nil {
-                        Spacer(minLength: 4)
-                        Text(MessageTimestampFormatter.string(for: item.createdAt))
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-
-                Text(item.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if !item.recommendedNextStep.isEmpty {
-                HStack(alignment: .top, spacing: 4) {
-                    Image(systemName: "lightbulb.min.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.yellow)
-                        .padding(.top, 1)
-                    Text(item.recommendedNextStep)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-            }
-
-            if !primaryFlowActions.isEmpty {
-                WrappingActionFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                    ForEach(primaryFlowActions) { action in
-                        actionButton(action)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-            }
-        }
-        .padding(10)
-        .frame(width: cardWidth, alignment: .leading)
-        .background(.background, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(item.category.tint.opacity(0.32), lineWidth: 1)
+    private var config: SessionWebhookConfig {
+        webhookStore.config(for: thread) ?? SessionWebhookConfig(
+            sessionId: thread.backendResourceId,
+            threadId: thread.id,
+            title: thread.title
         )
     }
 
+    private var port: UInt16 {
+        webhookStore.activePort
+    }
+
+    var body: some View {
+        let cfg = config
+        let endpointURL = cfg.endpointURL(port: port)
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                headerSection(cfg: cfg)
+
+                receiverStatusBanner
+
+                endpointSection(cfg: cfg, endpointURL: endpointURL)
+
+                tokenSection(cfg: cfg)
+
+                testSection(cfg: cfg)
+
+                historySection(cfg: cfg)
+            }
+            .padding(16)
+        }
+        .onAppear {
+            _ = webhookStore.ensureConfig(for: thread)
+        }
+        .confirmationDialog(
+            "重置此会话的 Webhook Token？",
+            isPresented: $showResetConfirmation
+        ) {
+            Button("重置 Token", role: .destructive) {
+                _ = webhookStore.resetToken(for: thread)
+                testResult = nil
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("旧 Token 将立即失效，外部 Webhook 调用方需要更新为新 Token。")
+        }
+    }
+
+    private func headerSection(cfg: SessionWebhookConfig) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Label("Webhook 触发器", systemImage: "bolt.horizontal.circle.fill")
+                    .font(.headline)
+                Text("会话：\(thread.title)（\(cfg.sessionId)）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Toggle(
+                "启用",
+                isOn: Binding(
+                    get: { cfg.enabled },
+                    set: { webhookStore.setSessionEnabled($0, for: thread) }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .accessibilityLabel("启用此会话 Webhook")
+        }
+    }
+
     @ViewBuilder
-    private func actionButton(_ action: LeadDispatchAction) -> some View {
-        switch action.style {
-        case .primary:
-            Button {
-                onExecuteAction(action)
-            } label: {
-                Label(action.label, systemImage: action.systemImage)
-                    .lineLimit(1)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(item.category.tint)
-            .controlSize(.mini)
+    private var receiverStatusBanner: some View {
+        if webhookStore.isLocalServerSupported {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
 
-        case .destructive:
-            Button(role: .destructive) {
-                onExecuteAction(action)
-            } label: {
-                Label(action.label, systemImage: action.systemImage)
-                    .lineLimit(1)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("本机接收器 · \(webhookStore.serverStatus.localizedLabel)")
+                        .font(.caption.weight(.semibold))
+                    if let error = webhookStore.lastServerError {
+                        Text(error)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                    } else {
+                        Text("仅监听 127.0.0.1 回环地址，收到请求后自动唤醒本会话 Agent。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
 
-        case .secondary:
-            Button {
-                onExecuteAction(action)
-            } label: {
-                Label(action.label, systemImage: action.systemImage)
-                    .lineLimit(1)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
+                Spacer(minLength: 6)
 
-        case .subtle:
-            Button {
-                onExecuteAction(action)
-            } label: {
-                Label(action.label, systemImage: action.systemImage)
-                    .lineLimit(1)
+                if !webhookStore.serverStatus.isRunning {
+                    Button("启动接收器") {
+                        webhookStore.setReceiverEnabled(true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
             }
-            .buttonStyle(.borderless)
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .controlSize(.mini)
+            .padding(10)
+            .background(statusColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        } else {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "laptopcomputer")
+                    .foregroundStyle(.secondary)
+                    .font(.callout)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("本地 HTTP 监听在 macOS 桌面端运行")
+                        .font(.caption.weight(.semibold))
+                    Text("此处可查看、复制该会话的 Webhook Endpoint 与 Token 配置，或直接点击下方按钮模拟一次本地测试触发。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func endpointSection(cfg: SessionWebhookConfig, endpointURL: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Endpoint URL (POST)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 6) {
+                Text(endpointURL)
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    copy(endpointURL, tag: "url")
+                } label: {
+                    Label(copiedTag == "url" ? "已复制" : "复制 URL", systemImage: copiedTag == "url" ? "checkmark" : "doc.on.doc")
+                        .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(8)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private func tokenSection(cfg: SessionWebhookConfig) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("鉴权 Token（Bearer Header 或 ?token=）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(isTokenRevealed ? "隐藏" : "显示") {
+                    isTokenRevealed.toggle()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2)
+            }
+
+            HStack(spacing: 6) {
+                Text(isTokenRevealed ? cfg.token : cfg.maskedToken)
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    copy(cfg.token, tag: "token")
+                } label: {
+                    Label(copiedTag == "token" ? "已复制" : "复制", systemImage: copiedTag == "token" ? "checkmark" : "doc.on.doc")
+                        .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("重置", role: .destructive) {
+                    showResetConfirmation = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(8)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+
+            HStack(spacing: 8) {
+                Picker("curl 鉴权方式", selection: $useQueryTokenInCurl) {
+                    Text("Bearer Header").tag(false)
+                    Text("?token= 参数").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Button {
+                    copy(cfg.curlSnippet(port: port, useQueryToken: useQueryTokenInCurl), tag: "curl")
+                } label: {
+                    Label(copiedTag == "curl" ? "已复制 curl" : "复制 curl", systemImage: copiedTag == "curl" ? "checkmark" : "terminal")
+                        .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+            }
+        }
+    }
+
+    private func testSection(cfg: SessionWebhookConfig) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    isSendingTest = true
+                    Task {
+                        let result = await webhookStore.sendTestSamplePayload(for: thread)
+                        testResult = result
+                        isSendingTest = false
+                    }
+                } label: {
+                    Label(
+                        isSendingTest ? "正在发送…" : "发送测试 Payload",
+                        systemImage: "paperplane.fill"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(isSendingTest)
+
+                if isSendingTest {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                Spacer()
+            }
+
+            if let testResult {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: testResult.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(testResult.succeeded ? .green : .red)
+                        .font(.caption)
+                    Text(testResult.message)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background((testResult.succeeded ? Color.green : Color.red).opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
+    private func historySection(cfg: SessionWebhookConfig) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("最近触发记录（\(cfg.recentTriggers.count)/\(SessionWebhookConfig.maxRecentTriggers)）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                if !cfg.recentTriggers.isEmpty {
+                    Button("清空") {
+                        webhookStore.clearTriggerHistory(for: thread)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if cfg.recentTriggers.isEmpty {
+                Text("暂无触发记录。开启开关后，外部 POST 请求或测试负载会记录在这里。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(cfg.recentTriggers) { record in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("\(record.statusCode)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(record.succeeded ? Color.green : Color.red)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    (record.succeeded ? Color.green : Color.red).opacity(0.14),
+                                    in: Capsule()
+                                )
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 4) {
+                                    Text(record.source)
+                                        .font(.caption2.weight(.semibold))
+                                    if let eventType = record.eventType, !eventType.isEmpty {
+                                        Text("· \(eventType)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Text(MessageTimestampFormatter.string(for: record.timestamp))
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+
+                                Text(record.summary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+        }
+    }
+
+    private var statusColor: Color {
+        switch webhookStore.serverStatus {
+        case .running: return .green
+        case .starting: return .orange
+        case .failed: return .red
+        case .stopped: return .gray
+        }
+    }
+
+    private func copy(_ value: String, tag: String) {
+        WebhookClipboard.copy(value)
+        copiedTag = tag
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if copiedTag == tag {
+                copiedTag = nil
+            }
         }
     }
 }
 
-/// Zero-dependency native SwiftUI flow layout so advisory action buttons wrap onto additional
-/// lines cleanly instead of clipping button labels mid-character.
+private enum WebhookClipboard {
+    static func copy(_ string: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = string
+        #endif
+    }
+}
+
+// MARK: - Flow Layout Helper
+
 private struct WrappingActionFlowLayout: Layout {
     var horizontalSpacing: CGFloat = 6
     var verticalSpacing: CGFloat = 6
@@ -1303,58 +1470,6 @@ private struct WrappingActionFlowLayout: Layout {
             currentX += size.width + horizontalSpacing
             lineHeight = max(lineHeight, size.height)
         }
-    }
-}
-
-private struct LeadFilterActiveBanner: View {
-    let hiddenCount: Int
-    let totalCount: Int
-    let onReset: () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "line.3.horizontal.decrease.circle.fill")
-                .foregroundStyle(.orange)
-                .font(.caption)
-
-            Text("非破坏性筛选已隐藏 \(hiddenCount) / \(totalCount) 条消息（原始记录完整保留）")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-
-            Spacer(minLength: 6)
-
-            Button("恢复全部", action: onReset)
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-        }
-        .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
-        .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.08))
-    }
-}
-
-private struct LeadFilteredEmptyStateView: View {
-    let totalCount: Int
-    let onReset: () -> Void
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "line.3.horizontal.decrease.circle")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            Text("当前筛选条件下暂无匹配消息")
-                .font(.callout.weight(.medium))
-            Text("本会话原有 \(totalCount) 条完整消息未被修改，关闭筛选即可立即恢复。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            Button("恢复全部 \(totalCount) 条消息", action: onReset)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -1901,6 +2016,7 @@ private struct UnanchoredWakeupsStrip: View {
                 agentStore: stores.agentStore,
                 router: MainShellRouter()
             )
+            .environment(WebhookStore(persistence: InMemoryWebhookConfigStore(), allowsLocalServer: false))
         }
     }
     .frame(minWidth: 420, minHeight: 600)

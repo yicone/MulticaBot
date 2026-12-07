@@ -18,6 +18,7 @@ public struct MainRootView: View {
 
     @State private var router = MainShellRouter()
     @State private var appLauncher = MulticaAppLauncher()
+    @State private var fallbackWebhookStore = WebhookStore(persistence: InMemoryWebhookConfigStore(), allowsLocalServer: false)
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -48,6 +49,7 @@ public struct MainRootView: View {
 
     public var body: some View {
         shell
+            .environment(coordinator?.webhookStore ?? fallbackWebhookStore)
             .environment(\.agentHoverCardContext, hoverCardContext)
             .environment(\.multicaOpenAction, openInMulticaAction)
             .multicaAppLaunchAlerts(launcher: appLauncher)

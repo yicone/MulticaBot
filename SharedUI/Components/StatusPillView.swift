@@ -41,7 +41,7 @@ struct StatusPillView: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(onlineRuntimeCount) 个 Runtime 在线，\(pendingReviewCount) 项待审批")
+        .accessibilityLabel("\(onlineRuntimeCount) 个 Runtime 在线，\(pendingReviewCount) 项待决策")
     }
 }
 

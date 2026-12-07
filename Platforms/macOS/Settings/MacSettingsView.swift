@@ -13,6 +13,9 @@ struct MacSettingsView: View {
 
     @State private var pendingConfirmation: LocalDaemonAction?
     @State private var didCopyCommand = false
+    @State private var webhookPortInput = ""
+    @State private var webhookPortError: String?
+    @State private var didCopyWebhookURL = false
 
     init(
         coordinator: MulticaSyncCoordinator = MulticaSyncCoordinator(mode: .mock),
@@ -22,6 +25,7 @@ struct MacSettingsView: View {
         self.coordinator = coordinator
         self.daemonMonitor = daemonMonitor
         self.onProfilesChanged = onProfilesChanged
+        _webhookPortInput = State(initialValue: String(coordinator.webhookStore.receiverSettings.port))
     }
 
     var body: some View {
@@ -38,8 +42,150 @@ struct MacSettingsView: View {
                 .tabItem {
                     Label("本机 Daemon", systemImage: "cpu")
                 }
+
+            webhookReceiverSettingsTab
+                .tabItem {
+                    Label("Webhook 接收器", systemImage: "bolt.horizontal.circle")
+                }
         }
         .frame(width: 600, height: 640)
+    }
+
+    private var webhookReceiverSettingsTab: some View {
+        let webhookStore = coordinator.webhookStore
+
+        return Form {
+            Section("本机 HTTP Webhook 接收器") {
+                Toggle(
+                    "启用本机回环 HTTP 监听",
+                    isOn: Binding(
+                        get: { webhookStore.receiverSettings.isEnabled },
+                        set: { webhookStore.setReceiverEnabled($0) }
+                    )
+                )
+
+                LabeledContent("运行状态") {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(webhookStatusColor(webhookStore.serverStatus))
+                            .frame(width: 8, height: 8)
+                        Text(webhookStore.serverStatus.localizedLabel)
+                            .fontWeight(.medium)
+                    }
+                }
+
+                if let error = webhookStore.lastServerError, !error.isEmpty {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+
+                LabeledContent("监听地址") {
+                    Text(WebhookReceiverSettings.defaultHost)
+                        .font(.body.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("端口（1024–65535）", text: $webhookPortInput)
+                        .font(.body.monospaced())
+                        .frame(width: 140)
+                        .onSubmit(applyWebhookPort)
+
+                    Button("应用端口", action: applyWebhookPort)
+                        .buttonStyle(.bordered)
+
+                    Spacer()
+
+                    if webhookStore.receiverSettings.isEnabled {
+                        Button {
+                            webhookStore.restartServer()
+                        } label: {
+                            Label("重启监听", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                if let webhookPortError {
+                    Text(webhookPortError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                Text("仅绑定到本机回环地址 127.0.0.1，通过 Bearer Token 或 ?token= 验证每个会话的专属密钥后，自动唤醒对应 Agent 会话。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("Endpoint 地址模板") {
+                HStack(spacing: 8) {
+                    Text(webhookStore.receiverSettings.endpointTemplateURLString)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(
+                            webhookStore.receiverSettings.endpointTemplateURLString,
+                            forType: .string
+                        )
+                        didCopyWebhookURL = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            didCopyWebhookURL = false
+                        }
+                    } label: {
+                        Label(
+                            didCopyWebhookURL ? "已复制" : "复制模板",
+                            systemImage: didCopyWebhookURL ? "checkmark" : "doc.on.doc"
+                        )
+                        .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                LabeledContent("已启用会话数") {
+                    Text("\(webhookStore.enabledSessionCount) / \(webhookStore.configsBySessionId.count)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                Text("在任意 Agent 会话右上角点击「Webhook 触发器」即可启用该会话、复制完整 URL / curl 命令或发送测试 Payload。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            webhookPortInput = String(webhookStore.receiverSettings.port)
+        }
+    }
+
+    private func webhookStatusColor(_ status: WebhookServerStatus) -> Color {
+        switch status {
+        case .running: return .green
+        case .starting: return .orange
+        case .failed: return .red
+        case .stopped: return .gray
+        }
+    }
+
+    private func applyWebhookPort() {
+        guard let parsed = WebhookReceiverSettings.validatedPort(from: webhookPortInput) else {
+            webhookPortError = "请输入 \(WebhookReceiverSettings.minPort)–\(WebhookReceiverSettings.maxPort) 之间的有效端口号。"
+            return
+        }
+        webhookPortError = nil
+        webhookPortInput = String(parsed)
+        coordinator.webhookStore.setReceiverPort(parsed)
     }
 
     private var localDaemonSettingsTab: some View {

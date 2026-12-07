@@ -283,19 +283,25 @@ struct LocalDaemonStatusView: View {
     }
 }
 
-/// Sidebar footer on macOS: the local daemon, plus the workspace's online runtime count.
+/// Sidebar footer on macOS: the local daemon, live Webhook receiver status, plus workspace runtime count.
 struct LocalDaemonSidebarFooter: View {
     let runtimeStore: RuntimeStore
 
     @Environment(LocalDaemonMonitor.self) private var monitor: LocalDaemonMonitor?
+    @Environment(WebhookStore.self) private var webhookStore: WebhookStore?
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         if let monitor {
             VStack(spacing: 0) {
                 Divider()
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 5) {
                     LocalDaemonStatusView(monitor: monitor, style: .footer)
+
+                    if let webhookStore {
+                        webhookStatusRow(webhookStore)
+                    }
 
                     Text("工作区 Runtime \(runtimeStore.onlineRuntimeCount)/\(runtimeStore.runtimes.count) 在线")
                         .font(.caption2)
@@ -307,6 +313,83 @@ struct LocalDaemonSidebarFooter: View {
                 .padding(.vertical, 8)
             }
             .background(.bar)
+        }
+    }
+
+    private func webhookStatusRow(_ webhookStore: WebhookStore) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(webhookTint(for: webhookStore.serverStatus))
+                .frame(width: 8, height: 8)
+
+            Text(webhookSummaryText(for: webhookStore))
+                .font(.caption2)
+                .monospacedDigit()
+                .foregroundStyle(webhookStore.serverStatus.errorMessage != nil ? Color.red : Color.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            Menu {
+                if webhookStore.receiverSettings.isEnabled {
+                    Button {
+                        webhookStore.setReceiverEnabled(false)
+                    } label: {
+                        Label("停止 Webhook 接收器", systemImage: "stop.fill")
+                    }
+                    Button {
+                        webhookStore.restartServer()
+                    } label: {
+                        Label("重启监听", systemImage: "arrow.clockwise")
+                    }
+                } else {
+                    Button {
+                        webhookStore.setReceiverEnabled(true)
+                    } label: {
+                        Label("启动 Webhook 接收器", systemImage: "play.fill")
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    MacPlatformServices.ensureRegularActivation(bringToFront: true)
+                    openSettings()
+                } label: {
+                    Label("Webhook 接收器设置…", systemImage: "gearshape")
+                }
+            } label: {
+                Image(systemName: "bolt.horizontal.circle")
+                    .font(.caption2)
+                    .foregroundStyle(webhookStore.serverStatus.isRunning ? Color.accentColor : Color.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(webhookStore.lastServerError ?? "本机 Webhook 接收器状态与控制")
+        }
+    }
+
+    private func webhookTint(for status: WebhookServerStatus) -> Color {
+        switch status {
+        case .running: return .green
+        case .starting: return .orange
+        case .failed: return .red
+        case .stopped: return .gray
+        }
+    }
+
+    private func webhookSummaryText(for webhookStore: WebhookStore) -> String {
+        switch webhookStore.serverStatus {
+        case .running(let port):
+            return "Webhook · 127.0.0.1:\(port)"
+        case .starting:
+            return "Webhook · 启动中…"
+        case .stopped:
+            return "Webhook · 已停止"
+        case .failed(let message):
+            return "Webhook · 异常（\(message)）"
         }
     }
 }

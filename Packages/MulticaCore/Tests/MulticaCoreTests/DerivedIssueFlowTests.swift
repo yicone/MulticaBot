@@ -373,13 +373,15 @@ final class DerivedIssueFlowTests: XCTestCase {
             ]
         )
 
-        // 1. AA-38's pre-existing `in_review` gate is in the top Watchtower, NOT duplicated above the user bubble!
+        // 1. AA-38's pre-existing `in_review` gate surfaces in the workspace 「待决策」 panel,
+        //    and is NOT retroactively back-filled into the direct chat timeline before the binding timestamp!
         XCTAssertEqual(store.pendingDecisionCount, 1)
         XCTAssertTrue(store.derivedProgressCards(for: leadHub.id).isEmpty)
         XCTAssertTrue(store.storedDerivedProgressCards(for: leadHub.id).isEmpty)
 
-        // 2. Now AA-36 newly enters `in_review` via WS -> Watchtower displays AA-36,
-        //    so timeline stream STILL does NOT show a duplicate unresolved `待审查` card on the same screen!
+        // 2. Now AA-36 newly enters `in_review` via WS -> both the workspace 「待决策」 panel
+        //    and this Direct Chat's derived progress cards surface AA-36 (since the global watchtower
+        //    is decoupled from ConversationView).
         let inReviewWS = """
         {"type":"issue:updated","payload":{"issue":{"id":"iss-36","identifier":"AA-36","title":"实现离线队列回放","status":"in_review","assignee_id":"agent-worker"}}}
         """
@@ -391,9 +393,10 @@ final class DerivedIssueFlowTests: XCTestCase {
             store.storedDerivedProgressCards(for: leadHub.id).filter { $0.issueId == "iss-36" && $0.milestone == .inReview }.count,
             1
         )
-        XCTAssertTrue(
-            store.derivedProgressCards(for: leadHub.id).filter { $0.issueId == "iss-36" && $0.milestone == .inReview }.isEmpty,
-            "Active in_review card already shown in top Watchtower must not duplicate in timeline stream."
+        XCTAssertEqual(
+            store.derivedProgressCards(for: leadHub.id).filter { $0.issueId == "iss-36" && $0.milestone == .inReview }.count,
+            1,
+            "Because the workspace watchtower is decoupled from ConversationView, newly arrived derived milestones surface directly in the session timeline."
         )
 
         // 3. When AA-36 is confirmed passed via Watchtower action, pending count drops and resolved receipt syncs.
@@ -1052,5 +1055,90 @@ final class DerivedIssueFlowTests: XCTestCase {
             store.classifyMessage(divider, in: chatThreadId).matchedRule,
             "structured.wakeup_divider"
         )
+    }
+
+    @MainActor
+    func testAllDirectChatSessionsShareEqualDerivedIssueTrackingAndPinnedFirstOrdering() {
+        let now = Date()
+        let mika = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "claude",
+            model: "claude-opus-4-6",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let codex = AgentContact(
+            id: "agent-codex",
+            name: "Codex Worker",
+            role: "codex",
+            model: "gpt-5-codex",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "terminal"
+        )
+
+        let unpinnedRecent = ChatThread(
+            id: "chat:codex-1",
+            title: "Codex Worker",
+            isGroup: false,
+            kind: .directChat,
+            participants: [codex],
+            lastActivityAt: now,
+            isPinned: false
+        )
+        let pinnedOlder = ChatThread(
+            id: "chat:mika-1",
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            lastActivityAt: now.addingTimeInterval(-3600),
+            isPinned: true
+        )
+        let issue70 = ChatThread(
+            id: "issue:iss-70",
+            title: "优化缓存淘汰",
+            isGroup: false,
+            kind: .issue,
+            participants: [codex],
+            activeIssueId: "iss-70",
+            issueIdentifier: "AA-70",
+            lastActivityAt: now.addingTimeInterval(-60)
+        )
+
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [unpinnedRecent, pinnedOlder, issue70],
+            initialMessagesByThread: [
+                unpinnedRecent.id: [
+                    .agentText(senderAgentId: codex.id, senderName: codex.name, markdown: "已认领并开始推进 AA-70。")
+                ],
+                pinnedOlder.id: [],
+                issue70.id: [],
+            ]
+        )
+
+        // Pinned sessions sort first under unified 「Agent 会话」 regardless of older timestamp.
+        XCTAssertEqual(store.threads.directChatThreads().map(\.id), [pinnedOlder.id, unpinnedRecent.id])
+
+        // Non-pinned Direct Chat session tracks derived issues identically to a pinned session.
+        XCTAssertEqual(store.linkedDerivedIssues(for: unpinnedRecent.id).map(\.issueId), ["iss-70"])
+        let doneWS = """
+        {"type":"issue:updated","payload":{"issue":{"id":"iss-70","identifier":"AA-70","title":"优化缓存淘汰","status":"done","assignee_id":"agent-codex"}}}
+        """
+        for event in MulticaWebSocketEventDecoder.decodeEvents(from: doneWS) {
+            store.applySSEEvent(event)
+        }
+        XCTAssertEqual(
+            store.derivedProgressCards(for: unpinnedRecent.id).filter { $0.issueId == "iss-70" && $0.milestone == .completed }.count,
+            1
+        )
+        // Issue thread itself never receives derived cards or message filtering.
+        XCTAssertTrue(store.derivedProgressCards(for: issue70.id).isEmpty)
+        XCTAssertFalse(store.canFilterMessages(in: issue70.id))
     }
 }

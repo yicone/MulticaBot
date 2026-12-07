@@ -228,8 +228,8 @@ final class LeadDispatchDecisionLoopTests: XCTestCase {
         let leadMessages: [ChatMessageItem] = [
             .userPrompt(text: "帮我巡检一下今天所有活跃 Issue"),
             .agentText(senderAgentId: "agent-mika", senderName: "Mika", markdown: "好的，正在拉取各个任务状态。"),
+            .agentText(senderAgentId: "agent-mika", senderName: "Mika", markdown: "验收结论：MUL-39 回归全部通过。"),
             .agentText(senderAgentId: "agent-mika", senderName: "Mika", markdown: "请批：MUL-42 的热修需要确认是否立即合入 release 分支？"),
-            .agentText(senderAgentId: "agent-mika", senderName: "Mika", markdown: "验收结论：MUL-39 回归全部通过。")
         ]
         let issueMessages: [ChatMessageItem] = [
             .userPrompt(text: "Issue 描述：修复 Token 过期时的并发刷新竞态"),
@@ -261,33 +261,27 @@ final class LeadDispatchDecisionLoopTests: XCTestCase {
             ]
         )
 
-        // Lead supports filtering; Issue strictly does NOT.
-        XCTAssertTrue(store.isLeadThread(leadThread.id))
-        XCTAssertTrue(store.canFilterMessages(in: leadThread.id))
+        // Direct Chats and Issue threads are NEVER filtered destructively inside ConversationView.
+        XCTAssertTrue(store.isDirectChatThread(leadThread.id))
+        XCTAssertTrue(store.isDirectChatThread(quietThread.id))
+        XCTAssertFalse(store.canFilterMessages(in: leadThread.id))
         XCTAssertTrue(store.isIssueThread(issueThread.id))
         XCTAssertFalse(store.canFilterMessages(in: issueThread.id))
 
-        // Turn ON "仅看需决策" in Lead session & category filter
+        // Even if workspace-level decision filters are toggled, individual Direct Chat & Issue timelines remain 100% unfiltered.
         store.isLeadSessionDecisionsOnly = true
-        let filteredLead = store.displayedMessages(for: leadThread.id)
-        XCTAssertEqual(filteredLead.count, 1)
-        XCTAssertEqual(store.hiddenMessageCount(in: leadThread.id), 3)
-        // Raw stream is NEVER mutated or truncated.
-        XCTAssertEqual(store.messages(for: leadThread.id).count, 4)
-
-        // Issue thread MUST remain 100% unfiltered even while Lead filters are active!
         store.selectedLeadSignalCategory = .failure
+        XCTAssertEqual(store.displayedMessages(for: leadThread.id), leadMessages)
+        XCTAssertEqual(store.hiddenMessageCount(in: leadThread.id), 0)
         XCTAssertEqual(store.displayedMessages(for: issueThread.id).count, issueMessages.count)
         XCTAssertEqual(store.displayedMessages(for: issueThread.id), issueMessages)
         XCTAssertEqual(store.hiddenMessageCount(in: issueThread.id), 0)
 
-        // Toggling Lead filters OFF restores full stream verbatim.
         store.resetLeadSessionFilters()
         XCTAssertEqual(store.displayedMessages(for: leadThread.id), leadMessages)
-        XCTAssertEqual(store.hiddenMessageCount(in: leadThread.id), 0)
 
         // Sidebar non-destructive "仅看需决策" thread list filter:
-        // Keeps Issue with pending review + Lead watchtower, hides quiet thread.
+        // Keeps threads that themselves have pending decisions (leadThread's semantic `请批` + issueThread's pending review), hides quiet thread.
         store.isThreadListDecisionsOnly = true
         let decisionThreads = store.visibleThreads()
         XCTAssertEqual(Set(decisionThreads.map(\.id)), [leadThread.id, issueThread.id])
@@ -619,36 +613,33 @@ final class LeadDispatchDecisionLoopTests: XCTestCase {
             ]
         )
 
-        // 1. Pinned Mika session is the single unique primary Lead hub.
-        XCTAssertEqual(store.primaryLeadThreadId, mikaPinned.id)
-        XCTAssertTrue(store.isLeadThread(mikaPinned.id))
-        XCTAssertTrue(store.canFilterMessages(in: mikaPinned.id))
+        // 1. All Direct Chat sessions are grouped uniformly under 「Agent 会话」 with pinned threads sorted first,
+        //    then by most recent activity descending — no artificial primary Lead hub split.
+        let unifiedDirectChats = store.threads.directChatThreads()
+        XCTAssertEqual(
+            unifiedDirectChats.map(\.id),
+            [mikaPinned.id, mikaSecondary1.id, mikaSecondary2.id]
+        )
+        XCTAssertTrue(store.isDirectChatThread(mikaPinned.id))
+        XCTAssertTrue(store.isDirectChatThread(mikaSecondary1.id))
+        XCTAssertTrue(store.isDirectChatThread(mikaSecondary2.id))
+        XCTAssertFalse(store.isDirectChatThread(reviewIssue.id))
 
-        // 2. Neither the Lead hub row nor secondary Mika chats mirror workspace-wide `待审查` badges;
-        //    the Lead hub stays reachable under the `待决策` filter while Issue rows carry `待审查`.
-        XCTAssertFalse(store.isLeadThread(mikaSecondary1.id))
-        XCTAssertFalse(store.isLeadThread(mikaSecondary2.id))
-        XCTAssertFalse(store.canFilterMessages(in: mikaSecondary1.id))
-        XCTAssertFalse(store.canFilterMessages(in: mikaSecondary2.id))
+        // 2. Global workspace-level pending decisions live in the workspace 「待决策」 panel,
+        //    NOT hijacking quiet Direct Chat rows or duplicating badges onto pinned sessions.
+        XCTAssertEqual(store.pendingDecisionCount, 1)
         XCTAssertNil(store.primarySignalCategory(for: mikaPinned.id))
         XCTAssertEqual(store.primarySignalCategory(for: reviewIssue.id), .reviewApproval)
         XCTAssertNil(store.primarySignalCategory(for: mikaSecondary1.id))
         XCTAssertNil(store.primarySignalCategory(for: mikaSecondary2.id))
-        XCTAssertTrue(store.threadRequiresDecision(mikaPinned.id))
-        XCTAssertEqual(store.leadOnlyPendingDecisionCount, 0)
+        XCTAssertFalse(store.threadRequiresDecision(mikaPinned.id))
+        XCTAssertTrue(store.threadRequiresDecision(reviewIssue.id))
         XCTAssertFalse(store.shouldShowLeadCategoryFilterBar)
 
-        // 3. Under "待决策" thread list filter, only the unique hub + pending Issue appear;
-        //    secondary quiet Mika chats are excluded.
+        // 3. Under "仅看需决策" thread list filter, only threads that actually carry a pending decision appear.
         store.isThreadListDecisionsOnly = true
         let filteredIds = Set(store.visibleThreads().map(\.id))
-        XCTAssertEqual(filteredIds, [mikaPinned.id, reviewIssue.id])
-
-        // 4. Explicit designatedLeadHubThreadId override shifts hub ownership cleanly.
-        store.designatedLeadHubThreadId = mikaSecondary1.id
-        XCTAssertEqual(store.primaryLeadThreadId, mikaSecondary1.id)
-        XCTAssertTrue(store.isLeadThread(mikaSecondary1.id))
-        XCTAssertFalse(store.isLeadThread(mikaPinned.id))
+        XCTAssertEqual(filteredIds, [reviewIssue.id])
     }
 
     // MARK: - 5. Cancellation Error Suppression & Text/Preview Sanitization
@@ -808,12 +799,11 @@ final class LeadDispatchDecisionLoopTests: XCTestCase {
             ]
         )
 
-        // Single-category watchtower (only 2 `待审查` items):
+        // Single-category workspace 「待决策」 panel (only 2 `待审查` items):
         // - No redundant category filter bar (`全部 2` / `待审查 2`)
-        // - Lead hub row carries NO `待审查` badge and 0 lead-only pending count
+        // - Direct Chat row carries NO `待审查` badge
         // - Review cards do NOT stack a separate `待决策` pill next to `待审查`
         XCTAssertEqual(store.pendingDecisionCount, 2)
-        XCTAssertEqual(store.leadOnlyPendingDecisionCount, 0)
         XCTAssertNil(store.primarySignalCategory(for: leadHub.id))
         XCTAssertEqual(store.populatedLeadCategories.count, 1)
         XCTAssertFalse(store.shouldShowLeadCategoryFilterBar)
@@ -885,7 +875,7 @@ final class LeadDispatchDecisionLoopTests: XCTestCase {
         )
         XCTAssertEqual(multiCategoryStore.populatedLeadCategories.count, 3)
         XCTAssertTrue(multiCategoryStore.shouldShowLeadCategoryFilterBar)
-        XCTAssertEqual(multiCategoryStore.leadOnlyPendingDecisionCount, 1)
+        XCTAssertEqual(multiCategoryStore.pendingDecisionCount, 4)
         XCTAssertEqual(multiCategoryStore.primarySignalCategory(for: leadHub.id), .approvalRequest)
 
         let failureItem = multiCategoryStore.leadDispatchItems.first(where: { $0.category == .failure })
@@ -969,7 +959,6 @@ final class LeadDispatchDecisionLoopTests: XCTestCase {
             _ = store.leadDispatchItems
             _ = store.pendingLeadDecisionItems
             _ = store.pendingDecisionCount
-            _ = store.leadOnlyPendingDecisionCount
             _ = store.populatedLeadCategories
             _ = store.shouldShowLeadCategoryFilterBar
             for thread in allThreads {

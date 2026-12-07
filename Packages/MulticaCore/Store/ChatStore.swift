@@ -29,14 +29,10 @@ public struct PendingChangeRequest: Sendable, Equatable, Hashable {
 public final class ChatStore {
     internal struct LeadDispatchSnapshot: Sendable {
         let revision: UInt64
-        let primaryLeadThreadId: String?
         let items: [LeadDispatchItem]
         let pendingItems: [LeadDispatchItem]
         let pendingSourceThreadIds: Set<String>
         let primarySignalByThreadId: [String: MessageSignalCategory]
-        let leadPrimarySignal: MessageSignalCategory?
-        let watchtowerMilestoneKeys: Set<String>
-        let leadOnlyPendingDecisionCount: Int
     }
 
     public private(set) var threads: [ChatThread] {
@@ -73,26 +69,21 @@ public final class ChatStore {
     public private(set) var wakeupsByThread: [String: [ChatWakeupItem]] = [:]
     /// Wakeup IDs currently executing a cancel/retry mutation.
     public private(set) var mutatingWakeupIds: Set<String> = []
-    /// Optional explicit override designating which Lead Agent thread acts as the unique 「主调度」 hub.
-    /// When `nil`, defaults to `threads.primaryLeadThread(resolvingAgent:)`.
-    public var designatedLeadHubThreadId: String? = nil {
-        didSet { invalidateLeadDispatchCache() }
-    }
     /// Non-destructive "仅看需决策" filter for the sidebar / mobile thread list.
     public var isThreadListDecisionsOnly: Bool = false
-    /// Non-destructive "仅看需决策" filter inside the 「主调度」 (Lead Dispatch) session.
-    /// Strictly ignored for all Issue threads (`thread.kind == .issue`).
+    /// Non-destructive "仅看需决策" filter scoped to the workspace-level 「待决策」 panel.
+    /// Never filters messages inside any Issue or Direct Chat conversation.
     public var isLeadSessionDecisionsOnly: Bool = false
-    /// Optional high-signal category pill filter inside the 「主调度」 (Lead Dispatch) session.
-    /// Strictly ignored for all Issue threads (`thread.kind == .issue`).
+    /// Optional high-signal category pill filter scoped to the workspace-level 「待决策」 panel.
+    /// Never filters messages inside any Issue or Direct Chat conversation.
     public var selectedLeadSignalCategory: MessageSignalCategory? = nil
-    /// Locally acknowledged Lead Dispatch advisory IDs (for semantic/failure alerts without backend gates).
+    /// Locally acknowledged workspace decision advisory IDs (for semantic/failure alerts without backend gates).
     public private(set) var acknowledgedLeadItemIds: Set<String> = [] {
         didSet { invalidateLeadDispatchCache() }
     }
-    /// Persistent `Thread <-> Derived Issue` associations keyed by source thread ID.
+    /// Persistent `Thread <-> Derived Issue` associations keyed by source Direct Chat thread ID.
     public internal(set) var derivedIssueLinksByThread: [String: [DerivedIssueLink]] = [:]
-    /// Key-milestone feed-back cards rendered inline inside the 「主调度」 stream, keyed by source thread ID.
+    /// Key-milestone feed-back cards rendered inline inside each Direct Chat stream, keyed by source thread ID.
     public internal(set) var derivedProgressCardsByThread: [String: [DerivedIssueProgressCard]] = [:]
     /// User's selected choice for inline `AgentOptionPromptCard`s, keyed by source message ID.
     public internal(set) var selectedOptionChoiceByMessageId: [UUID: AgentOptionChoice] = [:]
@@ -189,7 +180,6 @@ public final class ChatStore {
         self.derivedProgressCardsByThread = [:]
         self.selectedOptionChoiceByMessageId = [:]
         self.selectedLeadSignalCategory = nil
-        self.designatedLeadHubThreadId = nil
         self.loadingMessageThreadIds = []
         self.streamingMessageIdsByThread = [:]
         self.ephemeralStreamMessageIdsByThread = [:]
@@ -228,7 +218,6 @@ public final class ChatStore {
                 derivedProgressCardsByThread = [:]
                 selectedOptionChoiceByMessageId = [:]
                 selectedLeadSignalCategory = nil
-                designatedLeadHubThreadId = nil
             }
         } else if !isLoadingThreads {
             isLoading = false
@@ -1154,7 +1143,7 @@ public final class ChatStore {
                 if wasNew && !replacedEphemeral {
                     incrementUnreadIfUnselected(threadId)
                 }
-                if isLeadThread(threadId) {
+                if isDirectChatThread(threadId) {
                     scanAndBindReferencedIssues(in: threadId)
                 } else if isIssueThread(threadId) {
                     syncDerivedProgressCards(forIssueThreadId: threadId)
@@ -1278,7 +1267,7 @@ public final class ChatStore {
             trackEphemeralStreamMessageId(messageId, in: threadId)
             updateSSEStreamingFlag(threadId: threadId, messageId: messageId, isStreaming: isStreaming)
             touchThreadActivity(threadId, throttleInterval: isPureStreamingContinuation ? 1.5 : 0)
-            if !isStreaming && isLeadThread(threadId) {
+            if !isStreaming && isDirectChatThread(threadId) {
                 scanAndBindReferencedIssues(in: threadId)
             }
 
@@ -1795,7 +1784,7 @@ public final class ChatStore {
             supersededStreamMessageIdsByThread.removeValue(forKey: threadId)
         }
         syncActiveStreamingThreads(for: threadId)
-        if isLeadThread(threadId) {
+        if isDirectChatThread(threadId) {
             scanAndBindReferencedIssues(in: threadId)
         } else if isIssueThread(threadId) {
             syncDerivedProgressCards(forIssueThreadId: threadId)

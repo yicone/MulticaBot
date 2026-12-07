@@ -33,6 +33,7 @@ struct MulticaBotApp: App {
         #if os(macOS)
         let macPlatform = MacPlatformServices(
             chatStore: coordinator.chatStore,
+            webhookStore: coordinator.webhookStore,
             isMockMode: coordinator.mode == .mock
         )
         coordinator.onModeChanged = { newMode in
@@ -71,6 +72,7 @@ struct MulticaBotApp: App {
         WindowGroup(id: MulticaMenuBarView.mainWindowId) {
             rootView
                 .environment(platform.daemonMonitor)
+                .environment(coordinator.webhookStore)
         }
         .defaultSize(width: 1200, height: 800)
 
@@ -80,6 +82,7 @@ struct MulticaBotApp: App {
                 runtimeStore: coordinator.runtimeStore,
                 daemonMonitor: platform.daemonMonitor
             )
+            .environment(coordinator.webhookStore)
         } label: {
             MulticaMenuBarLabel(chatStore: coordinator.chatStore)
         }

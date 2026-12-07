@@ -1,11 +1,10 @@
 import SwiftUI
 import MulticaCore
 
-/// Quick filter tabs at the top of the sidebar so pending decisions and active Issues are
-/// always one click away without duplicating the Lead Dispatch session filter.
+/// Quick filter tabs at the top of the sidebar (cleanly separated from the workspace-level
+/// 「待决策」 entry so counts are never duplicated).
 enum SidebarThreadFilter: String, CaseIterable, Identifiable, Sendable {
     case all
-    case decisions
     case issues
     case chats
 
@@ -14,56 +13,41 @@ enum SidebarThreadFilter: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .all: return "全部"
-        case .decisions: return "待决策"
         case .issues: return "Issue"
-        case .chats: return "对话"
+        case .chats: return "会话"
         }
     }
 }
 
-/// Splits threads into the single unique 「主调度」 hub thread, Active/In-Review/Blocked Issues,
-/// 1:1 Direct Chats ("Agent 会话"), and Squad group chats, with optional search & decision filtering.
-///
-/// Grouping rule:
-/// - Only the single unique Lead Dispatch hub (`primaryLeadThreadId`, preferring a pinned Lead
-///   session, otherwise the most recently active Lead direct chat) appears under "主调度".
-/// - Secondary direct chats of the same Lead Agent (e.g. extra Mika sessions) belong cleanly
-///   under "Agent 会话" so they never duplicate the global watchtower or inherit global badges.
+/// Splits threads uniformly into:
+/// - **Agent 会话** (ALL 1:1 Direct Chat threads, with pinned sessions `isPinned == true` sorted first),
+/// - **Issue 任务** (attention-needing Issues prioritized first),
+/// - **Squad 群聊** (group chats, pinned first then recent).
 struct ThreadGroups {
-    let leads: [ChatThread]
-    let issues: [ChatThread]
     let agents: [ChatThread]
+    let issues: [ChatThread]
     let squads: [ChatThread]
 
     var totalCount: Int {
-        leads.count + issues.count + agents.count + squads.count
+        agents.count + issues.count + squads.count
     }
 
     var chatCount: Int {
-        leads.count + agents.count + squads.count
+        agents.count + squads.count
     }
 
     init(
         threads: [ChatThread],
         searchText: String = "",
-        decisionsOnly: Bool = false,
-        primaryLeadThreadId: String? = nil,
         agentLookup: ((String) -> AgentContact?)? = nil,
-        isAttentionIssue: (ChatThread) -> Bool = { $0.unreadCount > 0 },
-        requiresDecision: (ChatThread) -> Bool = { _ in false }
+        isAttentionIssue: (ChatThread) -> Bool = { $0.unreadCount > 0 }
     ) {
-        let resolvedPrimaryLeadId = primaryLeadThreadId
-            ?? threads.primaryLeadThread(resolvingAgent: agentLookup)?.id
-
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let decisionScoped: [ChatThread] = decisionsOnly
-            ? threads.filter(requiresDecision)
-            : threads
         let filtered: [ChatThread]
         if query.isEmpty {
-            filtered = decisionScoped
+            filtered = threads
         } else {
-            filtered = decisionScoped.filter { thread in
+            filtered = threads.filter { thread in
                 thread.title.localizedCaseInsensitiveContains(query)
                     || (thread.issueIdentifier?.localizedCaseInsensitiveContains(query) ?? false)
                     || (thread.activeIssueId?.localizedCaseInsensitiveContains(query) ?? false)
@@ -75,7 +59,8 @@ struct ThreadGroups {
             }
         }
 
-        self.leads = filtered.filter { $0.id == resolvedPrimaryLeadId }
+        self.agents = filtered.directChatThreads()
+
         let rawIssues = filtered.filter { $0.kind == .issue }
         let attentionIssueIds = Set(rawIssues.compactMap { isAttentionIssue($0) ? $0.id : nil })
         self.issues = rawIssues.sorted { lhs, rhs in
@@ -86,12 +71,18 @@ struct ThreadGroups {
             }
             return lhs.lastActivityAt > rhs.lastActivityAt
         }
-        self.agents = filtered
-            .filter { !$0.isGroup && $0.kind != .issue && $0.id != resolvedPrimaryLeadId }
-            .sorted { $0.lastActivityAt > $1.lastActivityAt }
+
         self.squads = filtered
             .filter(\.isGroup)
-            .sorted { $0.lastActivityAt > $1.lastActivityAt }
+            .sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned {
+                    return lhs.isPinned
+                }
+                if lhs.lastActivityAt != rhs.lastActivityAt {
+                    return lhs.lastActivityAt > rhs.lastActivityAt
+                }
+                return lhs.id < rhs.id
+            }
     }
 }
 
@@ -117,42 +108,52 @@ public struct WorkspaceSwitcherModel {
     }
 }
 
-/// Sidebar for the macOS split shell and regular-width iOS (SPEC.md §4.1):
-/// fixed top Workspace switcher + quick filter + search, cleanly clipped scrolling thread list
-/// with Issues prioritized above Direct Chats, and fixed bottom local daemon/runtime footer.
+/// Sidebar for the macOS split shell and regular-width iOS:
+/// fixed top Workspace switcher + unified workspace 「待决策」 entry + filter + search,
+/// uniformly grouped 「Agent 会话」(pinned first), 「Issue 任务」, 「Squad 群聊」,
+/// and fixed bottom local daemon/webhook/runtime footer.
 struct SidebarView: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
     let runtimeStore: RuntimeStore
     let workspace: WorkspaceSwitcherModel
     let localRuntimeId: String?
+    var isPendingDecisionsSelected: Bool = false
+    var onSelectPendingDecisions: (() -> Void)? = nil
+    var onSelectThread: ((String) -> Void)? = nil
 
     init(
         chatStore: ChatStore,
         agentStore: AgentStore = AgentStore(),
         runtimeStore: RuntimeStore,
         workspace: WorkspaceSwitcherModel,
-        localRuntimeId: String?
+        localRuntimeId: String?,
+        isPendingDecisionsSelected: Bool = false,
+        onSelectPendingDecisions: (() -> Void)? = nil,
+        onSelectThread: ((String) -> Void)? = nil
     ) {
         self.chatStore = chatStore
         self.agentStore = agentStore
         self.runtimeStore = runtimeStore
         self.workspace = workspace
         self.localRuntimeId = localRuntimeId
+        self.isPendingDecisionsSelected = isPendingDecisionsSelected
+        self.onSelectPendingDecisions = onSelectPendingDecisions
+        self.onSelectThread = onSelectThread
     }
 
     @State private var filter: SidebarThreadFilter = .all
     @State private var searchText: String = ""
-    @State private var isLeadsExpanded: Bool = true
-    @State private var isIssuesExpanded: Bool = true
     @State private var isAgentsExpanded: Bool = true
+    @State private var isIssuesExpanded: Bool = true
     @State private var isSquadsExpanded: Bool = true
 
     private var selection: Binding<String?> {
         Binding(
-            get: { chatStore.selectedThreadId },
+            get: { isPendingDecisionsSelected ? nil : chatStore.selectedThreadId },
             set: { threadId in
                 if let threadId {
+                    onSelectThread?(threadId)
                     chatStore.selectThread(threadId)
                 }
             }
@@ -163,46 +164,24 @@ struct SidebarView: View {
         chatStore.threadRequiresDecision(thread.id)
     }
 
-    private var activeFilterBinding: Binding<SidebarThreadFilter> {
-        Binding(
-            get: { chatStore.isThreadListDecisionsOnly ? .decisions : filter },
-            set: { newValue in
-                if newValue == .decisions {
-                    chatStore.isThreadListDecisionsOnly = true
-                    filter = .decisions
-                } else {
-                    chatStore.isThreadListDecisionsOnly = false
-                    filter = newValue
-                }
-            }
-        )
-    }
-
     var body: some View {
         let lookup: (String) -> AgentContact? = { agentStore.agent(withId: $0) }
-        let primaryLeadId = chatStore.primaryLeadThreadId
-        let activeFilter = chatStore.isThreadListDecisionsOnly ? SidebarThreadFilter.decisions : filter
         let allGroups = ThreadGroups(
             threads: chatStore.threads,
-            primaryLeadThreadId: primaryLeadId,
             agentLookup: lookup,
-            isAttentionIssue: needsAttention,
-            requiresDecision: needsAttention
+            isAttentionIssue: needsAttention
         )
-        let hasActiveSidebarQuery = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || chatStore.isThreadListDecisionsOnly
-        let visibleGroups = hasActiveSidebarQuery
+        let hasActiveSearch = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let visibleGroups = hasActiveSearch
             ? ThreadGroups(
                 threads: chatStore.threads,
                 searchText: searchText,
-                decisionsOnly: chatStore.isThreadListDecisionsOnly,
-                primaryLeadThreadId: primaryLeadId,
                 agentLookup: lookup,
-                isAttentionIssue: needsAttention,
-                requiresDecision: needsAttention
+                isAttentionIssue: needsAttention
             )
             : allGroups
         let attentionIssueCount = allGroups.issues.filter(needsAttention).count
+        let attentionAgentCount = allGroups.agents.filter(needsAttention).count
         let pendingDecisionCount = chatStore.pendingDecisionCount
         let showFullLoading = chatStore.isSwitchingWorkspace
             || (chatStore.isLoadingThreads && chatStore.threads.isEmpty)
@@ -215,12 +194,18 @@ struct SidebarView: View {
                     isSyncing: chatStore.isSwitchingWorkspace || chatStore.isLoadingThreads
                 )
 
+                if let onSelectPendingDecisions {
+                    WorkspacePendingDecisionsEntryButton(
+                        pendingCount: pendingDecisionCount,
+                        isSelected: isPendingDecisionsSelected,
+                        action: onSelectPendingDecisions
+                    )
+                }
+
                 SidebarFilterBar(
-                    selection: activeFilterBinding,
+                    selection: $filter,
                     totalCount: allGroups.totalCount,
-                    pendingDecisionCount: pendingDecisionCount,
                     issueCount: allGroups.issues.count,
-                    attentionIssueCount: attentionIssueCount,
                     chatCount: allGroups.chatCount
                 )
 
@@ -241,7 +226,7 @@ struct SidebarView: View {
                 } else {
                     sidebarList(
                         groups: visibleGroups,
-                        activeFilter: activeFilter,
+                        attentionAgentCount: attentionAgentCount,
                         attentionIssueCount: attentionIssueCount
                     )
                 }
@@ -260,12 +245,12 @@ struct SidebarView: View {
     @ViewBuilder
     private func sidebarList(
         groups: ThreadGroups,
-        activeFilter: SidebarThreadFilter,
+        attentionAgentCount: Int,
         attentionIssueCount: Int
     ) -> some View {
         let isEmptyFiltered: Bool = {
-            switch activeFilter {
-            case .all, .decisions:
+            switch filter {
+            case .all:
                 return groups.totalCount == 0
             case .issues:
                 return groups.issues.isEmpty
@@ -275,29 +260,28 @@ struct SidebarView: View {
         }()
 
         List(selection: selection) {
-            if activeFilter != .issues, !groups.leads.isEmpty {
+            if filter != .issues, !groups.agents.isEmpty {
                 Section {
-                    if activeFilter == .chats || activeFilter == .decisions || isLeadsExpanded {
-                        ForEach(groups.leads) { lead in
-                            row(for: lead, isPinned: true)
-                                .tag(lead.id)
+                    if filter == .chats || isAgentsExpanded {
+                        ForEach(groups.agents) { thread in
+                            row(for: thread, isPinned: thread.isPinned)
+                                .tag(thread.id)
                         }
                     }
                 } header: {
                     CollapsibleSidebarSectionHeader(
-                        title: "主调度",
-                        count: groups.leads.count,
-                        attentionCount: chatStore.leadOnlyPendingDecisionCount,
-                        attentionLabel: "待决策",
-                        isCollapsible: activeFilter == .all && groups.leads.count > 1,
-                        isExpanded: $isLeadsExpanded
+                        title: "Agent 会话",
+                        count: groups.agents.count,
+                        attentionCount: attentionAgentCount,
+                        isCollapsible: filter == .all,
+                        isExpanded: $isAgentsExpanded
                     )
                 }
             }
 
-            if activeFilter != .chats, !groups.issues.isEmpty {
+            if filter != .chats, !groups.issues.isEmpty {
                 Section {
-                    if activeFilter == .issues || activeFilter == .decisions || isIssuesExpanded {
+                    if filter == .issues || isIssuesExpanded {
                         ForEach(groups.issues) { thread in
                             row(for: thread)
                                 .tag(thread.id)
@@ -308,36 +292,17 @@ struct SidebarView: View {
                         title: "Issue 任务",
                         count: groups.issues.count,
                         attentionCount: attentionIssueCount,
-                        isCollapsible: activeFilter == .all,
+                        isCollapsible: filter == .all,
                         isExpanded: $isIssuesExpanded
                     )
                 }
             }
 
-            if activeFilter != .issues, !groups.agents.isEmpty {
+            if filter != .issues, !groups.squads.isEmpty {
                 Section {
-                    if activeFilter == .chats || activeFilter == .decisions || isAgentsExpanded {
-                        ForEach(groups.agents) { thread in
-                            row(for: thread)
-                                .tag(thread.id)
-                        }
-                    }
-                } header: {
-                    CollapsibleSidebarSectionHeader(
-                        title: "Agent 会话",
-                        count: groups.agents.count,
-                        attentionCount: 0,
-                        isCollapsible: activeFilter == .all,
-                        isExpanded: $isAgentsExpanded
-                    )
-                }
-            }
-
-            if activeFilter != .issues, !groups.squads.isEmpty {
-                Section {
-                    if activeFilter == .chats || activeFilter == .decisions || isSquadsExpanded {
+                    if filter == .chats || isSquadsExpanded {
                         ForEach(groups.squads) { thread in
-                            row(for: thread)
+                            row(for: thread, isPinned: thread.isPinned)
                                 .tag(thread.id)
                         }
                     }
@@ -346,7 +311,7 @@ struct SidebarView: View {
                         title: "Squad 群聊",
                         count: groups.squads.count,
                         attentionCount: 0,
-                        isCollapsible: activeFilter == .all,
+                        isCollapsible: filter == .all,
                         isExpanded: $isSquadsExpanded
                     )
                 }
@@ -356,20 +321,85 @@ struct SidebarView: View {
         .overlay {
             if isEmptyFiltered {
                 SidebarEmptyFilterState(
-                    filter: activeFilter,
-                    decisionsOnly: chatStore.isThreadListDecisionsOnly,
+                    filter: filter,
                     hasSearchText: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ) {
                     searchText = ""
                     filter = .all
-                    chatStore.isThreadListDecisionsOnly = false
                 }
             }
         }
     }
 
     private func row(for thread: ChatThread, isPinned: Bool = false) -> ThreadRowView {
-        ThreadRowView(thread: thread, chatStore: chatStore, agentStore: agentStore, isPinned: isPinned)
+        ThreadRowView(
+            thread: thread,
+            chatStore: chatStore,
+            agentStore: agentStore,
+            isPinned: isPinned,
+            isSelectedOverride: isPendingDecisionsSelected ? false : nil
+        )
+    }
+}
+
+// MARK: - Workspace-Level Pending Decisions Entry
+
+struct WorkspacePendingDecisionsEntryButton: View {
+    let pendingCount: Int
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "scope")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(isSelected ? Color.white : (pendingCount > 0 ? Color.orange : Color.secondary))
+
+                Text("待决策")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(isSelected ? Color.white : Color.primary)
+
+                Spacer(minLength: 4)
+
+                if pendingCount > 0 {
+                    Text("\(pendingCount)")
+                        .font(.caption2.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? Color.orange : Color.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            isSelected ? Color.white : Color.orange,
+                            in: Capsule()
+                        )
+                } else {
+                    Text("已清空")
+                        .font(.caption2)
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                isSelected
+                    ? Color.orange
+                    : (pendingCount > 0 ? Color.orange.opacity(0.11) : Color.primary.opacity(0.05)),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(
+                        isSelected
+                            ? Color.clear
+                            : (pendingCount > 0 ? Color.orange.opacity(0.28) : Color.clear),
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(pendingCount > 0 ? "待决策，\(pendingCount) 项" : "待决策，暂无事项")
     }
 }
 
@@ -378,17 +408,14 @@ struct SidebarView: View {
 struct SidebarFilterBar: View {
     @Binding var selection: SidebarThreadFilter
     let totalCount: Int
-    let pendingDecisionCount: Int
     let issueCount: Int
-    let attentionIssueCount: Int
     let chatCount: Int
 
     var body: some View {
         HStack(spacing: 3) {
-            pill(.all, count: totalCount, showCount: false, highlightBadge: false)
-            pill(.decisions, count: pendingDecisionCount, showCount: pendingDecisionCount > 0, highlightBadge: true)
-            pill(.issues, count: issueCount, showCount: issueCount > 0, highlightBadge: false)
-            pill(.chats, count: chatCount, showCount: false, highlightBadge: false)
+            pill(.all, count: totalCount, showCount: false)
+            pill(.chats, count: chatCount, showCount: chatCount > 0)
+            pill(.issues, count: issueCount, showCount: issueCount > 0)
         }
         .padding(3)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
@@ -397,11 +424,9 @@ struct SidebarFilterBar: View {
     private func pill(
         _ tab: SidebarThreadFilter,
         count: Int,
-        showCount: Bool,
-        highlightBadge: Bool
+        showCount: Bool
     ) -> some View {
         let isSelected = selection == tab
-        let selectedFill: Color = (tab == .decisions) ? .orange : .accentColor
 
         return Button {
             withAnimation(.snappy(duration: 0.18)) {
@@ -422,15 +447,9 @@ struct SidebarFilterBar: View {
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 0.5)
-                        .foregroundStyle(
-                            isSelected
-                                ? Color.white
-                                : (highlightBadge ? Color.orange : Color.secondary)
-                        )
+                        .foregroundStyle(isSelected ? Color.white : Color.secondary)
                         .background(
-                            isSelected
-                                ? Color.white.opacity(0.24)
-                                : (highlightBadge ? Color.orange.opacity(0.16) : Color.primary.opacity(0.08)),
+                            isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.08),
                             in: Capsule()
                         )
                 }
@@ -440,7 +459,7 @@ struct SidebarFilterBar: View {
             .padding(.horizontal, 4)
             .foregroundStyle(isSelected ? Color.white : Color.primary)
             .background(
-                isSelected ? selectedFill : Color.clear,
+                isSelected ? Color.accentColor : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6))
@@ -583,7 +602,6 @@ struct SidebarLoadingStateView: View {
 
 struct SidebarEmptyFilterState: View {
     let filter: SidebarThreadFilter
-    var decisionsOnly: Bool = false
     let hasSearchText: Bool
     let onReset: () -> Void
 
@@ -591,7 +609,7 @@ struct SidebarEmptyFilterState: View {
         VStack(spacing: 8) {
             Image(systemName: hasSearchText
                 ? "magnifyingglass"
-                : (decisionsOnly ? "checkmark.seal" : (filter == .issues ? "doc.text.magnifyingglass" : "bubble.left.and.bubble.right"))
+                : (filter == .issues ? "doc.text.magnifyingglass" : "bubble.left.and.bubble.right")
             )
                 .font(.title3)
                 .foregroundStyle(.secondary)
@@ -599,13 +617,13 @@ struct SidebarEmptyFilterState: View {
             Text(
                 hasSearchText
                     ? "未找到匹配的会话"
-                    : (decisionsOnly ? "当前暂无待决策会话" : (filter == .issues ? "暂无活跃的 Issue 任务" : "暂无会话"))
+                    : (filter == .issues ? "暂无活跃的 Issue 任务" : "暂无会话")
             )
             .font(.callout)
             .foregroundStyle(.secondary)
 
-            if hasSearchText || filter != .all || decisionsOnly {
-                Button(decisionsOnly ? "关闭筛选，查看全部" : "显示全部", action: onReset)
+            if hasSearchText || filter != .all {
+                Button("显示全部", action: onReset)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
@@ -632,7 +650,8 @@ struct ThreadRowView: View {
         thread: ChatThread,
         chatStore: ChatStore,
         agentStore: AgentStore? = nil,
-        isPinned: Bool = false
+        isPinned: Bool = false,
+        isSelectedOverride: Bool? = nil
     ) {
         self.thread = thread
         if let primary = thread.primaryAgent {
@@ -650,7 +669,7 @@ struct ThreadRowView: View {
         self.hasPendingReview = chatStore.hasPendingReview(in: thread.id)
         self.hasOpenBlocker = chatStore.hasOpenBlocker(in: thread.id)
         self.signalCategory = resolvedSignal
-        self.isSelected = (chatStore.selectedThreadId == thread.id)
+        self.isSelected = isSelectedOverride ?? (chatStore.selectedThreadId == thread.id)
         self.isPinned = isPinned
     }
 
@@ -798,6 +817,9 @@ extension ChatMessageItem {
     var previewText: String {
         switch content {
         case .userPrompt(let text, let attachments):
+            if let webhook = WebhookEnvelope.parse(from: text) {
+                return "Webhook · \(webhook.source): \(webhook.summary)"
+            }
             return text.isEmpty ? "\(attachments.count) 个附件" : "你: \(text)"
         case .agentText(let markdown, _):
             let plain = String(InlineMarkdown.attributed(markdown).characters)
@@ -893,7 +915,7 @@ private struct WorkspaceSwitcherView: View {
 
 #if os(iOS)
 /// Bottom-of-sidebar indicator on iPad for the runtime hosted on this device. macOS shows
-/// the local daemon instead (`LocalDaemonSidebarFooter`).
+/// the local daemon + webhook status instead (`LocalDaemonSidebarFooter`).
 private struct LocalRuntimeStatusView: View {
     let runtimeStore: RuntimeStore
     let localRuntimeId: String?
@@ -958,7 +980,8 @@ private struct LocalRuntimeStatusView: View {
             profiles: [MockMulticaService.sampleServerProfile],
             activeProfileId: MockMulticaService.sampleServerProfile.id
         ),
-        localRuntimeId: MockMulticaService.sampleRuntimes.first?.id
+        localRuntimeId: MockMulticaService.sampleRuntimes.first?.id,
+        onSelectPendingDecisions: {}
     )
     .frame(width: 260, height: 520)
 }

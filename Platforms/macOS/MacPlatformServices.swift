@@ -11,12 +11,14 @@ final class MacPlatformServices {
 
     let daemonMonitor: LocalDaemonMonitor
     let quickDispatchPanel: QuickDispatchPanelController
+    let webhookStore: WebhookStore
 
     private(set) var isHotKeyRegistered = false
 
-    init(chatStore: ChatStore, isMockMode: Bool) {
+    init(chatStore: ChatStore, webhookStore: WebhookStore, isMockMode: Bool) {
         daemonMonitor = LocalDaemonMonitor(controller: LocalDaemonMonitor.controller(isMockMode: isMockMode))
         quickDispatchPanel = QuickDispatchPanelController(chatStore: chatStore)
+        self.webhookStore = webhookStore
         Self.current = self
     }
 
@@ -38,10 +40,13 @@ final class MacPlatformServices {
         isHotKeyRegistered = GlobalHotKey.quickDispatch.register {
             panel.toggle()
         }
+
+        webhookStore.startServerIfEnabled()
     }
 
     func applicationWillTerminate() {
         GlobalHotKey.quickDispatch.unregister()
+        webhookStore.stopServer()
     }
 }
 

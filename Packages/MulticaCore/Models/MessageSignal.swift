@@ -143,6 +143,15 @@ public enum MessageSignalClassifier: Sendable {
     ) -> MessageSignalClassification {
         switch item.content {
         case .userPrompt(let text, _):
+            if let webhook = WebhookEnvelope.parse(from: text) {
+                return MessageSignalClassification(
+                    primaryCategory: .general,
+                    tags: [],
+                    requiresDecision: false,
+                    summary: "Webhook (\(webhook.source)) · \(webhook.summary)",
+                    matchedRule: "webhook.trigger"
+                )
+            }
             return MessageSignalClassification(
                 primaryCategory: .general,
                 tags: [],

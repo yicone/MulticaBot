@@ -42,17 +42,17 @@ struct MobileTabShell: View {
 
             NavigationStack {
                 ReviewInboxView(chatStore: chatStore, agentStore: agentStore, router: router)
-                    .navigationTitle("审批收件箱")
+                    .navigationTitle("待决策")
                     .toolbar {
                         settingsButtonItem
                         statusPillItem
                     }
             }
             .tabItem {
-                Label("审批收件箱", systemImage: "tray.full")
+                Label("待决策", systemImage: "scope")
             }
             .tag(MainTab.inbox)
-            .badge(chatStore.pendingReviewCount)
+            .badge(chatStore.pendingDecisionCount)
         }
         .fullScreenCover(item: $router.diffSheetContext) { context in
             DiffSheetView(context: context, chatStore: chatStore)
@@ -101,7 +101,14 @@ struct MobileTabShell: View {
                     agentStore: agentStore,
                     runtimeStore: runtimeStore,
                     workspace: workspace,
-                    localRuntimeId: localRuntimeId
+                    localRuntimeId: localRuntimeId,
+                    isPendingDecisionsSelected: router.isShowingPendingDecisions,
+                    onSelectPendingDecisions: {
+                        router.isShowingPendingDecisions = true
+                    },
+                    onSelectThread: { _ in
+                        router.isShowingPendingDecisions = false
+                    }
                 )
                 .navigationTitle("消息")
                 .toolbar {
@@ -109,7 +116,11 @@ struct MobileTabShell: View {
                 }
             } detail: {
                 NavigationStack {
-                    conversation(for: chatStore.selectedThreadId)
+                    if router.isShowingPendingDecisions {
+                        ReviewInboxView(chatStore: chatStore, agentStore: agentStore, router: router)
+                    } else {
+                        conversation(for: chatStore.selectedThreadId)
+                    }
                 }
             }
         }
@@ -164,7 +175,7 @@ struct MobileTabShell: View {
             StatusPillView(
                 onlineRuntimeCount: runtimeStore.onlineRuntimeCount,
                 totalRuntimeCount: runtimeStore.runtimes.count,
-                pendingReviewCount: chatStore.pendingReviewCount
+                pendingReviewCount: chatStore.pendingDecisionCount
             ) {
                 router.selectedTab = .inbox
             }
@@ -172,75 +183,49 @@ struct MobileTabShell: View {
     }
 }
 
-/// Compact Chats list: filter bar + search, pinned Lead Agent, prioritized Issue tasks,
-/// direct chats, and Squad chats.
+/// Compact Chats list: filter bar + search, unified 「Agent 会话」(pinned first),
+/// prioritized Issue tasks, and Squad chats.
 private struct CompactChatListView: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
 
     @State private var filter: SidebarThreadFilter = .all
     @State private var searchText: String = ""
-    @State private var isLeadsExpanded: Bool = true
-    @State private var isIssuesExpanded: Bool = true
     @State private var isAgentsExpanded: Bool = true
+    @State private var isIssuesExpanded: Bool = true
     @State private var isSquadsExpanded: Bool = true
 
     private func needsAttention(_ thread: ChatThread) -> Bool {
         chatStore.threadRequiresDecision(thread.id)
     }
 
-    private var activeFilterBinding: Binding<SidebarThreadFilter> {
-        Binding(
-            get: { chatStore.isThreadListDecisionsOnly ? .decisions : filter },
-            set: { newValue in
-                if newValue == .decisions {
-                    chatStore.isThreadListDecisionsOnly = true
-                    filter = .decisions
-                } else {
-                    chatStore.isThreadListDecisionsOnly = false
-                    filter = newValue
-                }
-            }
-        )
-    }
-
     var body: some View {
         let lookup: (String) -> AgentContact? = { agentStore.agent(withId: $0) }
-        let primaryLeadId = chatStore.primaryLeadThreadId
-        let activeFilter = chatStore.isThreadListDecisionsOnly ? SidebarThreadFilter.decisions : filter
         let allGroups = ThreadGroups(
             threads: chatStore.threads,
-            primaryLeadThreadId: primaryLeadId,
             agentLookup: lookup,
-            isAttentionIssue: needsAttention,
-            requiresDecision: needsAttention
+            isAttentionIssue: needsAttention
         )
         let hasActiveQuery = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || chatStore.isThreadListDecisionsOnly
         let groups = hasActiveQuery
             ? ThreadGroups(
                 threads: chatStore.threads,
                 searchText: searchText,
-                decisionsOnly: chatStore.isThreadListDecisionsOnly,
-                primaryLeadThreadId: primaryLeadId,
                 agentLookup: lookup,
-                isAttentionIssue: needsAttention,
-                requiresDecision: needsAttention
+                isAttentionIssue: needsAttention
             )
             : allGroups
         let attentionIssueCount = allGroups.issues.filter(needsAttention).count
-        let pendingDecisionCount = chatStore.pendingDecisionCount
+        let attentionAgentCount = allGroups.agents.filter(needsAttention).count
         let showFullLoading = chatStore.isSwitchingWorkspace
             || ((chatStore.isLoading || chatStore.isLoadingThreads) && chatStore.threads.isEmpty)
 
         VStack(spacing: 0) {
             VStack(spacing: 8) {
                 SidebarFilterBar(
-                    selection: activeFilterBinding,
+                    selection: $filter,
                     totalCount: allGroups.totalCount,
-                    pendingDecisionCount: pendingDecisionCount,
                     issueCount: allGroups.issues.count,
-                    attentionIssueCount: attentionIssueCount,
                     chatCount: allGroups.chatCount
                 )
                 SidebarSearchField(text: $searchText)
@@ -257,28 +242,27 @@ private struct CompactChatListView: View {
                 )
             } else {
                 List {
-                    if activeFilter != .issues, !groups.leads.isEmpty {
+                    if filter != .issues, !groups.agents.isEmpty {
                         Section {
-                            if activeFilter == .chats || activeFilter == .decisions || isLeadsExpanded {
-                                ForEach(groups.leads) { lead in
-                                    link(to: lead, isPinned: true)
+                            if filter == .chats || isAgentsExpanded {
+                                ForEach(groups.agents) { thread in
+                                    link(to: thread, isPinned: thread.isPinned)
                                 }
                             }
                         } header: {
                             CollapsibleSidebarSectionHeader(
-                                title: "主调度",
-                                count: groups.leads.count,
-                                attentionCount: chatStore.leadOnlyPendingDecisionCount,
-                                attentionLabel: "待决策",
-                                isCollapsible: activeFilter == .all && groups.leads.count > 1,
-                                isExpanded: $isLeadsExpanded
+                                title: "Agent 会话",
+                                count: groups.agents.count,
+                                attentionCount: attentionAgentCount,
+                                isCollapsible: filter == .all,
+                                isExpanded: $isAgentsExpanded
                             )
                         }
                     }
 
-                    if activeFilter != .chats, !groups.issues.isEmpty {
+                    if filter != .chats, !groups.issues.isEmpty {
                         Section {
-                            if activeFilter == .issues || activeFilter == .decisions || isIssuesExpanded {
+                            if filter == .issues || isIssuesExpanded {
                                 ForEach(groups.issues) { thread in
                                     link(to: thread)
                                 }
@@ -288,35 +272,17 @@ private struct CompactChatListView: View {
                                 title: "Issue 任务",
                                 count: groups.issues.count,
                                 attentionCount: attentionIssueCount,
-                                isCollapsible: activeFilter == .all,
+                                isCollapsible: filter == .all,
                                 isExpanded: $isIssuesExpanded
                             )
                         }
                     }
 
-                    if activeFilter != .issues, !groups.agents.isEmpty {
+                    if filter != .issues, !groups.squads.isEmpty {
                         Section {
-                            if activeFilter == .chats || activeFilter == .decisions || isAgentsExpanded {
-                                ForEach(groups.agents) { thread in
-                                    link(to: thread)
-                                }
-                            }
-                        } header: {
-                            CollapsibleSidebarSectionHeader(
-                                title: "Agent 会话",
-                                count: groups.agents.count,
-                                attentionCount: 0,
-                                isCollapsible: activeFilter == .all,
-                                isExpanded: $isAgentsExpanded
-                            )
-                        }
-                    }
-
-                    if activeFilter != .issues, !groups.squads.isEmpty {
-                        Section {
-                            if activeFilter == .chats || activeFilter == .decisions || isSquadsExpanded {
+                            if filter == .chats || isSquadsExpanded {
                                 ForEach(groups.squads) { thread in
-                                    link(to: thread)
+                                    link(to: thread, isPinned: thread.isPinned)
                                 }
                             }
                         } header: {
@@ -324,7 +290,7 @@ private struct CompactChatListView: View {
                                 title: "Squad 群聊",
                                 count: groups.squads.count,
                                 attentionCount: 0,
-                                isCollapsible: activeFilter == .all,
+                                isCollapsible: filter == .all,
                                 isExpanded: $isSquadsExpanded
                             )
                         }
@@ -333,21 +299,19 @@ private struct CompactChatListView: View {
                 .clipped()
                 .overlay {
                     let isEmptyFiltered: Bool = {
-                        switch activeFilter {
-                        case .all, .decisions: return groups.totalCount == 0
+                        switch filter {
+                        case .all: return groups.totalCount == 0
                         case .issues: return groups.issues.isEmpty
                         case .chats: return groups.chatCount == 0
                         }
                     }()
                     if isEmptyFiltered {
                         SidebarEmptyFilterState(
-                            filter: activeFilter,
-                            decisionsOnly: chatStore.isThreadListDecisionsOnly,
+                            filter: filter,
                             hasSearchText: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ) {
                             searchText = ""
                             filter = .all
-                            chatStore.isThreadListDecisionsOnly = false
                         }
                     }
                 }

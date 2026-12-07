@@ -108,7 +108,7 @@ public extension ChatStore {
         guard selectedOptionChoiceByMessageId[prompt.sourceMessageId] == nil else { return }
         selectedOptionChoiceByMessageId[prompt.sourceMessageId] = choice
         await sendPrompt(choice.replyText, in: threadId)
-        if isLeadThread(threadId) {
+        if isDirectChatThread(threadId) {
             scanAndBindReferencedIssues(in: threadId)
         }
     }
@@ -120,45 +120,16 @@ public extension ChatStore {
         derivedIssueLinksByThread[threadId] ?? []
     }
 
-    /// Progress feed-back cards displayed inside the 「主调度」 stream (always empty for Issue threads).
-    ///
-    /// Automatically suppresses unresolved `in_review` / `blocked` / `failed` timeline cards whose
-    /// exact state is already shown in the top `主调度决策台`, preventing on-screen duplication.
+    /// Progress feed-back cards displayed inside a Direct Chat stream (always empty for Issue threads).
     func derivedProgressCards(for threadId: String) -> [DerivedIssueProgressCard] {
-        guard isLeadThread(threadId) else { return [] }
-        let activeWatchtowerKeys = activeWatchtowerMilestoneKeys()
-        let cards = (derivedProgressCardsByThread[threadId] ?? []).filter { card in
-            if !card.isResolved,
-               card.milestone == .inReview || card.milestone == .blocked || card.milestone == .failed {
-                let key = "\(card.issueId)::\(card.milestone.rawValue)"
-                if activeWatchtowerKeys.contains(key) {
-                    return false
-                }
-            }
-            return true
-        }
-        if isLeadSessionDecisionsOnly || selectedLeadSignalCategory != nil {
-            return cards.filter { card in
-                if isLeadSessionDecisionsOnly {
-                    guard card.milestone.requiresDecision && !card.isResolved else { return false }
-                }
-                if let category = selectedLeadSignalCategory {
-                    guard card.milestone.signalCategory == category else { return false }
-                }
-                return true
-            }
-        }
-        return cards
-    }
-
-    /// Raw (non-watchtower-suppressed) derived milestone cards stored for `threadId`.
-    func storedDerivedProgressCards(for threadId: String) -> [DerivedIssueProgressCard] {
-        guard isLeadThread(threadId) else { return [] }
+        guard isDirectChatThread(threadId) else { return [] }
         return derivedProgressCardsByThread[threadId] ?? []
     }
 
-    private func activeWatchtowerMilestoneKeys() -> Set<String> {
-        leadDispatchSnapshot().watchtowerMilestoneKeys
+    /// Raw derived milestone cards stored for `threadId` (always empty for Issue threads).
+    func storedDerivedProgressCards(for threadId: String) -> [DerivedIssueProgressCard] {
+        guard isDirectChatThread(threadId) else { return [] }
+        return derivedProgressCardsByThread[threadId] ?? []
     }
 
     func bindDerivedIssue(_ link: DerivedIssueLink) {
@@ -182,10 +153,10 @@ public extension ChatStore {
         persistDerivedIssueLinks()
     }
 
-    /// Scans completed 「主调度」 replies for real workspace Issue identifiers (e.g. `AA-33`, `AA-38`)
+    /// Scans completed Direct Chat replies for real workspace Issue identifiers (e.g. `AA-33`, `AA-38`)
     /// and persistently binds matching existing Issue threads for key-milestone feed-back.
     func scanAndBindReferencedIssues(in threadId: String) {
-        guard isLeadThread(threadId) else { return }
+        guard isDirectChatThread(threadId) else { return }
         let issueThreads = threads.filter { $0.kind == .issue }
         guard !issueThreads.isEmpty else { return }
 
@@ -232,10 +203,10 @@ public extension ChatStore {
 
     // MARK: - Key-Milestone Feed-Back Synchronization & Deduplication
 
-    /// Re-scans the primary Lead hub for referenced/newly created Issues and reconciles key milestones.
+    /// Re-scans all Direct Chat sessions for referenced/newly created Issues and reconciles key milestones.
     func syncAllDerivedIssues() {
-        if let hubId = primaryLeadThreadId {
-            scanAndBindReferencedIssues(in: hubId)
+        for thread in threads.directChatThreads() {
+            scanAndBindReferencedIssues(in: thread.id)
         }
         let allLinkedIssueThreadIds = Set(
             derivedIssueLinksByThread.values.flatMap { $0.map(\.issueThreadId) }
@@ -340,7 +311,7 @@ public extension ChatStore {
                             issueTitle: issueThread?.title ?? (title.isEmpty ? link.issueTitle : title),
                             milestone: .inReview,
                             summary: resolvedSummary,
-                            recommendedNextStep: "可直接确认通过、标记 Done 或退回修改，无需离开主调度。",
+                            recommendedNextStep: "可直接确认通过、标记 Done 或退回修改。",
                             sourceMessageId: msg.id,
                             actions: actions,
                             createdAt: msg.createdAt,

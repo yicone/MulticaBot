@@ -63,6 +63,9 @@ public struct ConnectionSettingsView: View {
             connectionTestSection
             workspaceSection
             githubDiffSection
+            #if os(iOS)
+            iosWebhookInfoSection
+            #endif
             actionSection
         }
         .formStyle(.grouped)
@@ -259,6 +262,28 @@ public struct ConnectionSettingsView: View {
                 .foregroundStyle(.secondary)
         }
     }
+
+    #if os(iOS)
+    private var iosWebhookInfoSection: some View {
+        Section("Webhook 触发器") {
+            LabeledContent("本机 HTTP 监听") {
+                Text("仅 macOS 运行")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent("默认本地模板") {
+                Text(coordinator.webhookStore.receiverSettings.endpointTemplateURLString)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Text("在任意 Agent 会话右上角点击「Webhook 触发器」可查看与复制该会话的 Endpoint URL / Token 配置，或直接模拟触发测试负载。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+    #endif
 
     private var actionSection: some View {
         Section {

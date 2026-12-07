@@ -29,6 +29,8 @@ final class MainShellRouter {
     var selectedTab: MainTab = .chats
     /// Thread ids pushed on the compact iOS Chats stack.
     var chatPath: [String] = []
+    /// Whether the workspace-level 「待决策」 panel is active in the split detail column (macOS / iPad).
+    var isShowingPendingDecisions = false
 
     var inspectorTarget: InspectorTarget?
     var isInspectorPresented = false
@@ -40,6 +42,13 @@ final class MainShellRouter {
 
     /// Thread whose composer should take focus (Request Changes).
     var composerFocusThreadId: String?
+
+    func showPendingDecisions() {
+        #if os(iOS)
+        selectedTab = .inbox
+        #endif
+        isShowingPendingDecisions = true
+    }
 
     func inspect(_ target: InspectorTarget) {
         inspectorTarget = target
@@ -57,6 +66,7 @@ final class MainShellRouter {
     }
 
     func openThread(_ threadId: String, in chatStore: ChatStore, focusComposer: Bool = false) {
+        isShowingPendingDecisions = false
         chatStore.selectThread(threadId)
         selectedTab = .chats
         if chatPath != [threadId] {

@@ -24,7 +24,14 @@ struct DesktopSplitShell: View {
                 agentStore: agentStore,
                 runtimeStore: runtimeStore,
                 workspace: workspace,
-                localRuntimeId: localRuntimeId
+                localRuntimeId: localRuntimeId,
+                isPendingDecisionsSelected: router.isShowingPendingDecisions,
+                onSelectPendingDecisions: {
+                    router.showPendingDecisions()
+                },
+                onSelectThread: { _ in
+                    router.isShowingPendingDecisions = false
+                }
             )
             .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 320)
         } detail: {
@@ -69,6 +76,8 @@ struct DesktopSplitShell: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if router.isShowingPendingDecisions {
+            ReviewInboxView(chatStore: chatStore, agentStore: agentStore, router: router)
         } else if let thread = chatStore.selectedThread {
             ConversationView(thread: thread, chatStore: chatStore, agentStore: agentStore, router: router)
                 .id(thread.id)

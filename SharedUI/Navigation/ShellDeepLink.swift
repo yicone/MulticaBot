@@ -92,9 +92,7 @@ extension MainShellRouter {
     func open(_ link: ShellDeepLink, chatStore: ChatStore) -> Bool {
         switch link {
         case .inbox:
-            #if os(iOS)
-            selectedTab = .inbox
-            #endif
+            showPendingDecisions()
             return true
 
         case .thread(let threadId):

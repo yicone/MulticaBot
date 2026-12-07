@@ -48,6 +48,7 @@ public final class MulticaSyncCoordinator {
     public let chatStore: ChatStore
     public let agentStore: AgentStore
     public let runtimeStore: RuntimeStore
+    public let webhookStore: WebhookStore
 
     public var onModeChanged: (@MainActor (MulticaDataSourceMode) -> Void)?
 
@@ -62,7 +63,8 @@ public final class MulticaSyncCoordinator {
         apiClient: MulticaAPIClient? = nil,
         mockService: MockMulticaService = MockMulticaService(),
         sseStream: (any SSEEventStreaming)? = nil,
-        modePreferenceStore: MulticaModePreferenceStore? = nil
+        modePreferenceStore: MulticaModePreferenceStore? = nil,
+        webhookStore: WebhookStore? = nil
     ) {
         let resolvedClient = apiClient ?? MulticaAPIClient(authManager: authManager)
         let resolvedStream = sseStream ?? MulticaWebSocketStream(apiClient: resolvedClient)
@@ -82,6 +84,7 @@ public final class MulticaSyncCoordinator {
         )
         self.agentStore = AgentStore(service: activeService, mode: mode)
         self.runtimeStore = RuntimeStore(service: activeService, mode: mode)
+        self.webhookStore = webhookStore ?? WebhookStore()
 
         let agentStoreRef = self.agentStore
         self.chatStore.onAgentStatusChanged = { agentId, status in
@@ -89,6 +92,10 @@ public final class MulticaSyncCoordinator {
         }
         self.chatStore.resolveAgent = { agentId in
             agentStoreRef.agent(withId: agentId)
+        }
+        let chatStoreRef = self.chatStore
+        self.webhookStore.onWakeupAgent = { threadId, formattedPrompt in
+            await chatStoreRef.sendPrompt(formattedPrompt, in: threadId)
         }
     }
 

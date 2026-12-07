@@ -54,7 +54,7 @@ public enum LeadDispatchSourceKind: String, Codable, Sendable, Hashable {
     case semanticSignal
 }
 
-/// A synthesized watchtower & decision-advisor card surfaced in the 「主调度」 (Lead Dispatch) view.
+/// A synthesized workspace-level pending decision & advisory card surfaced in the 「待决策」 panel.
 public struct LeadDispatchItem: Identifiable, Codable, Sendable, Hashable {
     public let id: String
     public let sourceKind: LeadDispatchSourceKind
@@ -166,25 +166,23 @@ public struct LeadDispatchActionOutcome: Sendable, Equatable {
     }
 }
 
-/// Pure deterministic synthesizer that aggregates cross-Issue and Lead events into
-/// structured 「主调度」 watchtower advisory cards.
+/// Pure deterministic synthesizer that aggregates workspace-wide Issue and Direct Chat events
+/// into structured 「待决策」 advisory cards.
 public enum LeadDispatchSynthesizer: Sendable {
     public static func synthesize(
         threads: [ChatThread],
         messagesByThread: [String: [ChatMessageItem]],
         acknowledgedItemIds: Set<String> = [],
-        primaryLeadThreadId: String? = nil,
         resolvingAgent: ((String) -> AgentContact?)? = nil
     ) -> [LeadDispatchItem] {
-        let resolvedPrimaryLeadId = primaryLeadThreadId
-            ?? threads.primaryLeadThread(resolvingAgent: resolvingAgent)?.id
+        _ = resolvingAgent
         var items: [LeadDispatchItem] = []
 
         for thread in threads {
             let messages = messagesByThread[thread.id] ?? []
             guard !messages.isEmpty else { continue }
 
-            let isLead = (thread.id == resolvedPrimaryLeadId)
+            let isDirectChat = (thread.kind == .directChat)
             var coveredStructuredCategories: Set<MessageSignalCategory> = []
 
             // 1. Pending review gates (`in_review`)
@@ -210,7 +208,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                     ? "当前 Issue 已进入 In Review\(statsText)，等待审查确认。"
                     : "\(MessageSignalClassifier.compactSnippet(cleanSummary, fallback: "等待审查"))\(statsText)"
 
-                var actions: [LeadDispatchAction] = [
+                let actions: [LeadDispatchAction] = [
                     LeadDispatchAction(
                         id: "confirm:\(message.id.uuidString)",
                         label: "确认通过",
@@ -232,10 +230,8 @@ public enum LeadDispatchSynthesizer: Sendable {
                         style: .secondary,
                         kind: .beginRequestChanges(threadId: thread.id, messageId: message.id, issueId: issueId)
                     ),
+                    jumpAction(for: thread),
                 ]
-                if !isLead {
-                    actions.append(jumpAction(for: thread))
-                }
 
                 items.append(
                     LeadDispatchItem(
@@ -254,7 +250,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                         recommendedNextStep: "建议确认 Diff 后点击「确认通过（保留 In Review）」或退回修改。",
                         actions: actions,
                         createdAt: message.createdAt,
-                        isFromLeadThread: isLead
+                        isFromLeadThread: isDirectChat
                     )
                 )
             }
@@ -312,7 +308,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                     actions.append(
                         LeadDispatchAction(
                             id: "lead-coord:\(message.id.uuidString)",
-                            label: "主调度协调",
+                            label: "Agent 协调",
                             systemImage: "sparkles",
                             style: .secondary,
                             kind: .sendLeadFollowUp(
@@ -322,9 +318,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                         )
                     )
                 }
-                if !isLead {
-                    actions.append(jumpAction(for: thread))
-                }
+                actions.append(jumpAction(for: thread))
 
                 items.append(
                     LeadDispatchItem(
@@ -345,7 +339,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                             : "可直接恢复执行、取消任务，或跳转源 Issue 补充具体意见。",
                         actions: actions,
                         createdAt: message.createdAt,
-                        isFromLeadThread: isLead
+                        isFromLeadThread: isDirectChat
                     )
                 )
             }
@@ -361,7 +355,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                 if runClassification.primaryCategory == .failure, !acknowledgedItemIds.contains(runItemId) {
                     coveredStructuredCategories.insert(.failure)
                     let displayRef = thread.issueIdentifier ?? thread.activeIssueId ?? thread.title
-                    var actions: [LeadDispatchAction] = [
+                    let actions: [LeadDispatchAction] = [
                         LeadDispatchAction(
                             id: "retry:\(runId)",
                             label: "重试 / 排查",
@@ -374,7 +368,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                         ),
                         LeadDispatchAction(
                             id: "diagnose:\(runId)",
-                            label: "交主调度诊断",
+                            label: "交 Agent 诊断",
                             systemImage: "stethoscope",
                             style: .secondary,
                             kind: .sendLeadFollowUp(
@@ -382,11 +376,9 @@ public enum LeadDispatchSynthesizer: Sendable {
                                 prefillOnly: false
                             )
                         ),
+                        jumpAction(for: thread),
+                        acknowledgeAction(itemId: runItemId, label: "已知晓"),
                     ]
-                    if !isLead {
-                        actions.append(jumpAction(for: thread))
-                    }
-                    actions.append(acknowledgeAction(itemId: runItemId, label: "已知晓"))
 
                     items.append(
                         LeadDispatchItem(
@@ -402,21 +394,20 @@ public enum LeadDispatchSynthesizer: Sendable {
                             requiresDecision: true,
                             title: "运行失败 · \(thread.title)",
                             summary: runClassification.summary,
-                            recommendedNextStep: "建议先查看失败日志，决定原地重试排查或交由主调度诊断。",
+                            recommendedNextStep: "建议先查看失败日志，决定原地重试排查或交由 Agent 诊断。",
                             actions: actions,
                             createdAt: latestRun.createdAt,
-                            isFromLeadThread: isLead
+                            isFromLeadThread: isDirectChat
                         )
                     )
                 } else if runClassification.primaryCategory == .blocked,
                           !coveredStructuredCategories.contains(.blocked),
                           !acknowledgedItemIds.contains(runItemId) {
                     coveredStructuredCategories.insert(.blocked)
-                    var actions: [LeadDispatchAction] = []
-                    if !isLead {
-                        actions.append(jumpAction(for: thread))
-                    }
-                    actions.append(acknowledgeAction(itemId: runItemId, label: "已知晓"))
+                    let actions: [LeadDispatchAction] = [
+                        jumpAction(for: thread),
+                        acknowledgeAction(itemId: runItemId, label: "已知晓"),
+                    ]
 
                     items.append(
                         LeadDispatchItem(
@@ -435,7 +426,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                             recommendedNextStep: "请确认本机 Daemon 与工作目录已就绪，完成后将自动继续。",
                             actions: actions,
                             createdAt: latestRun.createdAt,
-                            isFromLeadThread: isLead
+                            isFromLeadThread: isDirectChat
                         )
                     )
                 }
@@ -490,7 +481,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                         actions.append(
                             LeadDispatchAction(
                                 id: "followup-sem:\(latestSemantic.id.uuidString)",
-                                label: "交主调度诊断",
+                                label: "交 Agent 诊断",
                                 systemImage: "sparkles",
                                 style: .secondary,
                                 kind: .sendLeadFollowUp(
@@ -503,7 +494,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                         actions.append(
                             LeadDispatchAction(
                                 id: "followup-sem:\(latestSemantic.id.uuidString)",
-                                label: "主调度拟定回复",
+                                label: "拟定回复",
                                 systemImage: "sparkles",
                                 style: .primary,
                                 kind: .sendLeadFollowUp(
@@ -516,7 +507,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                         actions.append(
                             LeadDispatchAction(
                                 id: "followup-ver:\(latestSemantic.id.uuidString)",
-                                label: "发给主调度汇总",
+                                label: "发给 Agent 汇总",
                                 systemImage: "text.badge.checkmark",
                                 style: .secondary,
                                 kind: .sendLeadFollowUp(
@@ -529,9 +520,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                         break
                     }
 
-                    if !isLead {
-                        actions.append(jumpAction(for: thread))
-                    }
+                    actions.append(jumpAction(for: thread))
                     actions.append(
                         acknowledgeAction(
                             itemId: signalId,
@@ -541,10 +530,10 @@ public enum LeadDispatchSynthesizer: Sendable {
 
                     let advice: String = {
                         switch classification.primaryCategory {
-                        case .approvalRequest: return "检测到请批/方案决策请求，建议核对上下文后拍板或让主调度拟定回复。"
+                        case .approvalRequest: return "检测到请批/方案决策请求，建议核对上下文后拍板或让 Agent 拟定回复。"
                         case .reviewApproval: return "检测到审查请求，建议跳转源 Issue 查看变更并确认审查结论。"
-                        case .blocked: return "检测到阻塞信号，建议跳转源线程补充指示或由主调度协助破局。"
-                        case .failure: return "检测到失败告警，建议原地重试排查或交由主调度分析根因。"
+                        case .blocked: return "检测到阻塞信号，建议跳转源线程补充指示或由 Agent 协助破局。"
+                        case .failure: return "检测到失败告警，建议原地重试排查或交由 Agent 分析根因。"
                         case .verification: return "已完成阶段验收，可核对结论并决定是否进入下一步流转。"
                         case .milestone, .general: return ""
                         }
@@ -567,7 +556,7 @@ public enum LeadDispatchSynthesizer: Sendable {
                             recommendedNextStep: advice,
                             actions: actions,
                             createdAt: latestSemantic.createdAt,
-                            isFromLeadThread: isLead
+                            isFromLeadThread: isDirectChat
                         )
                     )
                 }

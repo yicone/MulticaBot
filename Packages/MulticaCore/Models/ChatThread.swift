@@ -18,7 +18,7 @@ public struct ChatThread: Identifiable, Codable, Sendable, Hashable {
     public var issueIdentifier: String?
     public var unreadCount: Int
     public var lastActivityAt: Date
-    /// Whether this thread is pinned in Multica (used to prefer the pinned 「主调度」 hub).
+    /// Whether this thread is pinned in Multica (sorted first within Agent 会话).
     public var isPinned: Bool
 
     public var primaryAgent: AgentContact? {
@@ -121,6 +121,21 @@ public struct ChatThread: Identifiable, Codable, Sendable, Hashable {
 }
 
 public extension Array where Element == ChatThread {
+    /// Returns all 1:1 Direct Chat threads uniformly ordered with pinned sessions first,
+    /// then most recently active first.
+    func directChatThreads() -> [ChatThread] {
+        filter { !$0.isGroup && $0.kind != .issue }
+            .sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned {
+                    return lhs.isPinned
+                }
+                if lhs.lastActivityAt != rhs.lastActivityAt {
+                    return lhs.lastActivityAt > rhs.lastActivityAt
+                }
+                return lhs.id < rhs.id
+            }
+    }
+
     /// Returns all 1:1 direct chat threads belonging to a Lead/Coordinator agent
     /// (`AgentContact.isLeadAgent`, e.g. `system_key == "mika"` or Lead agent), ordered with
     /// pinned sessions first, then most recent activity first.
@@ -148,20 +163,12 @@ public extension Array where Element == ChatThread {
         leadThreads(resolvingAgent: nil)
     }
 
-    /// The single unique 「主调度」 (Lead Dispatch) hub thread:
-    /// prefers a pinned Lead Agent direct chat, otherwise the most recently active Lead direct chat.
-    /// Secondary direct chats of the same Lead Agent remain ordinary agent sessions and never
-    /// duplicate the global watchtower.
-    func primaryLeadThread(resolvingAgent: ((String) -> AgentContact?)? = nil) -> ChatThread? {
-        leadThreads(resolvingAgent: resolvingAgent).first
-    }
-
-    /// Primary quick-dispatch target thread: prefers the unique explicit Lead Agent hub thread,
-    /// falling back to the first 1:1 direct chat thread when no Lead agent is present.
+    /// Default quick-dispatch target thread: prefers a pinned/Lead direct chat,
+    /// falling back to the first 1:1 direct chat thread.
     var leadThread: ChatThread? {
-        if let lead = primaryLeadThread(resolvingAgent: nil) {
+        if let lead = leadThreads(resolvingAgent: nil).first {
             return lead
         }
-        return filter { !$0.isGroup && $0.kind != .issue }.first
+        return directChatThreads().first
     }
 }
