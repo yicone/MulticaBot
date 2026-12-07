@@ -405,8 +405,10 @@ final class WebhookTests: XCTestCase {
             initialMessagesByThread: [directThread.id: []]
         )
 
+        var wakeupCount = 0
         let webhookStore = WebhookStore(persistence: InMemoryWebhookConfigStore(), allowsLocalServer: true)
         webhookStore.onWakeupAgent = { [weak chatStore] threadId, formattedPrompt in
+            wakeupCount += 1
             guard let chatStore else { return }
             await chatStore.sendPrompt(formattedPrompt, in: threadId)
         }
@@ -470,7 +472,110 @@ final class WebhookTests: XCTestCase {
         let latestRecord = try XCTUnwrap(webhookStore.config(forSessionId: "live-hook-1")?.recentTriggers.first)
         XCTAssertEqual(latestRecord.statusCode, 202)
         XCTAssertTrue(latestRecord.succeeded)
+        XCTAssertEqual(latestRecord.outcomeLabel, "已成功")
         XCTAssertEqual(latestRecord.source, "GitHub")
+
+        // 3. Disable session toggle -> BOTH live HTTP POST and sendTestSamplePayload strictly reject (403) without waking Agent
+        webhookStore.setSessionEnabled(false, for: directThread)
+        let userPromptsBeforeDisable = chatStore.messages(for: directThread.id).filter {
+            if case .userPrompt = $0.content { return true }
+            return false
+        }.count
+        let wakeupCountBeforeDisable = wakeupCount
+
+        let (_, disabledHTTP) = try await URLSession.shared.data(for: authRequest)
+        XCTAssertEqual((disabledHTTP as? HTTPURLResponse)?.statusCode, 403)
+        try await Task.sleep(for: .milliseconds(25))
+        let userPromptsAfterHTTP = chatStore.messages(for: directThread.id).filter {
+            if case .userPrompt = $0.content { return true }
+            return false
+        }.count
+        XCTAssertEqual(
+            userPromptsAfterHTTP,
+            userPromptsBeforeDisable,
+            "Disabled session must NOT inject messages on external HTTP POST"
+        )
+        XCTAssertEqual(
+            wakeupCount,
+            wakeupCountBeforeDisable,
+            "Disabled session must NOT wake Agent on external HTTP POST"
+        )
+        let rejectedRecord = try XCTUnwrap(webhookStore.config(forSessionId: "live-hook-1")?.recentTriggers.first)
+        XCTAssertEqual(rejectedRecord.statusCode, 403)
+        XCTAssertFalse(rejectedRecord.succeeded)
+        XCTAssertTrue(rejectedRecord.isRejected)
+        XCTAssertEqual(rejectedRecord.outcomeLabel, "已拒绝")
+
+        let disabledSampleResult = await webhookStore.sendTestSamplePayload(for: directThread)
+        XCTAssertFalse(disabledSampleResult.succeeded)
+        XCTAssertEqual(disabledSampleResult.statusCode, 403)
+        try await Task.sleep(for: .milliseconds(25))
+        let userPromptsAfterSample = chatStore.messages(for: directThread.id).filter {
+            if case .userPrompt = $0.content { return true }
+            return false
+        }.count
+        XCTAssertEqual(
+            userPromptsAfterSample,
+            userPromptsBeforeDisable,
+            "sendTestSamplePayload must NOT inject messages while session toggle is OFF"
+        )
+        XCTAssertEqual(
+            wakeupCount,
+            wakeupCountBeforeDisable,
+            "sendTestSamplePayload must NOT wake Agent while session toggle is OFF"
+        )
     }
     #endif
+
+    @MainActor
+    func testSendTestSamplePayloadStrictlyRespectsSessionToggleAndReceiverEnabledGuard() async throws {
+        let store = WebhookStore(persistence: InMemoryWebhookConfigStore(), allowsLocalServer: false)
+        let thread = ChatThread(
+            id: "chat:sess-toggle-guard",
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: []
+        )
+        let config = store.ensureConfig(for: thread)
+        var wakeups: [(String, String)] = []
+        store.onWakeupAgent = { tid, prompt in
+            wakeups.append((tid, prompt))
+        }
+
+        // 1. Session disabled by default -> sendTestSamplePayload refuses (403) and triggers zero wakeups
+        let blocked = await store.sendTestSamplePayload(for: thread)
+        XCTAssertFalse(blocked.succeeded)
+        XCTAssertEqual(blocked.statusCode, 403)
+        XCTAssertFalse(blocked.deliveredViaHTTP)
+        await Task.yield()
+        XCTAssertTrue(wakeups.isEmpty)
+
+        // 2. Enable session -> sendTestSamplePayload succeeds and wakes Agent
+        store.setSessionEnabled(true, for: thread)
+        let allowed = await store.sendTestSamplePayload(for: thread)
+        XCTAssertTrue(allowed.succeeded)
+        XCTAssertEqual(allowed.statusCode, 202)
+        await Task.yield()
+        XCTAssertEqual(wakeups.count, 1)
+
+        // 3. Global receiver disabled -> handleIncomingHTTPRequest rejects with 503 and does NOT wake Agent
+        store.setReceiverEnabled(false)
+        let receiverOffResp = await store.handleIncomingHTTPRequest(
+            WebhookHTTPRequest(
+                method: "POST",
+                rawTarget: "/webhooks/chat/sess-toggle-guard",
+                path: "/webhooks/chat/sess-toggle-guard",
+                headers: ["authorization": "Bearer \(config.token)"],
+                body: Data(#"{"message":"should not fire"}"#.utf8)
+            )
+        )
+        XCTAssertEqual(receiverOffResp.statusCode, 503)
+        await Task.yield()
+        XCTAssertEqual(wakeups.count, 1)
+        let latestRecord = try XCTUnwrap(store.config(forSessionId: "sess-toggle-guard")?.recentTriggers.first)
+        XCTAssertEqual(latestRecord.statusCode, 503)
+        XCTAssertTrue(latestRecord.isRejected)
+        XCTAssertEqual(latestRecord.outcomeLabel, "已拒绝")
+    }
 }

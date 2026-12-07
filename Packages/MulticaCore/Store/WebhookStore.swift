@@ -404,6 +404,26 @@ public final class WebhookStore {
             )
         }
 
+        guard receiverSettings.isEnabled else {
+            if configsBySessionId[sessionId] != nil {
+                recordTrigger(
+                    WebhookTriggerRecord(
+                        source: "Webhook",
+                        eventType: nil,
+                        statusCode: 503,
+                        succeeded: false,
+                        summary: "本机 Webhook 接收器已关闭，已拒绝请求",
+                        errorMessage: "Receiver disabled"
+                    ),
+                    forSessionId: sessionId
+                )
+            }
+            return WebhookHTTPResponse.json(
+                statusCode: 503,
+                object: ["ok": false, "error": "receiver_disabled", "message": "Webhook receiver is disabled"]
+            )
+        }
+
         guard let config = configsBySessionId[sessionId] else {
             return WebhookHTTPResponse.json(
                 statusCode: 404,
@@ -505,12 +525,22 @@ public final class WebhookStore {
     // MARK: - Sample Test Dispatch
 
     /// Sends a realistic sample webhook payload for `thread`.
-    /// When the local HTTP loopback server is running and this session's webhook is enabled,
-    /// performs a real `POST http://127.0.0.1:<port>/webhooks/chat/<sessionId>` request end-to-end;
-    /// otherwise exercises the identical parser + prompt envelope + wakeup pipeline directly.
+    /// Requires the session's webhook toggle to be enabled (`cfg.enabled == true`).
+    /// When the local HTTP loopback server is running, performs a real
+    /// `POST http://127.0.0.1:<port>/webhooks/chat/<sessionId>` request end-to-end;
+    /// otherwise (e.g. iOS or receiver stopped) exercises the identical parser + prompt envelope + wakeup pipeline.
     @discardableResult
     public func sendTestSamplePayload(for thread: ChatThread) async -> WebhookTestTriggerResult {
         let cfg = ensureConfig(for: thread)
+        guard cfg.enabled else {
+            return WebhookTestTriggerResult(
+                succeeded: false,
+                statusCode: 403,
+                message: "当前会话 Webhook 触发器已关闭，请先开启 Webhook 触发器开关后再测试。",
+                deliveredViaHTTP: false
+            )
+        }
+
         let sampleObject: [String: Any] = [
             "source": "MulticaBot Test",
             "event": "webhook.test",
@@ -524,7 +554,7 @@ public final class WebhookStore {
             options: [.sortedKeys, .withoutEscapingSlashes]
         )) ?? Data("{\"message\":\"Webhook test\"}".utf8)
 
-        if allowsLocalServer, let runningPort = serverStatus.runningPort, cfg.enabled,
+        if allowsLocalServer, let runningPort = serverStatus.runningPort,
            let url = URL(string: cfg.endpointURL(port: runningPort)) {
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
@@ -555,7 +585,7 @@ public final class WebhookStore {
             }
         }
 
-        // Fallback direct pipeline simulation (used on iOS or when local server / session toggle is off)
+        // Fallback direct pipeline simulation (used on iOS or when local receiver is stopped while session toggle is enabled)
         do {
             let parsed = try WebhookPayloadParser.parse(body: bodyData, headers: ["content-type": "application/json"])
             let formattedPrompt = WebhookEnvelope.formatPrompt(from: parsed)
@@ -578,7 +608,7 @@ public final class WebhookStore {
                 succeeded: true,
                 statusCode: 202,
                 message: allowsLocalServer
-                    ? "已通过模拟管线注入测试负载（开启本机接收器与会话开关后可走真实 HTTP 链路）"
+                    ? "已通过模拟管线注入测试负载（开启本机接收器后可走真实 HTTP 链路）"
                     : "已通过模拟管线注入测试负载（真实 HTTP 监听仅在 macOS 本机运行）",
                 deliveredViaHTTP: false
             )

@@ -106,6 +106,24 @@ public struct WebhookTriggerRecord: Identifiable, Codable, Sendable, Hashable {
         self.summary = summary
         self.errorMessage = errorMessage
     }
+
+    public var isRejected: Bool {
+        !succeeded && (statusCode == 403 || statusCode == 503)
+    }
+
+    public var outcomeLabel: String {
+        if succeeded {
+            return "已成功"
+        }
+        switch statusCode {
+        case 401:
+            return "鉴权失败"
+        case 403, 503:
+            return "已拒绝"
+        default:
+            return "失败"
+        }
+    }
 }
 
 /// Persistent per-Direct-Chat-session webhook configuration.

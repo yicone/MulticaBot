@@ -365,37 +365,58 @@ private struct ConversationStatusHeader: View {
 
     @ViewBuilder
     private func webhookTriggerButton(webhookStore: WebhookStore) -> some View {
+        let isListenerReady = !webhookStore.isLocalServerSupported || webhookStore.serverStatus.isRunning
+        let activeTint: Color = isListenerReady ? .green : .orange
+        let helpText: String = {
+            if !isWebhookEnabled {
+                return "配置此会话的专属 HTTP Webhook 触发器（当前未启用）"
+            }
+            if webhookStore.isLocalServerSupported {
+                return "此会话 Webhook 已启用 · 本机接收器\(webhookStore.serverStatus.localizedLabel)"
+            }
+            return "此会话 Webhook 已启用"
+        }()
+
         let button = Button {
             _ = webhookStore.ensureConfig(for: thread)
             isShowingWebhookSheet.toggle()
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 if isWebhookEnabled {
                     Circle()
-                        .fill(Color.green)
-                        .frame(width: 6, height: 6)
+                        .fill(activeTint)
+                        .frame(width: 7, height: 7)
                 }
-                Image(systemName: "bolt.horizontal.circle")
+                Image(systemName: isWebhookEnabled ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle")
+                    .foregroundStyle(isWebhookEnabled ? activeTint : Color.primary.opacity(0.75))
                 Text("Webhook 触发器")
+                    .fontWeight(isWebhookEnabled ? .semibold : .regular)
+                    .foregroundStyle(isWebhookEnabled ? Color.primary : Color.primary.opacity(0.78))
             }
             .font(.caption)
-            .foregroundStyle(isWebhookEnabled ? Color.accentColor : Color.secondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
             .background(
-                isWebhookEnabled ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.06),
+                isWebhookEnabled ? activeTint.opacity(0.13) : Color.primary.opacity(0.06),
                 in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isWebhookEnabled ? activeTint.opacity(0.42) : Color.primary.opacity(0.14),
+                        lineWidth: 0.75
+                    )
             )
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .help("配置此会话的专属 HTTP Webhook 触发器")
+        .help(helpText)
 
         #if os(macOS)
         button
             .popover(isPresented: $isShowingWebhookSheet, arrowEdge: .bottom) {
                 SessionWebhookConfigView(thread: thread, webhookStore: webhookStore)
-                    .frame(width: 440, height: 520)
+                    .frame(width: 440, height: 530)
             }
         #else
         button
@@ -738,6 +759,7 @@ struct ChatMessageRow: View {
         case .userPrompt(let text, let attachments):
             if attachments.isEmpty, let webhook = WebhookEnvelope.parse(from: text) {
                 WebhookTriggerDividerRow(
+                    messageId: item.id,
                     envelope: webhook,
                     createdAt: item.createdAt
                 )
@@ -918,11 +940,13 @@ struct ChatMessageRow: View {
 // MARK: - Webhook Trigger Timeline Divider Row
 
 /// Compact timeline divider rendered for webhook-injected `.userPrompt` messages so raw JSON
-/// payloads never blow up normal blue user bubbles.
+/// payloads never blow up normal blue user bubbles. Always defaults to collapsed.
 private struct WebhookTriggerDividerRow: View {
+    let messageId: UUID
     let envelope: WebhookEnvelope
     let createdAt: Date
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isExpanded = false
     @State private var didCopyJSON = false
 
@@ -939,7 +963,8 @@ private struct WebhookTriggerDividerRow: View {
         VStack(alignment: .center, spacing: 6) {
             HStack(spacing: 8) {
                 Rectangle()
-                    .fill(Color.primary.opacity(0.08))
+                    .fill(Color.primary.opacity(0.1))
+                    .frame(minWidth: 16, maxWidth: .infinity)
                     .frame(height: 1)
 
                 Button {
@@ -951,40 +976,55 @@ private struct WebhookTriggerDividerRow: View {
                         Image(systemName: "bolt.horizontal.fill")
                             .font(.caption2)
                             .foregroundStyle(sourceTint)
+                            .fixedSize()
 
                         Text(envelope.headerBadgeText)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(sourceTint)
+                            .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+
+                        Capsule()
+                            .fill(Color.primary.opacity(0.18))
+                            .frame(width: 1, height: 10)
 
                         Text(envelope.summary)
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.primary.opacity(0.82))
                             .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(0.5)
 
                         Text(createdAt, style: .time)
                             .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                             .fixedSize(horizontal: true, vertical: false)
 
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 11)
                     .padding(.vertical, 5)
-                    .background(Color.primary.opacity(0.045), in: Capsule())
+                    .frame(maxWidth: 640)
+                    .background(
+                        colorScheme == .dark ? Color.white.opacity(0.06) : Color.primary.opacity(0.045),
+                        in: Capsule()
+                    )
                     .overlay(
                         Capsule()
-                            .strokeBorder(sourceTint.opacity(0.22), lineWidth: 0.75)
+                            .strokeBorder(sourceTint.opacity(colorScheme == .dark ? 0.34 : 0.28), lineWidth: 0.75)
                     )
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .layoutPriority(1)
                 .help(isExpanded ? "收起 Webhook 原始 JSON" : "展开查看 Webhook 原始 JSON")
 
                 Rectangle()
-                    .fill(Color.primary.opacity(0.08))
+                    .fill(Color.primary.opacity(0.1))
+                    .frame(minWidth: 16, maxWidth: .infinity)
                     .frame(height: 1)
             }
 
@@ -993,7 +1033,7 @@ private struct WebhookTriggerDividerRow: View {
                     HStack(spacing: 8) {
                         Label("Webhook Payload · \(envelope.headerBadgeText)", systemImage: "curlybraces")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.primary.opacity(0.82))
 
                         Spacer(minLength: 8)
 
@@ -1006,32 +1046,52 @@ private struct WebhookTriggerDividerRow: View {
                             }
                         } label: {
                             Label(didCopyJSON ? "已复制" : "复制 JSON", systemImage: didCopyJSON ? "checkmark" : "doc.on.doc")
-                                .font(.caption2)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Color.primary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    colorScheme == .dark ? Color.white.opacity(0.12) : Color.white,
+                                    in: RoundedRectangle(cornerRadius: 6)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .strokeBorder(
+                                            colorScheme == .dark ? Color.white.opacity(0.2) : Color.black.opacity(0.18),
+                                            lineWidth: 0.75
+                                        )
+                                )
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.plain)
                     }
 
                     ScrollView([.vertical, .horizontal], showsIndicators: true) {
                         Text(envelope.rawPayloadJSON)
                             .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(Color.primary)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(8)
                     }
                     .frame(maxHeight: 220)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                    .background(
+                        colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035),
+                        in: RoundedRectangle(cornerRadius: 8)
+                    )
                 }
                 .padding(10)
                 .frame(maxWidth: 620, alignment: .leading)
                 .background(.background, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.75)
+                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
                 )
             }
         }
         .padding(.vertical, 4)
+        .onChange(of: messageId) { _, _ in
+            isExpanded = false
+        }
     }
 }
 
@@ -1041,6 +1101,7 @@ private struct SessionWebhookConfigView: View {
     let thread: ChatThread
     let webhookStore: WebhookStore
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isTokenRevealed = false
     @State private var useQueryTokenInCurl = false
     @State private var copiedTag: String?
@@ -1058,6 +1119,26 @@ private struct SessionWebhookConfigView: View {
 
     private var port: UInt16 {
         webhookStore.activePort
+    }
+
+    private var fieldSurfaceFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)
+    }
+
+    private var fieldSurfaceBorder: Color {
+        colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.12)
+    }
+
+    private var secondaryButtonFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.12) : Color.white
+    }
+
+    private var secondaryButtonBorder: Color {
+        colorScheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.2)
+    }
+
+    private var sectionTitleColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.75) : Color.black.opacity(0.68)
     }
 
     var body: some View {
@@ -1102,9 +1183,10 @@ private struct SessionWebhookConfigView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Label("Webhook 触发器", systemImage: "bolt.horizontal.circle.fill")
                     .font(.headline)
+                    .foregroundStyle(Color.primary)
                 Text("会话：\(thread.title)（\(cfg.sessionId)）")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(sectionTitleColor)
                     .lineLimit(1)
             }
 
@@ -1114,7 +1196,10 @@ private struct SessionWebhookConfigView: View {
                 "启用",
                 isOn: Binding(
                     get: { cfg.enabled },
-                    set: { webhookStore.setSessionEnabled($0, for: thread) }
+                    set: { newValue in
+                        webhookStore.setSessionEnabled(newValue, for: thread)
+                        testResult = nil
+                    }
                 )
             )
             .labelsHidden()
@@ -1134,6 +1219,7 @@ private struct SessionWebhookConfigView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("本机接收器 · \(webhookStore.serverStatus.localizedLabel)")
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.primary)
                     if let error = webhookStore.lastServerError {
                         Text(error)
                             .font(.caption2)
@@ -1142,38 +1228,45 @@ private struct SessionWebhookConfigView: View {
                     } else {
                         Text("仅监听 127.0.0.1 回环地址，收到请求后自动唤醒本会话 Agent。")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(sectionTitleColor)
                     }
                 }
 
                 Spacer(minLength: 6)
 
                 if !webhookStore.serverStatus.isRunning {
-                    Button("启动接收器") {
+                    secondaryActionButton(title: "启动接收器", systemImage: "play.fill") {
                         webhookStore.setReceiverEnabled(true)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                 }
             }
             .padding(10)
-            .background(statusColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            .background(statusColor.opacity(colorScheme == .dark ? 0.14 : 0.1), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(statusColor.opacity(colorScheme == .dark ? 0.3 : 0.25), lineWidth: 0.75)
+            )
         } else {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "laptopcomputer")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(sectionTitleColor)
                     .font(.callout)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("本地 HTTP 监听在 macOS 桌面端运行")
                         .font(.caption.weight(.semibold))
-                    Text("此处可查看、复制该会话的 Webhook Endpoint 与 Token 配置，或直接点击下方按钮模拟一次本地测试触发。")
+                        .foregroundStyle(Color.primary)
+                    Text("此处可查看、复制该会话的 Webhook Endpoint 与 Token 配置，或开启开关后模拟一次本地测试触发。")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(sectionTitleColor)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(10)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            .background(fieldSurfaceFill, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(fieldSurfaceBorder, lineWidth: 0.75)
+            )
         }
     }
 
@@ -1181,27 +1274,30 @@ private struct SessionWebhookConfigView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Endpoint URL (POST)")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(sectionTitleColor)
 
             HStack(spacing: 6) {
                 Text(endpointURL)
                     .font(.caption.monospaced())
+                    .foregroundStyle(Color.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button {
+                secondaryActionButton(
+                    title: copiedTag == "url" ? "已复制" : "复制 URL",
+                    systemImage: copiedTag == "url" ? "checkmark" : "doc.on.doc"
+                ) {
                     copy(endpointURL, tag: "url")
-                } label: {
-                    Label(copiedTag == "url" ? "已复制" : "复制 URL", systemImage: copiedTag == "url" ? "checkmark" : "doc.on.doc")
-                        .font(.caption2)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
             .padding(8)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            .background(fieldSurfaceFill, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(fieldSurfaceBorder, lineWidth: 0.75)
+            )
         }
     }
 
@@ -1210,60 +1306,157 @@ private struct SessionWebhookConfigView: View {
             HStack {
                 Text("鉴权 Token（Bearer Header 或 ?token=）")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(sectionTitleColor)
                 Spacer()
                 Button(isTokenRevealed ? "隐藏" : "显示") {
                     isTokenRevealed.toggle()
                 }
-                .buttonStyle(.borderless)
-                .font(.caption2)
+                .buttonStyle(.plain)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Color.accentColor)
             }
 
             HStack(spacing: 6) {
                 Text(isTokenRevealed ? cfg.token : cfg.maskedToken)
                     .font(.caption.monospaced())
+                    .foregroundStyle(Color.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button {
+                secondaryActionButton(
+                    title: copiedTag == "token" ? "已复制" : "复制",
+                    systemImage: copiedTag == "token" ? "checkmark" : "doc.on.doc"
+                ) {
                     copy(cfg.token, tag: "token")
-                } label: {
-                    Label(copiedTag == "token" ? "已复制" : "复制", systemImage: copiedTag == "token" ? "checkmark" : "doc.on.doc")
-                        .font(.caption2)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
-                Button("重置", role: .destructive) {
+                destructiveActionButton(title: "重置") {
                     showResetConfirmation = true
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
             .padding(8)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            .background(fieldSurfaceFill, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(fieldSurfaceBorder, lineWidth: 0.75)
+            )
 
             HStack(spacing: 8) {
-                Picker("curl 鉴权方式", selection: $useQueryTokenInCurl) {
-                    Text("Bearer Header").tag(false)
-                    Text("?token= 参数").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                curlAuthSegmentedControl
 
-                Button {
+                secondaryActionButton(
+                    title: copiedTag == "curl" ? "已复制 curl" : "复制 curl",
+                    systemImage: copiedTag == "curl" ? "checkmark" : "terminal"
+                ) {
                     copy(cfg.curlSnippet(port: port, useQueryToken: useQueryTokenInCurl), tag: "curl")
-                } label: {
-                    Label(copiedTag == "curl" ? "已复制 curl" : "复制 curl", systemImage: copiedTag == "curl" ? "checkmark" : "terminal")
-                        .font(.caption2)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
                 .fixedSize()
             }
         }
+    }
+
+    private var curlAuthSegmentedControl: some View {
+        HStack(spacing: 2) {
+            segmentButton(title: "Bearer Header", isSelected: !useQueryTokenInCurl) {
+                useQueryTokenInCurl = false
+            }
+            segmentButton(title: "?token= 参数", isSelected: useQueryTokenInCurl) {
+                useQueryTokenInCurl = true
+            }
+        }
+        .padding(2)
+        .background(
+            colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07),
+            in: RoundedRectangle(cornerRadius: 7)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(fieldSurfaceBorder, lineWidth: 0.75)
+        )
+    }
+
+    private func segmentButton(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        let isDark = colorScheme == .dark
+        let fillColor: Color = isSelected ? (isDark ? Color.white.opacity(0.18) : Color.white) : Color.clear
+        let borderColor: Color = isSelected ? (isDark ? Color.white.opacity(0.22) : Color.black.opacity(0.14)) : Color.clear
+        let labelColor: Color = isSelected ? Color.primary : Color.primary.opacity(0.84)
+        let labelWeight: Font.Weight = isSelected ? .semibold : .medium
+
+        return Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(labelWeight))
+                .foregroundStyle(labelColor)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4.5)
+                .padding(.horizontal, 6)
+                .background(fillColor, in: RoundedRectangle(cornerRadius: 5.5))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5.5)
+                        .strokeBorder(borderColor, lineWidth: 0.5)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func secondaryActionButton(
+        title: String,
+        systemImage: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.caption2.weight(.medium))
+                }
+                Text(title)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Color.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .background(secondaryButtonFill, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(secondaryButtonBorder, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
+    private func destructiveActionButton(
+        title: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Color.red)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4.5)
+                .background(
+                    Color.red.opacity(colorScheme == .dark ? 0.16 : 0.08),
+                    in: RoundedRectangle(cornerRadius: 6)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(
+                            Color.red.opacity(colorScheme == .dark ? 0.36 : 0.28),
+                            lineWidth: 0.75
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
     }
 
     private func testSection(cfg: SessionWebhookConfig) -> some View {
@@ -1284,14 +1477,21 @@ private struct SessionWebhookConfigView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(isSendingTest)
+                .disabled(!cfg.enabled || isSendingTest)
 
                 if isSendingTest {
                     ProgressView()
                         .controlSize(.small)
                 }
 
-                Spacer()
+                if !cfg.enabled {
+                    Text("请先开启 Webhook 触发器开关后再测试")
+                        .font(.caption2)
+                        .foregroundStyle(sectionTitleColor)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 0)
             }
 
             if let testResult {
@@ -1301,12 +1501,12 @@ private struct SessionWebhookConfigView: View {
                         .font(.caption)
                     Text(testResult.message)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.primary.opacity(0.85))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background((testResult.succeeded ? Color.green : Color.red).opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .background((testResult.succeeded ? Color.green : Color.red).opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             }
         }
     }
@@ -1316,7 +1516,7 @@ private struct SessionWebhookConfigView: View {
             HStack {
                 Text("最近触发记录（\(cfg.recentTriggers.count)/\(SessionWebhookConfig.maxRecentTriggers)）")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(sectionTitleColor)
 
                 Spacer()
 
@@ -1324,54 +1524,61 @@ private struct SessionWebhookConfigView: View {
                     Button("清空") {
                         webhookStore.clearTriggerHistory(for: thread)
                     }
-                    .buttonStyle(.borderless)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
                 }
             }
 
             if cfg.recentTriggers.isEmpty {
                 Text("暂无触发记录。开启开关后，外部 POST 请求或测试负载会记录在这里。")
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(sectionTitleColor)
                     .padding(.vertical, 6)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(cfg.recentTriggers) { record in
+                        let pillTint: Color = record.succeeded ? .green : (record.isRejected ? .orange : .red)
                         HStack(alignment: .top, spacing: 8) {
-                            Text("\(record.statusCode)")
+                            Text("\(record.statusCode) \(record.outcomeLabel)")
                                 .font(.caption2.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(record.succeeded ? Color.green : Color.red)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
+                                .foregroundStyle(pillTint)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
                                 .background(
-                                    (record.succeeded ? Color.green : Color.red).opacity(0.14),
+                                    pillTint.opacity(colorScheme == .dark ? 0.2 : 0.14),
                                     in: Capsule()
                                 )
+                                .fixedSize()
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 4) {
                                     Text(record.source)
                                         .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Color.primary)
                                     if let eventType = record.eventType, !eventType.isEmpty {
                                         Text("· \(eventType)")
                                             .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(sectionTitleColor)
                                     }
                                     Spacer(minLength: 4)
                                     Text(MessageTimestampFormatter.string(for: record.timestamp))
                                         .font(.caption2)
-                                        .foregroundStyle(.tertiary)
+                                        .foregroundStyle(sectionTitleColor)
                                 }
 
                                 Text(record.summary)
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(sectionTitleColor)
                                     .lineLimit(2)
                             }
                         }
                         .padding(8)
-                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                        .background(fieldSurfaceFill, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(fieldSurfaceBorder, lineWidth: 0.5)
+                        )
                     }
                 }
             }

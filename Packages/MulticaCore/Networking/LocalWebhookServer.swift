@@ -115,6 +115,7 @@ public struct WebhookHTTPResponse: Sendable, Equatable {
         case 405: return "Method Not Allowed"
         case 413: return "Payload Too Large"
         case 500: return "Internal Server Error"
+        case 503: return "Service Unavailable"
         default: return "HTTP \(statusCode)"
         }
     }
