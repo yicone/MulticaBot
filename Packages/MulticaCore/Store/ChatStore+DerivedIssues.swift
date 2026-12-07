@@ -7,11 +7,10 @@ public extension ChatStore {
     /// - `threadId` is a conversational chat (Lead hub or Agent chat, not an Issue thread),
     /// - `message` is a completed non-empty `.agentText` (excluding `no_response` / `onboarding_opening`), AND
     /// - either local `AgentOptionPromptExtractor` parses explicit options/confirmation (priority 1),
-    ///   or the message has server-provided `quick_actions` persisted/pushed for `message.id` (priority 2 fallback), AND
-    /// - either the user clicked an option on this card (shown as a compact answered receipt),
-    ///   or `message` is still the latest conversational message in `threadId` (no later `.userPrompt`,
-    ///   `.wakeupDivider`, or non-empty `.agentText`, ignoring non-conversational run pills so restarting the app
-    ///   and reloading history from REST deterministically restores unclicked option cards).
+    ///   or the message has server-provided `quick_actions` persisted/pushed for `message.id` (priority 2 fallback).
+    ///
+    /// Historical messages retain their option chips even after newer messages arrive so users can
+    /// hover-preview, edit, or revisit alternate branches at any time.
     func agentOptionPrompt(
         for message: ChatMessageItem,
         in threadId: String
@@ -25,57 +24,36 @@ public extension ChatStore {
             return nil
         }
 
-        let candidatePrompt: AgentOptionPrompt
         if let extracted = AgentOptionPromptExtractor.extract(from: message) {
-            candidatePrompt = extracted
-        } else {
-            let serverActions = quickActionsByMessageId[message.id] ?? message.quickActions ?? []
-            guard !serverActions.isEmpty else { return nil }
-            let choices = serverActions.enumerated().map { idx, action in
-                AgentOptionChoice(
-                    id: "\(message.id.uuidString):qa:\(idx)",
-                    key: nil,
-                    label: action.label,
-                    detail: action.prompt == action.label ? nil : action.prompt,
-                    replyText: action.prompt,
-                    isRecommended: action.primary
-                )
-            }
-            candidatePrompt = AgentOptionPrompt(
-                sourceMessageId: message.id,
-                question: "建议下一步",
-                choices: choices,
-                source: .serverQuickActions
+            return extracted
+        }
+
+        let serverActions = quickActionsByMessageId[message.id] ?? message.quickActions ?? []
+        guard !serverActions.isEmpty else { return nil }
+        let choices = serverActions.enumerated().map { idx, action in
+            AgentOptionChoice(
+                id: "\(message.id.uuidString):qa:\(idx)",
+                key: nil,
+                label: action.label,
+                detail: action.prompt == action.label ? nil : action.prompt,
+                replyText: action.prompt,
+                isRecommended: action.primary
             )
         }
-
-        if selectedOptionChoiceByMessageId[message.id] != nil {
-            return candidatePrompt
-        }
-
-        let threadMessages = messages(for: threadId)
-        guard let idx = threadMessages.firstIndex(where: { $0.id == message.id }) else {
-            return candidatePrompt
-        }
-        let hasLaterConversationMessage = threadMessages[(idx + 1)...].contains { item in
-            switch item.content {
-            case .userPrompt, .wakeupDivider:
-                return true
-            case .agentText(let markdown, _):
-                return !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            case .liveRunStatus, .reviewGate, .blockerQuestion:
-                return false
-            }
-        }
-        return hasLaterConversationMessage ? nil : candidatePrompt
+        return AgentOptionPrompt(
+            sourceMessageId: message.id,
+            question: "建议下一步",
+            choices: choices,
+            source: .serverQuickActions
+        )
     }
 
     func selectedOptionChoice(for messageId: UUID) -> AgentOptionChoice? {
         selectedOptionChoiceByMessageId[messageId]
     }
 
-    /// Returns `true` when the latest completed Agent reply in `threadId` currently displays
-    /// an active (unanswered) `AgentOptionPromptCard`.
+    /// Returns `true` ONLY when the latest conversational message in `threadId` is an unanswered
+    /// completed Agent reply with an option prompt. Historical option cards never trigger this flag.
     func hasActiveAgentOptionPrompt(in threadId: String) -> Bool {
         guard !isIssueThread(threadId) else { return false }
         let threadMessages = messages(for: threadId)
@@ -98,19 +76,36 @@ public extension ChatStore {
         return false
     }
 
-    /// Sends the user's selected option directly as a reply to the Agent so the Agent itself
-    /// executes Issue creation, assignment, or parallel kickoff using Multica's native tools.
+    /// Sends the user's selected option directly as a reply to the Agent (single-select semantics)
+    /// so the Agent itself executes Issue creation, assignment, or parallel kickoff.
+    ///
+    /// - Parameter allowResendSameChoice: Pass `true` from explicit `Send` actions (e.g. hover card
+    ///   or context menu) to permit intentionally re-sending the previously selected option, while
+    ///   guarding direct pill clicks against accidental duplicate taps on the exact same chip.
     func selectAgentOptionChoice(
         _ choice: AgentOptionChoice,
         for prompt: AgentOptionPrompt,
-        in threadId: String
+        in threadId: String,
+        allowResendSameChoice: Bool = false
     ) async {
-        guard selectedOptionChoiceByMessageId[prompt.sourceMessageId] == nil else { return }
+        if !allowResendSameChoice,
+           selectedOptionChoiceByMessageId[prompt.sourceMessageId]?.id == choice.id {
+            return
+        }
         selectedOptionChoiceByMessageId[prompt.sourceMessageId] = choice
-        await sendPrompt(choice.replyText, in: threadId)
+        await sendPrompt(choice.editablePromptText, in: threadId)
         if isDirectChatThread(threadId) {
             scanAndBindReferencedIssues(in: threadId)
         }
+    }
+
+    /// Prefills the thread's composer draft with the choice's complete prompt so the user can edit
+    /// or add context before sending, without altering any prior selection receipt.
+    func prefillComposerWithOptionChoice(
+        _ choice: AgentOptionChoice,
+        in threadId: String
+    ) {
+        setComposerDraft(choice.editablePromptText, for: threadId)
     }
 
     // MARK: - Thread <-> Derived Issue Binding & Persistence

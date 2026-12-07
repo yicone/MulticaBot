@@ -77,6 +77,10 @@ final class MainShellRouter {
         }
     }
 
+    func requestComposerFocus(for threadId: String) {
+        composerFocusThreadId = threadId
+    }
+
     func composerFocusBinding(for threadId: String) -> Binding<Bool> {
         Binding(
             get: { self.composerFocusThreadId == threadId },

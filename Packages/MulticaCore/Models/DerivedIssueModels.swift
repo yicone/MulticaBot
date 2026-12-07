@@ -38,6 +38,33 @@ public struct AgentOptionChoice: Identifiable, Codable, Sendable, Equatable, Has
         }
         return label
     }
+
+    /// Complete prompt text shown in the hover preview and inserted into the composer on `Edit`.
+    public var editablePromptText: String {
+        let trimmedReply = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedReply.isEmpty {
+            return trimmedReply
+        }
+        if let detail {
+            let trimmedDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedDetail.isEmpty {
+                return trimmedDetail
+            }
+        }
+        return label
+    }
+
+    /// Additional context shown below `editablePromptText` in previews only when it adds new detail.
+    public var supplementaryDetail: String? {
+        guard let detail else { return nil }
+        let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let mainText = editablePromptText
+        if trimmed == mainText || mainText.contains(trimmed) {
+            return nil
+        }
+        return trimmed
+    }
 }
 
 /// Lightweight confirmation/choice prompt extracted from a completed Agent message.

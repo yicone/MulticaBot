@@ -188,8 +188,9 @@ final class DerivedIssueFlowTests: XCTestCase {
         XCTAssertTrue(store.hasActiveAgentOptionPrompt(in: leadHub.id))
         XCTAssertFalse(store.quickActions(for: leadHub.id).isEmpty)
 
-        // Older prompt already followed by a user reply is hidden; Issue threads never show option prompts.
-        XCTAssertNil(store.agentOptionPrompt(for: olderPromptMsg, in: leadHub.id))
+        // Historical prompt retains its option chips so users can revisit/edit alternate branches;
+        // Issue threads never show option prompts.
+        XCTAssertNotNil(store.agentOptionPrompt(for: olderPromptMsg, in: leadHub.id))
         let activePrompt = try XCTUnwrap(store.agentOptionPrompt(for: latestPromptMsg, in: leadHub.id))
         XCTAssertNotNil(store.agentOptionPrompt(for: latestPromptMsg, in: workerChat.id))
         XCTAssertNil(store.agentOptionPrompt(for: latestPromptMsg, in: issueThread.id))
@@ -652,7 +653,8 @@ final class DerivedIssueFlowTests: XCTestCase {
         XCTAssertNotNil(restartedStore.agentOptionPrompt(for: lastAgentMsg, in: threadId))
         XCTAssertTrue(restartedStore.hasActiveAgentOptionPrompt(in: threadId))
 
-        // Once a subsequent non-empty Agent reply arrives, the older unclicked option card is retired.
+        // Once a subsequent non-empty Agent reply arrives, the historical message still retains its
+        // option card for preview/edit/revisit, while `hasActiveAgentOptionPrompt` becomes false.
         let followUpAgentMsg = ChatMessageItem.agentText(
             senderAgentId: "agent-mika",
             senderName: "Mika",
@@ -660,7 +662,7 @@ final class DerivedIssueFlowTests: XCTestCase {
             isStreaming: false
         )
         restartedStore.applySSEEvent(.messageUpserted(threadId: threadId, message: followUpAgentMsg))
-        XCTAssertNil(restartedStore.agentOptionPrompt(for: lastAgentMsg, in: threadId))
+        XCTAssertNotNil(restartedStore.agentOptionPrompt(for: lastAgentMsg, in: threadId))
         XCTAssertFalse(restartedStore.hasActiveAgentOptionPrompt(in: threadId))
     }
 
@@ -809,7 +811,8 @@ final class DerivedIssueFlowTests: XCTestCase {
         let restartedStore = ChatStore(service: restartService, mode: .live)
         await restartedStore.loadInitialData()
 
-        XCTAssertNil(restartedStore.agentOptionPrompt(for: explicitOptionsMsg, in: threadId))
+        // Both historical explicit-option replies and latest persisted quick_actions replies render chips.
+        XCTAssertNotNil(restartedStore.agentOptionPrompt(for: explicitOptionsMsg, in: threadId))
         let fallbackPrompt = try XCTUnwrap(restartedStore.agentOptionPrompt(for: plainReplyMsg, in: threadId))
         XCTAssertEqual(fallbackPrompt.source, .serverQuickActions)
         XCTAssertEqual(fallbackPrompt.question, "建议下一步")
@@ -830,7 +833,8 @@ final class DerivedIssueFlowTests: XCTestCase {
         )
         XCTAssertEqual(restartedStore.quickActions(forMessageId: plainReplyMsg.id).count, 2)
 
-        // 4. Late-arriving quick_actions for an OLDER message_id must NOT leak onto the newer reply.
+        // 4. Late-arriving quick_actions for an OLDER message_id bind ONLY to that historical message,
+        //    never leak onto the newer reply, and never cause `hasActiveAgentOptionPrompt` to misfire.
         let newerPlainMsg = ChatMessageItem.agentText(
             id: MulticaIdentifierNormalizer.uuid(from: "msg-newer-3"),
             createdAt: Date(timeIntervalSince1970: 300),
@@ -841,15 +845,16 @@ final class DerivedIssueFlowTests: XCTestCase {
             taskId: "task-3"
         )
         restartedStore.applySSEEvent(.messageUpserted(threadId: threadId, message: newerPlainMsg))
-        XCTAssertNil(restartedStore.agentOptionPrompt(for: plainReplyMsg, in: threadId))
+        XCTAssertNotNil(restartedStore.agentOptionPrompt(for: plainReplyMsg, in: threadId))
         XCTAssertNil(restartedStore.agentOptionPrompt(for: newerPlainMsg, in: threadId))
+        XCTAssertFalse(restartedStore.hasActiveAgentOptionPrompt(in: threadId))
 
         restartedStore.applySSEEvent(
             .quickActionsUpdated(
                 threadId: threadId,
                 messageId: plainReplyMsg.id,
                 taskId: "task-2",
-                actions: [ChatQuickAction(label: "过时建议", prompt: "过时建议", primary: true)],
+                actions: [ChatQuickAction(label: "历史建议", prompt: "执行历史建议", primary: true)],
                 failed: false
             )
         )
@@ -857,9 +862,13 @@ final class DerivedIssueFlowTests: XCTestCase {
             restartedStore.agentOptionPrompt(for: newerPlainMsg, in: threadId),
             "Late quick_actions bound to an older message_id must never appear on the latest reply"
         )
-        XCTAssertNil(
-            restartedStore.agentOptionPrompt(for: plainReplyMsg, in: threadId),
-            "Older message must stay retired once a newer conversational reply exists"
+        XCTAssertEqual(
+            restartedStore.agentOptionPrompt(for: plainReplyMsg, in: threadId)?.choices.map(\.label),
+            ["历史建议"]
+        )
+        XCTAssertFalse(
+            restartedStore.hasActiveAgentOptionPrompt(in: threadId),
+            "Historical message quick_actions must never flip hasActiveAgentOptionPrompt to true"
         )
 
         // 5. Clicking a fallback suggestion converges into a compact answered receipt.
@@ -1043,14 +1052,16 @@ final class DerivedIssueFlowTests: XCTestCase {
         await store.retryChatWakeup("wk-2", in: chatThreadId)
         XCTAssertEqual(store.wakeup(withId: "wk-2", in: chatThreadId)?.status, .active)
 
-        // 4. `.wakeupDivider` starts a new turn and retires any prior turn's fallback prompt.
+        // 4. `.wakeupDivider` starts a new turn: historical `msgA` still retains its chips for
+        //    preview/edit, while `hasActiveAgentOptionPrompt` stays `false` for the new turn.
         let divider = ChatMessageItem.wakeupDivider(
             id: MulticaIdentifierNormalizer.uuid(from: "msg-divider-1"),
             createdAt: Date(timeIntervalSince1970: 200),
             wakeupId: "wk-1"
         )
         store.applySSEEvent(.messageUpserted(threadId: chatThreadId, message: divider))
-        XCTAssertNil(store.agentOptionPrompt(for: msgA, in: chatThreadId))
+        XCTAssertNotNil(store.agentOptionPrompt(for: msgA, in: chatThreadId))
+        XCTAssertFalse(store.hasActiveAgentOptionPrompt(in: chatThreadId))
         XCTAssertEqual(
             store.classifyMessage(divider, in: chatThreadId).matchedRule,
             "structured.wakeup_divider"
@@ -1140,5 +1151,129 @@ final class DerivedIssueFlowTests: XCTestCase {
         // Issue thread itself never receives derived cards or message filtering.
         XCTAssertTrue(store.derivedProgressCards(for: issue70.id).isEmpty)
         XCTAssertFalse(store.canFilterMessages(in: issue70.id))
+    }
+
+    // MARK: - 9. Historical Follow-Up Chips, Edit Prefill & Single-Select Branch Revisit
+
+    @MainActor
+    func testHistoricalOptionCardsEditPrefillAndSingleSelectBranchRevisit() async throws {
+        let mika = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "claude",
+            model: "claude-opus-4-6",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let threadId = "chat:sess-followup-preview"
+        let thread = ChatThread(
+            id: threadId,
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            isPinned: true
+        )
+
+        let fullBackupPrompt = "我已确认客户端密钥已经安全备份，再继续关闭 Google 的创建成功对话框。"
+        let historicalQuickActionsMsg = ChatMessageItem.agentText(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-hist-qa-1"),
+            createdAt: Date(timeIntervalSince1970: 100),
+            senderAgentId: mika.id,
+            senderName: mika.name,
+            markdown: "创建成功后务必先保存客户端密钥，关掉就再也看不到这个密钥了。",
+            isStreaming: false,
+            quickActions: [
+                ChatQuickAction(label: "解锁 Bitwarden", prompt: "先帮我确认 Bitwarden 已解锁并新建条目。", primary: true),
+                ChatQuickAction(label: "确认密钥已备份", prompt: fullBackupPrompt, primary: false),
+                ChatQuickAction(label: "提供测试邮箱", prompt: "使用我的测试邮箱继续下一步配置。", primary: false),
+            ]
+        )
+        let userReply = ChatMessageItem.userPrompt(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-user-2"),
+            createdAt: Date(timeIntervalSince1970: 120),
+            text: "先等一下"
+        )
+        let latestPlainReply = ChatMessageItem.agentText(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-plain-3"),
+            createdAt: Date(timeIntervalSince1970: 140),
+            senderAgentId: mika.id,
+            senderName: mika.name,
+            markdown: "好的，随时告诉我。",
+            isStreaming: false
+        )
+
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [thread],
+            initialMessagesByThread: [threadId: [historicalQuickActionsMsg, userReply, latestPlainReply]]
+        )
+
+        // 1. Historical message keeps its quick_actions prompt while `hasActiveAgentOptionPrompt` stays false.
+        let historicalPrompt = try XCTUnwrap(store.agentOptionPrompt(for: historicalQuickActionsMsg, in: threadId))
+        XCTAssertEqual(historicalPrompt.choices.count, 3)
+        XCTAssertFalse(store.hasActiveAgentOptionPrompt(in: threadId))
+
+        // 2. Preview / Edit text exposes the full untruncated prompt without duplicating `supplementaryDetail`.
+        let backupChoice = historicalPrompt.choices[1]
+        XCTAssertEqual(backupChoice.label, "确认密钥已备份")
+        XCTAssertEqual(backupChoice.editablePromptText, fullBackupPrompt)
+        XCTAssertNil(backupChoice.supplementaryDetail)
+
+        // 3. `Edit` prefills the composer draft with full prompt and leaves selection state untouched.
+        store.prefillComposerWithOptionChoice(backupChoice, in: threadId)
+        XCTAssertEqual(store.composerDraft(for: threadId), fullBackupPrompt)
+        XCTAssertNil(store.selectedOptionChoice(for: historicalQuickActionsMsg.id))
+
+        // 4. Direct click (single-select) sends the choice and records the selected receipt.
+        await store.selectAgentOptionChoice(backupChoice, for: historicalPrompt, in: threadId)
+        XCTAssertEqual(store.selectedOptionChoice(for: historicalQuickActionsMsg.id), backupChoice)
+        let sentCountAfterFirstClick = store.messages(for: threadId).filter {
+            if case .userPrompt(let text, _) = $0.content { return text == fullBackupPrompt }
+            return false
+        }.count
+        XCTAssertEqual(sentCountAfterFirstClick, 1)
+
+        // 5. Accidental duplicate direct click on the exact same chip does not double-send...
+        await store.selectAgentOptionChoice(backupChoice, for: historicalPrompt, in: threadId)
+        let sentCountAfterDuplicateTap = store.messages(for: threadId).filter {
+            if case .userPrompt(let text, _) = $0.content { return text == fullBackupPrompt }
+            return false
+        }.count
+        XCTAssertEqual(sentCountAfterDuplicateTap, 1)
+
+        // ...while explicit `Send ↑` (`allowResendSameChoice: true`) DOES resend when requested.
+        await store.selectAgentOptionChoice(
+            backupChoice,
+            for: historicalPrompt,
+            in: threadId,
+            allowResendSameChoice: true
+        )
+        let sentCountAfterExplicitResend = store.messages(for: threadId).filter {
+            if case .userPrompt(let text, _) = $0.content { return text == fullBackupPrompt }
+            return false
+        }.count
+        XCTAssertEqual(sentCountAfterExplicitResend, 2)
+
+        // 6. Revisiting an alternate branch on the same historical card updates the receipt & sends it,
+        //    and `Edit` still works afterwards.
+        let emailChoice = historicalPrompt.choices[2]
+        await store.selectAgentOptionChoice(emailChoice, for: historicalPrompt, in: threadId)
+        XCTAssertEqual(store.selectedOptionChoice(for: historicalQuickActionsMsg.id), emailChoice)
+        XCTAssertTrue(
+            store.messages(for: threadId).contains {
+                if case .userPrompt(let text, _) = $0.content {
+                    return text == emailChoice.editablePromptText
+                }
+                return false
+            }
+        )
+
+        store.prefillComposerWithOptionChoice(historicalPrompt.choices[0], in: threadId)
+        XCTAssertEqual(store.composerDraft(for: threadId), historicalPrompt.choices[0].editablePromptText)
+        XCTAssertEqual(store.selectedOptionChoice(for: historicalQuickActionsMsg.id), emailChoice)
     }
 }

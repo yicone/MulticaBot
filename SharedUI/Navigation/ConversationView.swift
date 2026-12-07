@@ -575,6 +575,7 @@ private struct MessageListView: View {
     /// Only read from the callbacks below, so writing it never invalidates the body.
     @State private var follow = BottomFollowState()
     @State private var window = MessageWindow()
+    @State private var hoveredOptionMessageId: UUID?
 
     private var visibleMessages: ArraySlice<ChatMessageItem> {
         messages[window.visibleRange(of: messages.count)]
@@ -638,9 +639,17 @@ private struct MessageListView: View {
                                 thread: thread,
                                 chatStore: chatStore,
                                 agentStore: agentStore,
-                                router: router
+                                router: router,
+                                onOptionPreviewVisibilityChanged: { isVisible in
+                                    if isVisible {
+                                        hoveredOptionMessageId = item.id
+                                    } else if hoveredOptionMessageId == item.id {
+                                        hoveredOptionMessageId = nil
+                                    }
+                                }
                             )
                             .id(entry.id)
+                            .zIndex(hoveredOptionMessageId == item.id ? 100 : 0)
 
                         case .derivedProgress(let card):
                             DerivedIssueProgressCardView(
@@ -728,6 +737,7 @@ struct ChatMessageRow: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
     let router: MainShellRouter
+    var onOptionPreviewVisibilityChanged: (Bool) -> Void = { _ in }
 
     private var resolvedAgent: AgentContact? {
         AgentContact.resolveAgent(
@@ -796,9 +806,25 @@ struct ChatMessageRow: View {
                                     in: thread.id
                                 )
                             }
-                        }
+                        },
+                        onSend: { choice in
+                            Task {
+                                await chatStore.selectAgentOptionChoice(
+                                    choice,
+                                    for: optionPrompt,
+                                    in: thread.id,
+                                    allowResendSameChoice: true
+                                )
+                            }
+                        },
+                        onEdit: { choice in
+                            chatStore.prefillComposerWithOptionChoice(choice, in: thread.id)
+                            router.requestComposerFocus(for: thread.id)
+                        },
+                        onPreviewVisibilityChanged: onOptionPreviewVisibilityChanged
                     )
                     .padding(.leading, 34)
+                    .zIndex(10)
                 }
 
                 if !isStreaming, thread.kind != .issue {
@@ -1727,15 +1753,72 @@ private struct LinkedDerivedIssuesBar: View {
     }
 }
 
-/// Minimal inline option prompt card rendered beneath an Agent reply that asks the user to pick
-/// a direction or confirm kickoff. Clicking a choice sends that reply directly to the Agent.
+/// Minimal inline option prompt card rendered beneath any completed Agent reply that offers
+/// explicit choices or server-provided follow-up `quick_actions`.
+///
+/// - Single-select semantics: clicking a chip sends its full prompt immediately.
+/// - macOS: hovering a chip reveals a floating preview card above it with full prompt text + `Edit` / `Send ↑`.
+/// - iOS: long-pressing a chip opens a `.contextMenu` preview with `Edit` and `Send` actions.
+/// - Historical & already-answered messages retain their chips so alternate branches stay accessible.
 private struct AgentOptionPromptCard: View {
     let prompt: AgentOptionPrompt
     let selectedChoice: AgentOptionChoice?
     let onSelect: (AgentOptionChoice) -> Void
+    let onSend: (AgentOptionChoice) -> Void
+    let onEdit: (AgentOptionChoice) -> Void
+    var onPreviewVisibilityChanged: (Bool) -> Void = { _ in }
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    #if os(macOS)
+    private nonisolated static let chipsCoordinateSpace = "agent-option-chips-space"
+
+    @State private var hoveredChipId: String?
+    @State private var previewedChoice: AgentOptionChoice?
+    @State private var isHoveringPreviewCard = false
+    @State private var chipFrames: [String: CGRect] = [:]
+    @State private var chipsContainerWidth: CGFloat = 0
+    @State private var preferPreviewBelow = false
+    @State private var openTask: Task<Void, Never>?
+    @State private var closeTask: Task<Void, Never>?
+    #endif
+
+    private var cardBackground: Color {
+        colorScheme == .dark ? Color.white.opacity(0.04) : Color.black.opacity(0.025)
+    }
+
+    private var cardBorder: Color {
+        colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.10)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            headerRow
+            chipsFlow
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(cardBorder, lineWidth: 1)
+        )
+        #if os(macOS)
+        .onChange(of: previewedChoice != nil) { _, isVisible in
+            onPreviewVisibilityChanged(isVisible)
+        }
+        .onChange(of: prompt.sourceMessageId) { _, _ in
+            dismissPreviewImmediately()
+        }
+        .onDisappear {
+            dismissPreviewImmediately()
+        }
+        #endif
+    }
+
+    private var headerRow: some View {
+        HStack(alignment: .center, spacing: 6) {
             HStack(spacing: 5) {
                 if prompt.source == .serverQuickActions {
                     Image(systemName: "sparkles")
@@ -1749,78 +1832,425 @@ private struct AgentOptionPromptCard: View {
             }
 
             if let selectedChoice {
-                HStack(spacing: 5) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.green)
-                    Text("已选择：\(selectedChoice.pillDisplayTitle)")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.green.opacity(0.1), in: Capsule())
-            } else {
-                WrappingActionFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                    ForEach(prompt.choices) { choice in
-                        optionButton(choice)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
+                Spacer(minLength: 4)
+                selectedReceiptBadge(selectedChoice)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: 520, alignment: .leading)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func selectedReceiptBadge(_ choice: AgentOptionChoice) -> some View {
+        let isDark = colorScheme == .dark
+        return HStack(spacing: 4) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption2)
+                .foregroundStyle(.green)
+            Text("已选：\(choice.pillDisplayTitle)")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(isDark ? Color.white.opacity(0.78) : Color.black.opacity(0.72))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(Color.green.opacity(isDark ? 0.16 : 0.11), in: Capsule())
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+            Capsule()
+                .strokeBorder(Color.green.opacity(isDark ? 0.34 : 0.28), lineWidth: 0.6)
         )
+        .frame(maxWidth: 220, alignment: .trailing)
+    }
+
+    private var chipsFlow: some View {
+        let flow = WrappingActionFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+            ForEach(prompt.choices) { choice in
+                optionChip(choice)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+
+        #if os(macOS)
+        return flow
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .coordinateSpace(name: Self.chipsCoordinateSpace)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                if abs(chipsContainerWidth - newWidth) > 0.5 {
+                    chipsContainerWidth = newWidth
+                }
+            }
+            .onGeometryChange(for: Bool.self) { proxy in
+                let space = NamedCoordinateSpace.scrollView(axis: .vertical)
+                guard let viewport = proxy.bounds(of: space) else { return false }
+                let frame = proxy.frame(in: space)
+                return (frame.minY - viewport.minY) < 140
+            } action: { nearTop in
+                if preferPreviewBelow != nearTop {
+                    preferPreviewBelow = nearTop
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if let choice = previewedChoice {
+                    hoverPreviewOverlay(for: choice)
+                }
+            }
+        #else
+        return flow
+        #endif
     }
 
     @ViewBuilder
-    private func optionButton(_ choice: AgentOptionChoice) -> some View {
-        Button {
+    private func optionChip(_ choice: AgentOptionChoice) -> some View {
+        let isSelected = selectedChoice?.id == choice.id
+        #if os(macOS)
+        let isHovered = hoveredChipId == choice.id || previewedChoice?.id == choice.id
+        #else
+        let isHovered = false
+        #endif
+        let style = chipStyle(for: choice, isSelected: isSelected, isHovered: isHovered)
+
+        let chipButton = Button {
+            #if os(macOS)
+            dismissPreviewImmediately()
+            #endif
             onSelect(choice)
         } label: {
             HStack(spacing: 5) {
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                }
                 if let key = choice.key, !key.isEmpty {
                     Text(key)
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(
-                            choice.isRecommended
-                                ? Color.white.opacity(0.24)
-                                : Color.primary.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 4)
-                        )
+                        .background(style.keyBadgeFill, in: RoundedRectangle(cornerRadius: 4))
                 }
                 Text(choice.label)
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .foregroundStyle(choice.isRecommended ? Color.white : Color.primary)
-            .background(
-                choice.isRecommended ? Color.accentColor : Color.primary.opacity(0.06),
-                in: Capsule()
-            )
+            .padding(.vertical, 5.5)
+            .foregroundStyle(style.foreground)
+            .background(style.fill, in: RoundedRectangle(cornerRadius: 8))
             .overlay(
-                Capsule()
-                    .strokeBorder(
-                        choice.isRecommended ? Color.clear : Color.primary.opacity(0.12),
-                        lineWidth: 0.75
-                    )
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(style.border, lineWidth: isHovered ? 1 : 0.85)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
-        .help(choice.detail ?? choice.replyText)
+
+        #if os(macOS)
+        chipButton
+            .onHover { hovering in
+                handleChipHover(choice, hovering: hovering)
+            }
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .named(Self.chipsCoordinateSpace))
+            } action: { rect in
+                chipFrames[choice.id] = rect
+            }
+            .contextMenu {
+                Button {
+                    dismissPreviewImmediately()
+                    onEdit(choice)
+                } label: {
+                    Label("编辑 (Edit)", systemImage: "pencil")
+                }
+                Button {
+                    dismissPreviewImmediately()
+                    onSend(choice)
+                } label: {
+                    Label("直接发送 (Send)", systemImage: "arrow.up.circle.fill")
+                }
+            }
+        #else
+        chipButton
+            .contextMenu {
+                Button {
+                    onEdit(choice)
+                } label: {
+                    Label("预览并编辑 (Edit)", systemImage: "pencil")
+                }
+                Button {
+                    onSend(choice)
+                } label: {
+                    Label("直接发送 (Send)", systemImage: "arrow.up.circle.fill")
+                }
+            } preview: {
+                OptionChoiceContextPreviewView(choice: choice)
+            }
+        #endif
+    }
+
+    private struct ChipStyle {
+        let foreground: Color
+        let fill: Color
+        let border: Color
+        let keyBadgeFill: Color
+    }
+
+    private func chipStyle(
+        for choice: AgentOptionChoice,
+        isSelected: Bool,
+        isHovered: Bool
+    ) -> ChipStyle {
+        let isDark = colorScheme == .dark
+        if isSelected {
+            return ChipStyle(
+                foreground: Color.primary,
+                fill: Color.green.opacity(isDark ? 0.18 : 0.11),
+                border: Color.green.opacity(isHovered ? 0.8 : (isDark ? 0.55 : 0.45)),
+                keyBadgeFill: Color.green.opacity(isDark ? 0.28 : 0.18)
+            )
+        }
+        if isHovered {
+            return ChipStyle(
+                foreground: Color.primary,
+                fill: Color.accentColor.opacity(isDark ? 0.22 : 0.12),
+                border: Color.accentColor.opacity(isDark ? 0.85 : 0.72),
+                keyBadgeFill: Color.accentColor.opacity(isDark ? 0.30 : 0.18)
+            )
+        }
+        if choice.isRecommended {
+            return ChipStyle(
+                foreground: Color.primary,
+                fill: Color.accentColor.opacity(isDark ? 0.16 : 0.09),
+                border: Color.accentColor.opacity(isDark ? 0.55 : 0.42),
+                keyBadgeFill: Color.accentColor.opacity(isDark ? 0.24 : 0.14)
+            )
+        }
+        return ChipStyle(
+            foreground: Color.primary,
+            fill: isDark ? Color.white.opacity(0.08) : Color.white,
+            border: isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.15),
+            keyBadgeFill: isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.07)
+        )
+    }
+
+    #if os(macOS)
+    @ViewBuilder
+    private func hoverPreviewOverlay(for choice: AgentOptionChoice) -> some View {
+        let chipRect = chipFrames[choice.id] ?? .zero
+        let containerWidth = max(chipsContainerWidth, 260)
+        let previewWidth = min(340, max(240, containerWidth))
+        let maxOffsetX = max(0, containerWidth - previewWidth)
+        let offsetX = min(max(0, chipRect.minX), maxOffsetX)
+        let anchorY = preferPreviewBelow ? chipRect.maxY : chipRect.minY
+
+        Color.clear
+            .frame(width: previewWidth, height: 0)
+            .overlay(alignment: preferPreviewBelow ? .topLeading : .bottomLeading) {
+                OptionChoiceHoverPreviewCard(
+                    choice: choice,
+                    width: previewWidth,
+                    onEdit: {
+                        dismissPreviewImmediately()
+                        onEdit(choice)
+                    },
+                    onSend: {
+                        dismissPreviewImmediately()
+                        onSend(choice)
+                    }
+                )
+                .padding(.top, preferPreviewBelow ? 6 : 0)
+                .padding(.bottom, preferPreviewBelow ? 0 : 6)
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    handlePreviewCardHover(hovering)
+                }
+            }
+            .offset(x: offsetX, y: anchorY)
+            .transition(.opacity)
+    }
+
+    private func handleChipHover(_ choice: AgentOptionChoice, hovering: Bool) {
+        if hovering {
+            hoveredChipId = choice.id
+            closeTask?.cancel()
+            closeTask = nil
+
+            if previewedChoice != nil {
+                openTask?.cancel()
+                openTask = nil
+                previewedChoice = choice
+                return
+            }
+
+            openTask?.cancel()
+            openTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard !Task.isCancelled, hoveredChipId == choice.id else { return }
+                withAnimation(.easeOut(duration: 0.12)) {
+                    previewedChoice = choice
+                }
+            }
+        } else {
+            if hoveredChipId == choice.id {
+                hoveredChipId = nil
+            }
+            openTask?.cancel()
+            openTask = nil
+            schedulePreviewClose(delayMilliseconds: 220)
+        }
+    }
+
+    private func handlePreviewCardHover(_ hovering: Bool) {
+        isHoveringPreviewCard = hovering
+        if hovering {
+            closeTask?.cancel()
+            closeTask = nil
+        } else {
+            schedulePreviewClose(delayMilliseconds: 180)
+        }
+    }
+
+    private func schedulePreviewClose(delayMilliseconds: Int) {
+        closeTask?.cancel()
+        closeTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+            guard !Task.isCancelled, hoveredChipId == nil, !isHoveringPreviewCard else { return }
+            withAnimation(.easeOut(duration: 0.12)) {
+                previewedChoice = nil
+            }
+        }
+    }
+
+    private func dismissPreviewImmediately() {
+        openTask?.cancel()
+        openTask = nil
+        closeTask?.cancel()
+        closeTask = nil
+        hoveredChipId = nil
+        isHoveringPreviewCard = false
+        if previewedChoice != nil {
+            previewedChoice = nil
+        }
+        onPreviewVisibilityChanged(false)
+    }
+    #endif
+}
+
+#if os(macOS)
+private struct OptionChoiceHoverPreviewCard: View {
+    let choice: AgentOptionChoice
+    let width: CGFloat
+    let onEdit: () -> Void
+    let onSend: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let cardFill = isDark ? Color(red: 0.145, green: 0.15, blue: 0.165) : Color.white
+        let cardBorder = isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.14)
+        let shadowColor = isDark ? Color.black.opacity(0.45) : Color.black.opacity(0.16)
+        let editFill = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+        let editBorder = isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.16)
+        let sendFill = isDark ? Color.white.opacity(0.92) : Color.black.opacity(0.88)
+        let sendForeground = isDark ? Color.black : Color.white
+
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(choice.editablePromptText)
+                    .font(.callout)
+                    .foregroundStyle(Color.primary)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let supplementaryDetail = choice.supplementaryDetail {
+                    Text(supplementaryDetail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+
+                Button(action: onEdit) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "pencil")
+                            .font(.caption.weight(.medium))
+                        Text("Edit")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(editFill, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .strokeBorder(editBorder, lineWidth: 0.85)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onSend) {
+                    HStack(spacing: 4) {
+                        Text("Send")
+                            .font(.caption.weight(.semibold))
+                        Image(systemName: "arrow.up")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(sendForeground)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(sendFill, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .frame(width: width, alignment: .leading)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(cardBorder, lineWidth: 1)
+        )
+        .shadow(color: shadowColor, radius: 14, x: 0, y: 6)
     }
 }
+#endif
+
+#if os(iOS)
+private struct OptionChoiceContextPreviewView: View {
+    let choice: AgentOptionChoice
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(choice.pillDisplayTitle)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            Text(choice.editablePromptText)
+                .font(.body)
+                .foregroundStyle(.primary)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let supplementaryDetail = choice.supplementaryDetail {
+                Text(supplementaryDetail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: 320, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground))
+    }
+}
+#endif
 
 private struct DerivedIssueProgressCardView: View {
     let card: DerivedIssueProgressCard
