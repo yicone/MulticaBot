@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 public enum ComposerAttachmentSource: String, Sendable, CaseIterable, Identifiable {
     case photo
@@ -50,6 +53,7 @@ public struct OmniComposerView: View {
     @State private var dismissedToken: String?
     @State private var notice: String?
     @State private var isVoicePlaceholderActive = false
+    @State private var moveCaretToEndToken = 0
 
     public init(
         text: Binding<String>,
@@ -127,6 +131,7 @@ public struct OmniComposerView: View {
                     placeholder: placeholder,
                     isHighlighted: isAgentRunning || isChangeRequestMode,
                     isFocused: $isFocused,
+                    moveCaretToEndToken: moveCaretToEndToken,
                     onKeyPress: handleKeyPress
                 )
 
@@ -179,6 +184,7 @@ public struct OmniComposerView: View {
             try? await Task.sleep(for: Self.focusDelay)
             guard !Task.isCancelled else { return }
             isFocused = true
+            moveCaretToEndToken += 1
             focusRequested = false
         }
         .task(id: notice) {
@@ -262,6 +268,7 @@ private struct ComposerTextInput: View {
     let placeholder: String
     let isHighlighted: Bool
     var isFocused: FocusState<Bool>.Binding
+    let moveCaretToEndToken: Int
     let onKeyPress: (KeyPress) -> KeyPress.Result
 
     /// Matches the text container insets `TextEditor` applies on each platform, so the
@@ -291,17 +298,40 @@ private struct ComposerTextInput: View {
             .padding(Self.textInsets)
             .hidden()
             .overlay {
-                TextEditor(text: $text)
-                    .font(.body)
-                    .scrollContentBackground(.hidden)
-                    .scrollIndicators(.never)
-                    .focused(isFocused)
-                    .onKeyPress(
-                        keys: [.upArrow, .downArrow, .return, .tab, .escape],
-                        action: onKeyPress
+                if #available(iOS 18.0, macOS 15.0, *) {
+                    SelectableComposerTextEditor(
+                        text: $text,
+                        placeholder: placeholder,
+                        isFocused: isFocused,
+                        moveCaretToEndToken: moveCaretToEndToken,
+                        onKeyPress: onKeyPress
                     )
-                    .accessibilityLabel("消息输入框")
-                    .accessibilityHint(placeholder)
+                } else {
+                    TextEditor(text: $text)
+                        .font(.body)
+                        .scrollContentBackground(.hidden)
+                        .scrollIndicators(.never)
+                        .focused(isFocused)
+                        .onKeyPress(
+                            keys: [.upArrow, .downArrow, .return, .tab, .escape],
+                            action: onKeyPress
+                        )
+                        .accessibilityLabel("消息输入框")
+                        .accessibilityHint(placeholder)
+                        #if os(macOS)
+                        .onChange(of: moveCaretToEndToken) { _, _ in
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(25))
+                                if let textView = NSApp.keyWindow?.firstResponder as? NSTextView {
+                                    let end = (textView.string as NSString).length
+                                    let range = NSRange(location: end, length: 0)
+                                    textView.setSelectedRange(range)
+                                    textView.scrollRangeToVisible(range)
+                                }
+                            }
+                        }
+                        #endif
+                }
             }
             .overlay(alignment: .topLeading) {
                 if text.isEmpty {
@@ -320,6 +350,38 @@ private struct ComposerTextInput: View {
                 RoundedRectangle(cornerRadius: 12)
                     .strokeBorder(borderColor, lineWidth: 1)
             )
+    }
+}
+
+@available(iOS 18.0, macOS 15.0, *)
+private struct SelectableComposerTextEditor: View {
+    @Binding var text: String
+    let placeholder: String
+    var isFocused: FocusState<Bool>.Binding
+    let moveCaretToEndToken: Int
+    let onKeyPress: (KeyPress) -> KeyPress.Result
+
+    @State private var selection: TextSelection?
+
+    var body: some View {
+        TextEditor(text: $text, selection: $selection)
+            .font(.body)
+            .scrollContentBackground(.hidden)
+            .scrollIndicators(.never)
+            .focused(isFocused)
+            .onKeyPress(
+                keys: [.upArrow, .downArrow, .return, .tab, .escape],
+                action: onKeyPress
+            )
+            .accessibilityLabel("消息输入框")
+            .accessibilityHint(placeholder)
+            .onChange(of: moveCaretToEndToken) { _, _ in
+                selection = TextSelection(insertionPoint: text.endIndex)
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(25))
+                    selection = TextSelection(insertionPoint: text.endIndex)
+                }
+            }
     }
 }
 

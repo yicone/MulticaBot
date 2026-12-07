@@ -1276,4 +1276,80 @@ final class DerivedIssueFlowTests: XCTestCase {
         XCTAssertEqual(store.composerDraft(for: threadId), historicalPrompt.choices[0].editablePromptText)
         XCTAssertEqual(store.selectedOptionChoice(for: historicalQuickActionsMsg.id), emailChoice)
     }
+
+    @MainActor
+    func testAppendComposerWithOptionChoiceHandlesEmptyNonEmptyAndTrailingNewline() {
+        let mika = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "claude",
+            model: "claude-opus-4-6",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles",
+            systemKey: "mika"
+        )
+        let threadId = "chat:sess-followup-append"
+        let thread = ChatThread(
+            id: threadId,
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [mika],
+            isPinned: true
+        )
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [thread],
+            initialMessagesByThread: [threadId: []]
+        )
+
+        let choice1 = AgentOptionChoice(
+            id: "c-1",
+            label: "解锁 Bitwarden",
+            replyText: "先帮我确认 Bitwarden 已解锁并新建条目。"
+        )
+        let choice2 = AgentOptionChoice(
+            id: "c-2",
+            label: "确认密钥已备份",
+            replyText: "我已确认客户端密钥已经安全备份，再继续关闭 Google 的创建成功对话框。"
+        )
+        let choice3 = AgentOptionChoice(
+            id: "c-3",
+            label: "提供测试邮箱",
+            replyText: "使用我的测试邮箱继续下一步配置。"
+        )
+
+        // 1. Empty composer: inserts directly without leading newline.
+        store.appendComposerWithOptionChoice(choice1, in: threadId)
+        XCTAssertEqual(store.composerDraft(for: threadId), choice1.editablePromptText)
+
+        // 2. Whitespace-only composer: also inserts directly without leading blank line.
+        store.setComposerDraft("   \n  \t ", for: threadId)
+        store.appendComposerWithOptionChoice(choice1, in: threadId)
+        XCTAssertEqual(store.composerDraft(for: threadId), choice1.editablePromptText)
+
+        // 3. Non-empty composer without trailing newline: automatically inserts a single `\n`.
+        store.appendComposerWithOptionChoice(choice2, in: threadId)
+        XCTAssertEqual(
+            store.composerDraft(for: threadId),
+            "\(choice1.editablePromptText)\n\(choice2.editablePromptText)"
+        )
+
+        // 4. Non-empty composer already ending with `\n`: does NOT duplicate `\n`.
+        store.setComposerDraft("\(choice1.editablePromptText)\n", for: threadId)
+        store.appendComposerWithOptionChoice(choice2, in: threadId)
+        XCTAssertEqual(
+            store.composerDraft(for: threadId),
+            "\(choice1.editablePromptText)\n\(choice2.editablePromptText)"
+        )
+
+        // 5. Chained multi-line append builds a clean 3-line instruction.
+        store.appendComposerWithOptionChoice(choice3, in: threadId)
+        XCTAssertEqual(
+            store.composerDraft(for: threadId),
+            "\(choice1.editablePromptText)\n\(choice2.editablePromptText)\n\(choice3.editablePromptText)"
+        )
+    }
 }

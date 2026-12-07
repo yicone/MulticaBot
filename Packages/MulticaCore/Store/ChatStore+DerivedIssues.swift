@@ -108,6 +108,27 @@ public extension ChatStore {
         setComposerDraft(choice.editablePromptText, for: threadId)
     }
 
+    /// Appends the choice's complete prompt to the thread's composer draft so users can combine
+    /// multiple follow-up suggestions into a multi-line instruction:
+    /// - When the composer is empty (or whitespace-only), writes the prompt directly without a leading blank line.
+    /// - When non-empty, ensures a single newline separator (adds `\n` if missing, does not duplicate an existing trailing newline).
+    func appendComposerWithOptionChoice(
+        _ choice: AgentOptionChoice,
+        in threadId: String
+    ) {
+        let incoming = choice.editablePromptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !incoming.isEmpty else { return }
+
+        let existing = composerDraft(for: threadId)
+        if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            setComposerDraft(incoming, for: threadId)
+        } else if existing.hasSuffix("\n") || existing.hasSuffix("\r") {
+            setComposerDraft(existing + incoming, for: threadId)
+        } else {
+            setComposerDraft(existing + "\n" + incoming, for: threadId)
+        }
+    }
+
     // MARK: - Thread <-> Derived Issue Binding & Persistence
 
     /// Linked derived Issues associated with `threadId` (auto-detected from Agent replies).

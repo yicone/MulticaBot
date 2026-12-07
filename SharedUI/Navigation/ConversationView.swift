@@ -821,6 +821,10 @@ struct ChatMessageRow: View {
                             chatStore.prefillComposerWithOptionChoice(choice, in: thread.id)
                             router.requestComposerFocus(for: thread.id)
                         },
+                        onAppend: { choice in
+                            chatStore.appendComposerWithOptionChoice(choice, in: thread.id)
+                            router.requestComposerFocus(for: thread.id)
+                        },
                         onPreviewVisibilityChanged: onOptionPreviewVisibilityChanged
                     )
                     .padding(.leading, 34)
@@ -1766,6 +1770,7 @@ private struct AgentOptionPromptCard: View {
     let onSelect: (AgentOptionChoice) -> Void
     let onSend: (AgentOptionChoice) -> Void
     let onEdit: (AgentOptionChoice) -> Void
+    let onAppend: (AgentOptionChoice) -> Void
     var onPreviewVisibilityChanged: (Bool) -> Void = { _ in }
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1967,6 +1972,12 @@ private struct AgentOptionPromptCard: View {
                 } label: {
                     Label("直接发送 (Send)", systemImage: "arrow.up.circle.fill")
                 }
+                Button {
+                    dismissPreviewImmediately()
+                    onAppend(choice)
+                } label: {
+                    Label("追加到输入框 (Append)", systemImage: "text.append")
+                }
             }
         #else
         chipButton
@@ -1980,6 +1991,11 @@ private struct AgentOptionPromptCard: View {
                     onSend(choice)
                 } label: {
                     Label("直接发送 (Send)", systemImage: "arrow.up.circle.fill")
+                }
+                Button {
+                    onAppend(choice)
+                } label: {
+                    Label("追加到输入框 (Append)", systemImage: "text.append")
                 }
             } preview: {
                 OptionChoiceContextPreviewView(choice: choice)
@@ -2036,8 +2052,8 @@ private struct AgentOptionPromptCard: View {
     @ViewBuilder
     private func hoverPreviewOverlay(for choice: AgentOptionChoice) -> some View {
         let chipRect = chipFrames[choice.id] ?? .zero
-        let containerWidth = max(chipsContainerWidth, 260)
-        let previewWidth = min(340, max(240, containerWidth))
+        let containerWidth = max(chipsContainerWidth, 280)
+        let previewWidth = min(360, max(270, containerWidth))
         let maxOffsetX = max(0, containerWidth - previewWidth)
         let offsetX = min(max(0, chipRect.minX), maxOffsetX)
         let anchorY = preferPreviewBelow ? chipRect.maxY : chipRect.minY
@@ -2055,6 +2071,10 @@ private struct AgentOptionPromptCard: View {
                     onSend: {
                         dismissPreviewImmediately()
                         onSend(choice)
+                    },
+                    onAppend: {
+                        dismissPreviewImmediately()
+                        onAppend(choice)
                     }
                 )
                 .padding(.top, preferPreviewBelow ? 6 : 0)
@@ -2141,6 +2161,7 @@ private struct OptionChoiceHoverPreviewCard: View {
     let width: CGFloat
     let onEdit: () -> Void
     let onSend: () -> Void
+    let onAppend: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -2149,8 +2170,8 @@ private struct OptionChoiceHoverPreviewCard: View {
         let cardFill = isDark ? Color(red: 0.145, green: 0.15, blue: 0.165) : Color.white
         let cardBorder = isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.14)
         let shadowColor = isDark ? Color.black.opacity(0.45) : Color.black.opacity(0.16)
-        let editFill = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
-        let editBorder = isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.16)
+        let secondaryFill = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+        let secondaryBorder = isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.16)
         let sendFill = isDark ? Color.white.opacity(0.92) : Color.black.opacity(0.88)
         let sendForeground = isDark ? Color.black : Color.white
 
@@ -2172,27 +2193,28 @@ private struct OptionChoiceHoverPreviewCard: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Spacer(minLength: 0)
 
                 Button(action: onEdit) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: "pencil")
                             .font(.caption.weight(.medium))
                         Text("Edit")
                             .font(.caption.weight(.medium))
                     }
                     .foregroundStyle(Color.primary)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 5)
-                    .background(editFill, in: RoundedRectangle(cornerRadius: 7))
+                    .background(secondaryFill, in: RoundedRectangle(cornerRadius: 7))
                     .overlay(
                         RoundedRectangle(cornerRadius: 7)
-                            .strokeBorder(editBorder, lineWidth: 0.85)
+                            .strokeBorder(secondaryBorder, lineWidth: 0.85)
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 7))
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
 
                 Button(action: onSend) {
                     HStack(spacing: 4) {
@@ -2202,12 +2224,33 @@ private struct OptionChoiceHoverPreviewCard: View {
                             .font(.caption2.weight(.bold))
                     }
                     .foregroundStyle(sendForeground)
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(sendFill, in: RoundedRectangle(cornerRadius: 7))
                     .contentShape(RoundedRectangle(cornerRadius: 7))
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
+
+                Button(action: onAppend) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "text.append")
+                            .font(.caption.weight(.medium))
+                        Text("Append")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(secondaryFill, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .strokeBorder(secondaryBorder, lineWidth: 0.85)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
             }
         }
         .padding(12)
