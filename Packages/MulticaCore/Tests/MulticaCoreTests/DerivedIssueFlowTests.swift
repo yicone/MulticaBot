@@ -192,10 +192,12 @@ final class DerivedIssueFlowTests: XCTestCase {
         // Issue threads never show option prompts.
         XCTAssertNotNil(store.agentOptionPrompt(for: olderPromptMsg, in: leadHub.id))
         let activePrompt = try XCTUnwrap(store.agentOptionPrompt(for: latestPromptMsg, in: leadHub.id))
+        XCTAssertEqual(activePrompt.source, .serverQuickActions)
         XCTAssertNotNil(store.agentOptionPrompt(for: latestPromptMsg, in: workerChat.id))
         XCTAssertNil(store.agentOptionPrompt(for: latestPromptMsg, in: issueThread.id))
 
         let choiceA = try XCTUnwrap(activePrompt.choices.first)
+        XCTAssertEqual(choiceA.label, "选A全部通过")
         await store.selectAgentOptionChoice(choiceA, for: activePrompt, in: leadHub.id)
 
         // After clicking, the choice is sent to the Agent, receipt stays visible, and quickActions clear.
@@ -205,7 +207,7 @@ final class DerivedIssueFlowTests: XCTestCase {
         XCTAssertTrue(
             store.messages(for: leadHub.id).contains { item in
                 if case .userPrompt(let text, _) = item.content {
-                    return text == "选择 A：两单都确认通过并标完成"
+                    return text == "选A"
                 }
                 return false
             }
