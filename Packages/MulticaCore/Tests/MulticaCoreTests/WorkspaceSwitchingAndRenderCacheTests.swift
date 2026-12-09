@@ -303,4 +303,134 @@ final class WorkspaceSwitchingAndRenderCacheTests: XCTestCase {
         ))
         XCTAssertGreaterThan(chatStore.summaryRevision, revisionDuringStream)
     }
+
+    // MARK: - Server Quick Actions Priority & Async Upgrade
+
+    func testServerQuickActionsPrioritizedOverLocalNumberedConfirmationAndUpgradesAsynchronously() throws {
+        let agent = AgentContact(
+            id: "agent-mika",
+            name: "Mika",
+            role: "Lead",
+            model: "grok-4.7",
+            runtimeId: "rt-1",
+            status: .idle,
+            avatarSymbol: "sparkles"
+        )
+        let threadId = "chat:sess-qa-priority"
+        let thread = ChatThread(
+            id: threadId,
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [agent],
+            unreadCount: 0,
+            lastActivityAt: Date(),
+            isPinned: true
+        )
+
+        let msgId = MulticaIdentifierNormalizer.uuid(from: "msg-numbered-confirm")
+        let numberedReply = ChatMessageItem.agentText(
+            id: msgId,
+            createdAt: Date(timeIntervalSince1970: 1_000),
+            senderAgentId: agent.id,
+            senderName: agent.name,
+            markdown: """
+            ### 建单前请你确认两点
+            1. 骨架屏策略：倾向 A. 先只删路由级 loading.jsx 拿真 404？
+            2. 建单状态：确认后是否需要我现在在项目里创建这张 issue？
+            """,
+            isStreaming: false,
+            taskId: "task-qa-1"
+        )
+
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .live,
+            initialThreads: [thread],
+            initialMessagesByThread: [threadId: [numberedReply]]
+        )
+
+        // Before server `quick_actions` arrive, local regex extractor serves as fallback.
+        let initialFallback = try XCTUnwrap(store.agentOptionPrompt(for: numberedReply, in: threadId))
+        XCTAssertEqual(initialFallback.source, .extractedOptions)
+        XCTAssertEqual(initialFallback.choices.map(\.key), ["1", "2"])
+
+        // When async `chat:quick_actions` arrives after `chat:done`, server suggestions immediately take priority.
+        store.applySSEEvent(
+            .quickActionsUpdated(
+                threadId: threadId,
+                messageId: msgId,
+                taskId: "task-qa-1",
+                actions: [
+                    ChatQuickAction(label: "开启 Speed Insights", prompt: "请开启 Speed Insights", primary: true),
+                    ChatQuickAction(label: "验收线上页面", prompt: "请验收线上页面"),
+                    ChatQuickAction(label: "拆分后续任务", prompt: "请拆分后续任务"),
+                ],
+                failed: false
+            )
+        )
+
+        let upgradedPrompt = try XCTUnwrap(store.agentOptionPrompt(for: numberedReply, in: threadId))
+        XCTAssertEqual(upgradedPrompt.source, .serverQuickActions)
+        XCTAssertEqual(upgradedPrompt.question, "建议下一步")
+        XCTAssertEqual(
+            upgradedPrompt.choices.map(\.label),
+            ["开启 Speed Insights", "验收线上页面", "拆分后续任务"]
+        )
+        XCTAssertTrue(upgradedPrompt.choices[0].isRecommended)
+    }
+
+    // MARK: - Composer Caret Policy (Normal Typing / IME / Edit / Append)
+
+    func testComposerCaretPolicyPreservesNormalTypingAndPositionsEndOnEditAndAppend() {
+        // Normal typing keeps requestedToken == 0 -> never resets caret.
+        XCTAssertFalse(
+            ComposerCaretPolicy.shouldApplyProgrammaticCaretMove(
+                requestedToken: 0,
+                lastAppliedToken: 0,
+                hasMarkedText: false
+            )
+        )
+
+        // Explicit Edit / Append increments token -> applies exactly once, never while IME has marked text.
+        XCTAssertFalse(
+            ComposerCaretPolicy.shouldApplyProgrammaticCaretMove(
+                requestedToken: 1,
+                lastAppliedToken: 0,
+                hasMarkedText: true
+            )
+        )
+        XCTAssertTrue(
+            ComposerCaretPolicy.shouldApplyProgrammaticCaretMove(
+                requestedToken: 1,
+                lastAppliedToken: 0,
+                hasMarkedText: false
+            )
+        )
+        // Re-evaluating with the same token during subsequent keystrokes must NOT move the caret again.
+        XCTAssertFalse(
+            ComposerCaretPolicy.shouldApplyProgrammaticCaretMove(
+                requestedToken: 1,
+                lastAppliedToken: 1,
+                hasMarkedText: false
+            )
+        )
+
+        // UTF-16 end location handles ASCII, CJK, emoji surrogate pairs, and multi-line Append cleanly.
+        XCTAssertEqual(ComposerCaretPolicy.endCaretUTF16Location(for: "gujiaping"), 9)
+        let store = ChatStore(service: MockMulticaService(stepDelayNanoseconds: 0))
+        let threadId = "thread-caret"
+        let choiceA = AgentOptionChoice(id: "c1", key: nil, label: "开启", detail: nil, replyText: "开启 Speed Insights ✨")
+        let choiceB = AgentOptionChoice(id: "c2", key: nil, label: "验收", detail: nil, replyText: "验收线上页面")
+
+        store.prefillComposerWithOptionChoice(choiceA, in: threadId)
+        let editedDraft = store.composerDraft(for: threadId)
+        XCTAssertEqual(editedDraft, "开启 Speed Insights ✨")
+        XCTAssertEqual(ComposerCaretPolicy.endCaretUTF16Location(for: editedDraft), editedDraft.utf16.count)
+
+        store.appendComposerWithOptionChoice(choiceB, in: threadId)
+        let appendedDraft = store.composerDraft(for: threadId)
+        XCTAssertEqual(appendedDraft, "开启 Speed Insights ✨\n验收线上页面")
+        XCTAssertEqual(ComposerCaretPolicy.endCaretUTF16Location(for: appendedDraft), appendedDraft.utf16.count)
+    }
 }

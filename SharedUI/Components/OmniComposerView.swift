@@ -1,4 +1,5 @@
 import SwiftUI
+import MulticaCore
 #if os(macOS)
 import AppKit
 #endif
@@ -292,6 +293,8 @@ private struct ComposerTextInput: View {
         return isFocused.wrappedValue ? Color.accentColor.opacity(0.45) : .clear
     }
 
+    @State private var lastAppliedCaretToken = 0
+
     var body: some View {
         Text(sizingText)
             .font(.body)
@@ -300,7 +303,8 @@ private struct ComposerTextInput: View {
             .padding(Self.textInsets)
             .hidden()
             .overlay {
-                if #available(iOS 18.0, macOS 15.0, *) {
+                #if os(iOS)
+                if #available(iOS 18.0, *) {
                     SelectableComposerTextEditor(
                         text: $text,
                         placeholder: placeholder,
@@ -309,31 +313,14 @@ private struct ComposerTextInput: View {
                         onKeyPress: onKeyPress
                     )
                 } else {
-                    TextEditor(text: $text)
-                        .font(.body)
-                        .scrollContentBackground(.hidden)
-                        .scrollIndicators(.never)
-                        .focused(isFocused)
-                        .onKeyPress(
-                            keys: [.upArrow, .downArrow, .return, .tab, .escape],
-                            action: onKeyPress
-                        )
-                        .accessibilityLabel("消息输入框")
-                        .accessibilityHint(placeholder)
-                        #if os(macOS)
-                        .onChange(of: moveCaretToEndToken) { _, _ in
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(25))
-                                if let textView = NSApp.keyWindow?.firstResponder as? NSTextView {
-                                    let end = (textView.string as NSString).length
-                                    let range = NSRange(location: end, length: 0)
-                                    textView.setSelectedRange(range)
-                                    textView.scrollRangeToVisible(range)
-                                }
-                            }
-                        }
-                        #endif
+                    plainTextEditor
                 }
+                #else
+                // On macOS, always use plain `TextEditor(text:)` without a `selection:` binding.
+                // Binding `TextSelection?` on macOS 15+ resets `NSTextView.selectedRange` to 0 on
+                // every `@Observable` text write, reversing typed characters and breaking IME.
+                plainTextEditor
+                #endif
             }
             .overlay(alignment: .topLeading) {
                 if text.isEmpty {
@@ -353,9 +340,46 @@ private struct ComposerTextInput: View {
                     .strokeBorder(borderColor, lineWidth: 1)
             )
     }
+
+    private var plainTextEditor: some View {
+        TextEditor(text: $text)
+            .font(.body)
+            .scrollContentBackground(.hidden)
+            .scrollIndicators(.never)
+            .focused(isFocused)
+            .onKeyPress(
+                keys: [.upArrow, .downArrow, .return, .tab, .escape],
+                action: onKeyPress
+            )
+            .accessibilityLabel("消息输入框")
+            .accessibilityHint(placeholder)
+            #if os(macOS)
+            .onChange(of: moveCaretToEndToken) { _, newToken in
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(25))
+                    guard let textView = NSApp.keyWindow?.firstResponder as? NSTextView else {
+                        return
+                    }
+                    guard ComposerCaretPolicy.shouldApplyProgrammaticCaretMove(
+                        requestedToken: newToken,
+                        lastAppliedToken: lastAppliedCaretToken,
+                        hasMarkedText: textView.hasMarkedText()
+                    ) else {
+                        return
+                    }
+                    lastAppliedCaretToken = newToken
+                    let end = ComposerCaretPolicy.endCaretUTF16Location(for: textView.string)
+                    let range = NSRange(location: end, length: 0)
+                    textView.setSelectedRange(range)
+                    textView.scrollRangeToVisible(range)
+                }
+            }
+            #endif
+    }
 }
 
-@available(iOS 18.0, macOS 15.0, *)
+#if os(iOS)
+@available(iOS 18.0, *)
 private struct SelectableComposerTextEditor: View {
     @Binding var text: String
     let placeholder: String
@@ -386,6 +410,7 @@ private struct SelectableComposerTextEditor: View {
             }
     }
 }
+#endif
 
 private struct ComposerAccessoryButtons: View {
     let isVoiceActive: Bool

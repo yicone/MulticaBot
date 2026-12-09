@@ -6,8 +6,8 @@ public extension ChatStore {
     /// Returns a lightweight confirmation/choice prompt for `message` when:
     /// - `threadId` is a conversational chat (Lead hub or Agent chat, not an Issue thread),
     /// - `message` is a completed non-empty `.agentText` (excluding `no_response` / `onboarding_opening`), AND
-    /// - either local `AgentOptionPromptExtractor` parses explicit options/confirmation (priority 1),
-    ///   or the message has server-provided `quick_actions` persisted/pushed for `message.id` (priority 2 fallback).
+    /// - either the message has server-provided `quick_actions` persisted/pushed for `message.id` (priority 1),
+    ///   or local `AgentOptionPromptExtractor` parses explicit options/confirmation (priority 2 fallback).
     ///
     /// Historical messages retain their option chips even after newer messages arrive so users can
     /// hover-preview, edit, or revisit alternate branches at any time.
@@ -24,28 +24,27 @@ public extension ChatStore {
             return nil
         }
 
-        if let extracted = MessageRenderCache.shared.extractedOptionPrompt(for: message) {
-            return extracted
-        }
-
         let serverActions = quickActionsByMessageId[message.id] ?? message.quickActions ?? []
-        guard !serverActions.isEmpty else { return nil }
-        let choices = serverActions.enumerated().map { idx, action in
-            AgentOptionChoice(
-                id: "\(message.id.uuidString):qa:\(idx)",
-                key: nil,
-                label: action.label,
-                detail: action.prompt == action.label ? nil : action.prompt,
-                replyText: action.prompt,
-                isRecommended: action.primary
+        if !serverActions.isEmpty {
+            let choices = serverActions.enumerated().map { idx, action in
+                AgentOptionChoice(
+                    id: "\(message.id.uuidString):qa:\(idx)",
+                    key: nil,
+                    label: action.label,
+                    detail: action.prompt == action.label ? nil : action.prompt,
+                    replyText: action.prompt,
+                    isRecommended: action.primary
+                )
+            }
+            return AgentOptionPrompt(
+                sourceMessageId: message.id,
+                question: "建议下一步",
+                choices: choices,
+                source: .serverQuickActions
             )
         }
-        return AgentOptionPrompt(
-            sourceMessageId: message.id,
-            question: "建议下一步",
-            choices: choices,
-            source: .serverQuickActions
-        )
+
+        return MessageRenderCache.shared.extractedOptionPrompt(for: message)
     }
 
     func selectedOptionChoice(for messageId: UUID) -> AgentOptionChoice? {

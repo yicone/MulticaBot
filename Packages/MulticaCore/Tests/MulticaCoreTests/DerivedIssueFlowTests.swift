@@ -771,16 +771,17 @@ final class DerivedIssueFlowTests: XCTestCase {
             quickActions: [ChatQuickAction(label: "不应展示", prompt: "不应展示")]
         )
 
-        // 1. Explicit local options MUST take priority over server `quick_actions`.
+        // 1. Server `quick_actions` MUST take priority over local regex extraction when non-empty.
         let priorityStore = ChatStore(
             service: MockMulticaService(stepDelayNanoseconds: 0),
             mode: .mock,
             initialThreads: [thread],
             initialMessagesByThread: [threadId: [explicitOptionsMsg]]
         )
-        let explicitPrompt = try XCTUnwrap(priorityStore.agentOptionPrompt(for: explicitOptionsMsg, in: threadId))
-        XCTAssertEqual(explicitPrompt.source, .extractedOptions)
-        XCTAssertEqual(explicitPrompt.choices.map(\.key), ["A", "B"])
+        let prioritizedPrompt = try XCTUnwrap(priorityStore.agentOptionPrompt(for: explicitOptionsMsg, in: threadId))
+        XCTAssertEqual(prioritizedPrompt.source, .serverQuickActions)
+        XCTAssertEqual(prioritizedPrompt.question, "建议下一步")
+        XCTAssertEqual(prioritizedPrompt.choices.map(\.label), ["服务端建议1"])
 
         // 2. Restart + REST reload restores persisted `quick_actions` fallback on plain latest reply.
         final class RestartQuickActionsService: MulticaServiceProtocol, @unchecked Sendable {
