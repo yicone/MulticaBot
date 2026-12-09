@@ -327,7 +327,9 @@ private struct ConversationStatusHeader: View {
                         .controlSize(.mini)
                     Text("同步中")
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
                 .background(Color.primary.opacity(0.06), in: Capsule())
@@ -386,6 +388,12 @@ private struct ConversationStatusHeader: View {
         .font(.caption)
         .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
         .padding(.vertical, 6)
+        #if os(iOS)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+        #endif
     }
 
     @ViewBuilder
@@ -741,6 +749,9 @@ private struct MessageListView: View {
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
+            #if os(iOS)
+            .scrollBounceBehavior(.always)
+            #endif
             .onChange(of: scrollToken) {
                 if follow.shouldFollowContentChange(lastMessageIsOwnPrompt: lastMessageIsOwnPrompt) {
                     scrollToBottom(with: proxy)
@@ -2343,9 +2354,10 @@ private struct OptionChoiceContextPreviewView: View {
             Text(choice.pillDisplayTitle)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             Text(choice.editablePromptText)
-                .font(.body)
+                .font(.subheadline)
                 .foregroundStyle(.primary)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2358,7 +2370,10 @@ private struct OptionChoiceContextPreviewView: View {
             }
         }
         .padding(16)
-        .frame(maxWidth: 320, alignment: .leading)
+        // Concrete width + vertical fixedSize guarantees UIKit's contextMenu preview
+        // snapshot allocates the exact multi-line height without top/bottom clipping.
+        .frame(width: 320, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .background(Color(.secondarySystemGroupedBackground))
     }
 }

@@ -122,8 +122,10 @@ public struct OmniComposerView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 ComposerAccessoryButtons(
                     isVoiceActive: isVoicePlaceholderActive,
+                    isKeyboardFocused: isFocused,
                     onPickAttachment: pickAttachment,
-                    onVoice: toggleVoice
+                    onVoice: toggleVoice,
+                    onDismissKeyboard: { isFocused = false }
                 )
 
                 ComposerTextInput(
@@ -387,8 +389,10 @@ private struct SelectableComposerTextEditor: View {
 
 private struct ComposerAccessoryButtons: View {
     let isVoiceActive: Bool
+    let isKeyboardFocused: Bool
     let onPickAttachment: (ComposerAttachmentSource) -> Void
     let onVoice: () -> Void
+    let onDismissKeyboard: () -> Void
 
     #if os(iOS)
     private static let buttonSize: CGFloat = 44
@@ -398,6 +402,19 @@ private struct ComposerAccessoryButtons: View {
 
     var body: some View {
         HStack(spacing: 0) {
+            #if os(iOS)
+            if isKeyboardFocused {
+                Button(action: onDismissKeyboard) {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .frame(width: Self.buttonSize, height: Self.buttonSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("收起键盘")
+                .accessibilityIdentifier("dismissKeyboardButton")
+            }
+            #endif
+
             Menu {
                 ForEach(ComposerAttachmentSource.allCases) { source in
                     Button(source.title, systemImage: source.symbol) {
@@ -415,6 +432,20 @@ private struct ComposerAccessoryButtons: View {
             .help("添加附件")
             .accessibilityLabel("添加附件")
 
+            #if os(iOS)
+            if !isKeyboardFocused {
+                Button(action: onVoice) {
+                    Image(systemName: isVoiceActive ? "mic.fill" : "mic")
+                        .symbolEffect(.pulse, isActive: isVoiceActive)
+                        .foregroundStyle(isVoiceActive ? Color.red : Color.secondary)
+                        .frame(width: Self.buttonSize, height: Self.buttonSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("语音输入")
+                .accessibilityLabel("语音输入")
+            }
+            #else
             Button(action: onVoice) {
                 Image(systemName: isVoiceActive ? "mic.fill" : "mic")
                     .symbolEffect(.pulse, isActive: isVoiceActive)
@@ -425,6 +456,7 @@ private struct ComposerAccessoryButtons: View {
             .buttonStyle(.plain)
             .help("语音输入")
             .accessibilityLabel("语音输入")
+            #endif
         }
         .font(.body)
         .foregroundStyle(.secondary)
