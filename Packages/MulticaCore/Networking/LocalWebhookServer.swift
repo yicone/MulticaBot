@@ -376,13 +376,13 @@ public final class LocalWebhookServer: @unchecked Sendable {
     /// Suspends until the listener reaches `.ready` (returning the actual bound port) or fails.
     @discardableResult
     public func start(port: UInt16) async throws -> UInt16 {
-        try await withCheckedThrowingContinuation { continuation in
+        await stopAndWait(emitStopped: false)
+        return try await withCheckedThrowingContinuation { continuation in
             queue.async { [weak self] in
                 guard let self else {
                     continuation.resume(throwing: LocalWebhookServerError.deallocated)
                     return
                 }
-                self.stopLocked(emitStopped: false)
                 self.onStatusChange?(.starting)
 
                 let parameters = NWParameters.tcp
@@ -404,7 +404,10 @@ public final class LocalWebhookServer: @unchecked Sendable {
                 do {
                     newListener = try NWListener(using: parameters)
                 } catch {
-                    let wrapped = LocalWebhookServerError.bindFailed(error.localizedDescription)
+                    let wrapped = LocalWebhookServerError.bindFailed(
+                        port: port,
+                        detail: Self.describeListenerError(error)
+                    )
                     self.onStatusChange?(.failed(wrapped.localizedDescription))
                     continuation.resume(throwing: wrapped)
                     return
@@ -421,7 +424,10 @@ public final class LocalWebhookServer: @unchecked Sendable {
                         self.onStatusChange?(.running(port: actualPort))
                         resumeBox.resume(.success(actualPort))
                     case .failed(let error):
-                        let wrapped = LocalWebhookServerError.bindFailed(error.localizedDescription)
+                        let wrapped = LocalWebhookServerError.bindFailed(
+                            port: port,
+                            detail: Self.describeListenerError(error)
+                        )
                         self.boundPort = nil
                         self.onStatusChange?(.failed(wrapped.localizedDescription))
                         if self.listener === newListener {
@@ -436,7 +442,10 @@ public final class LocalWebhookServer: @unchecked Sendable {
                         }
                         resumeBox.resume(.failure(LocalWebhookServerError.cancelled))
                     case .waiting(let error):
-                        let wrapped = LocalWebhookServerError.bindFailed(error.localizedDescription)
+                        let wrapped = LocalWebhookServerError.bindFailed(
+                            port: port,
+                            detail: Self.describeListenerError(error)
+                        )
                         self.onStatusChange?(.failed(wrapped.localizedDescription))
                         if !resumeBox.isCompleted {
                             newListener.cancel()
@@ -463,6 +472,68 @@ public final class LocalWebhookServer: @unchecked Sendable {
         queue.async { [weak self] in
             self?.stopLocked(emitStopped: true)
         }
+    }
+
+    /// Cancels the active `NWListener` and suspends until the OS finishes releasing the socket
+    /// (`.cancelled` callback or a short safety timeout), preventing `EADDRINUSE` on immediate restart.
+    public func stopAndWait(emitStopped: Bool = true) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { [weak self] in
+                guard let self else {
+                    continuation.resume()
+                    return
+                }
+                guard let existingListener = self.listener else {
+                    self.stopLocked(emitStopped: emitStopped)
+                    continuation.resume()
+                    return
+                }
+
+                let once = VoidContinuationBox(continuation)
+                self.listener = nil
+                self.boundPort = nil
+                for connection in self.activeConnections.values {
+                    connection.cancel()
+                }
+                self.activeConnections.removeAll()
+
+                existingListener.newConnectionHandler = nil
+                existingListener.stateUpdateHandler = { [weak self] state in
+                    if case .cancelled = state {
+                        existingListener.stateUpdateHandler = nil
+                        if emitStopped {
+                            self?.onStatusChange?(.stopped)
+                        }
+                        once.resume()
+                    }
+                }
+                existingListener.cancel()
+
+                // Safety timeout so callers never deadlock if Network.framework already cancelled it.
+                self.queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    existingListener.stateUpdateHandler = nil
+                    if emitStopped, !once.isCompleted {
+                        self?.onStatusChange?(.stopped)
+                    }
+                    once.resume()
+                }
+            }
+        }
+    }
+
+    private static func describeListenerError(_ error: Error) -> String {
+        if let nwError = error as? NWError {
+            switch nwError {
+            case .posix(let code):
+                if code == .EADDRINUSE {
+                    return "端口已被占用（POSIX \(code.rawValue): \(nwError.localizedDescription)）"
+                }
+                return "POSIX \(code.rawValue): \(nwError.localizedDescription)"
+            default:
+                return nwError.localizedDescription
+            }
+        }
+        return error.localizedDescription
     }
 
     public func currentPort() -> UInt16? {
@@ -624,6 +695,27 @@ public final class LocalWebhookServer: @unchecked Sendable {
         }
     }
 
+    private final class VoidContinuationBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Never>?
+
+        init(_ continuation: CheckedContinuation<Void, Never>) {
+            self.continuation = continuation
+        }
+
+        var isCompleted: Bool {
+            lock.withLock { continuation == nil }
+        }
+
+        func resume() {
+            let pending: CheckedContinuation<Void, Never>? = lock.withLock {
+                defer { continuation = nil }
+                return continuation
+            }
+            pending?.resume()
+        }
+    }
+
     private final class ConnectionSession: @unchecked Sendable {
         let connection: NWConnection
         var parser: WebhookHTTPRequestParser
@@ -645,16 +737,26 @@ public final class LocalWebhookServer: @unchecked Sendable {
 
 public enum LocalWebhookServerError: Error, Sendable, LocalizedError, Equatable {
     case invalidPort(UInt16)
-    case bindFailed(String)
+    case bindFailed(port: UInt16, detail: String)
     case cancelled
     case deallocated
+
+    public var isAddressInUse: Bool {
+        if case .bindFailed(_, let detail) = self {
+            return detail.contains("POSIX 48")
+                || detail.localizedCaseInsensitiveContains("Address already in use")
+                || detail.contains("端口已被占用")
+        }
+        return false
+    }
 
     public var errorDescription: String? {
         switch self {
         case .invalidPort(let port):
             return "无效端口：\(port)"
-        case .bindFailed(let detail):
-            return "无法监听 127.0.0.1：\(detail)"
+        case .bindFailed(let port, let detail):
+            let endpoint = port == 0 ? "127.0.0.1" : "127.0.0.1:\(port)"
+            return "无法监听 \(endpoint)：\(detail)"
         case .cancelled:
             return "Webhook 服务已停止"
         case .deallocated:

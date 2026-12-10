@@ -3,8 +3,8 @@ import MulticaCore
 
 /// Collapsible execution progress pill (SPEC.md §4.2.1).
 ///
-/// Collapsed by default into one dense status line; tapping expands a monospaced log box.
-/// `onInspect` fires when the pill is expanded so the macOS shell can open the Inspector.
+/// Collapsed by default into one dense status line; tapping expands a monospaced log box inline.
+/// `onInspect` is triggered only by the explicit "在检视器中查看" action inside the expanded panel.
 public struct LiveRunPillView: View {
     public let runId: String
     public let currentStep: String
@@ -82,9 +82,6 @@ public struct LiveRunPillView: View {
     private func toggle() {
         withAnimation(.snappy(duration: 0.28)) {
             isExpanded.toggle()
-        }
-        if isExpanded {
-            onInspect?()
         }
     }
 }

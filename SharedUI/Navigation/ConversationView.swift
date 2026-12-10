@@ -662,13 +662,18 @@ private struct MessageListView: View {
             .map(\.entry)
     }
 
-    /// Changes when a message or derived progress card is appended/mutated (streaming, log lines, milestones).
+    private var thinkingState: PendingThinkingState? {
+        chatStore.pendingThinkingState(for: thread.id)
+    }
+
+    /// Changes when a message, derived progress card, or thinking indicator is appended/mutated.
     private var scrollToken: Int {
         var hasher = Hasher()
         hasher.combine(messages.count)
         hasher.combine(messages.last)
         hasher.combine(derivedCards.count)
         hasher.combine(derivedCards.last)
+        hasher.combine(thinkingState)
         return hasher.finalize()
     }
 
@@ -726,6 +731,16 @@ private struct MessageListView: View {
                             )
                             .id(entry.id)
                         }
+                    }
+
+                    if let thinkingState {
+                        AgentThinkingIndicatorRow(
+                            thread: thread,
+                            agentStore: agentStore,
+                            thinking: thinkingState
+                        )
+                        .id("conversation-thinking-indicator")
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
 
                     Color.clear
@@ -798,6 +813,95 @@ private struct EarlierMessagesButton: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// Lightweight immediate post-send thinking indicator shown while waiting for the first
+/// streaming token or `liveRunStatus` execution pill to arrive.
+private struct AgentThinkingIndicatorRow: View {
+    let thread: ChatThread
+    let agentStore: AgentStore
+    let thinking: PendingThinkingState
+
+    @State private var isVisibleInViewport = true
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var primaryAgent: AgentContact? {
+        guard let candidate = thread.primaryAgent else { return nil }
+        return agentStore.agent(withId: candidate.id) ?? candidate
+    }
+
+    private var shouldAnimate: Bool {
+        ViewportVisibility.shouldAnimate(
+            isActive: true,
+            isVisibleInViewport: isVisibleInViewport,
+            isSceneActive: scenePhase == .active,
+            reduceMotion: reduceMotion
+        )
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            AgentAvatarView(
+                agent: primaryAgent,
+                fallbackSymbol: thread.kind == .issue ? "doc.text.magnifyingglass" : "sparkles",
+                showStatus: false,
+                size: 22,
+                tint: thread.kind == .issue ? .orange : .accentColor,
+                enableHoverCard: false
+            )
+
+            TimelineView(.periodic(from: thinking.startedAt, by: 1.0)) { context in
+                let elapsed = max(0, Int(context.date.timeIntervalSince(thinking.startedAt)))
+                HStack(spacing: 6) {
+                    ThinkingPulseDots(isAnimating: shouldAnimate)
+
+                    Text(thinking.label)
+                        .font(.callout)
+                        .fontWeight(.medium)
+                        .foregroundStyle(.secondary)
+
+                    Text("· \(RelativeTimeFormatter.elapsedString(seconds: elapsed))")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            Spacer(minLength: 8)
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("agent-thinking-indicator")
+        .trackScrollViewportVisibility(when: true, isVisible: $isVisibleInViewport)
+    }
+}
+
+private struct ThinkingPulseDots: View {
+    let isAnimating: Bool
+
+    var body: some View {
+        if isAnimating {
+            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: false)) { context in
+                let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 1.2
+                HStack(spacing: 3) {
+                    ForEach(0..<3, id: \.self) { idx in
+                        let offset = (phase - Double(idx) * 0.22 + 1.0).truncatingRemainder(dividingBy: 1.0)
+                        let opacity = offset < 0.5 ? (0.35 + 0.65 * (1.0 - offset * 2.0)) : 0.35
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 4.5, height: 4.5)
+                            .opacity(opacity)
+                    }
+                }
+            }
+        } else {
+            Image(systemName: "ellipsis")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 

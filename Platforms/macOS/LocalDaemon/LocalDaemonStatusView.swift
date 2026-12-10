@@ -317,17 +317,25 @@ struct LocalDaemonSidebarFooter: View {
     }
 
     private func webhookStatusRow(_ webhookStore: WebhookStore) -> some View {
-        HStack(spacing: 8) {
+        let errorDetail = webhookStore.serverStatus.errorMessage ?? webhookStore.lastServerError
+        let hasError = errorDetail != nil
+        let tooltipText = webhookHelpText(for: webhookStore, errorDetail: errorDetail)
+
+        return HStack(alignment: hasError ? .top : .center, spacing: 8) {
             Circle()
                 .fill(webhookTint(for: webhookStore.serverStatus))
                 .frame(width: 8, height: 8)
+                .padding(.top, hasError ? 3 : 0)
 
             Text(webhookSummaryText(for: webhookStore))
                 .font(.caption2)
                 .monospacedDigit()
-                .foregroundStyle(webhookStore.serverStatus.errorMessage != nil ? Color.red : Color.secondary)
-                .lineLimit(1)
+                .foregroundStyle(hasError ? Color.red : Color.secondary)
+                .lineLimit(hasError ? nil : 1)
                 .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .help(tooltipText)
 
             Spacer(minLength: 4)
 
@@ -367,7 +375,24 @@ struct LocalDaemonSidebarFooter: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help(webhookStore.lastServerError ?? "本机 Webhook 接收器状态与控制")
+            .help(tooltipText)
+        }
+        .help(tooltipText)
+    }
+
+    private func webhookHelpText(for webhookStore: WebhookStore, errorDetail: String?) -> String {
+        if let errorDetail, !errorDetail.isEmpty {
+            return "本机 Webhook 接收器异常（端口 \(webhookStore.receiverSettings.port)）：\n\(errorDetail)\n\n可点击右侧按钮选择「重启监听」，或在设置中更换监听端口。"
+        }
+        switch webhookStore.serverStatus {
+        case .running(let port):
+            return "本机 Webhook 接收器运行中：http://127.0.0.1:\(port)"
+        case .starting:
+            return "本机 Webhook 接收器正在启动（127.0.0.1:\(webhookStore.receiverSettings.port)）…"
+        case .stopped:
+            return "本机 Webhook 接收器已停止"
+        case .failed(let message):
+            return "本机 Webhook 接收器异常：\n\(message)"
         }
     }
 

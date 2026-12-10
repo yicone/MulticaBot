@@ -143,6 +143,8 @@ public final class WebhookStore {
     @ObservationIgnored
     private var server: LocalWebhookServer?
     @ObservationIgnored
+    private var activeServerID: UUID?
+    @ObservationIgnored
     private var serverLifecycleTask: Task<Void, Never>?
     #endif
 
@@ -284,6 +286,14 @@ public final class WebhookStore {
             stopServer()
             return
         }
+        #if os(macOS) && canImport(Network)
+        if case .running(let runningPort) = serverStatus, runningPort == receiverSettings.port, server != nil {
+            return
+        }
+        if case .starting = serverStatus, serverLifecycleTask != nil {
+            return
+        }
+        #endif
         startServer(on: receiverSettings.port)
     }
 
@@ -299,6 +309,7 @@ public final class WebhookStore {
         #if os(macOS) && canImport(Network)
         serverLifecycleTask?.cancel()
         serverLifecycleTask = nil
+        activeServerID = nil
         server?.stop()
         server = nil
         #endif
@@ -307,19 +318,96 @@ public final class WebhookStore {
     }
 
     /// Starts the local loopback server on `port` (pass `0` in tests for an OS-assigned ephemeral port)
-    /// and awaits bind readiness.
+    /// and awaits bind readiness. Waits for any previous `NWListener` to finish releasing the socket
+    /// before binding, avoiding spurious `EADDRINUSE` errors on restart.
     @discardableResult
     public func startServerAndWait(port: UInt16? = nil) async throws -> UInt16 {
         #if os(macOS) && canImport(Network)
         let targetPort = port ?? receiverSettings.port
-        stopServer()
+        return try await performStartServerAndWait(port: targetPort, cancelExistingLifecycleTask: true)
+        #else
+        _ = port
+        throw NSError(domain: "MulticaBot.Webhook", code: -1, userInfo: [
+            NSLocalizedDescriptionKey: "本机 HTTP Webhook 监听仅在 macOS 桌面端运行"
+        ])
+        #endif
+    }
+
+    #if os(macOS) && canImport(Network)
+    private func performStartServerAndWait(
+        port targetPort: UInt16,
+        cancelExistingLifecycleTask: Bool
+    ) async throws -> UInt16 {
+        if cancelExistingLifecycleTask {
+            serverLifecycleTask?.cancel()
+            serverLifecycleTask = nil
+        }
+
+        let previousServer = server
+        server = nil
+        activeServerID = nil
         serverStatus = .starting
         lastServerError = nil
 
-        let newServer = LocalWebhookServer(
+        if let previousServer {
+            await previousServer.stopAndWait(emitStopped: false)
+        }
+
+        try Task.checkCancellation()
+
+        let maxAttempts = 2
+        var lastError: Error?
+
+        for attempt in 0..<maxAttempts {
+            let serverID = UUID()
+            let newServer = makeLocalWebhookServer(id: serverID)
+            self.activeServerID = serverID
+            self.server = newServer
+            do {
+                let bound = try await newServer.start(port: targetPort)
+                guard self.activeServerID == serverID else {
+                    await newServer.stopAndWait(emitStopped: false)
+                    throw LocalWebhookServerError.cancelled
+                }
+                serverStatus = .running(port: bound)
+                lastServerError = nil
+                return bound
+            } catch {
+                await newServer.stopAndWait(emitStopped: false)
+                if self.activeServerID == serverID {
+                    self.activeServerID = nil
+                    self.server = nil
+                }
+                lastError = error
+                let shouldRetry = attempt + 1 < maxAttempts
+                    && (error as? LocalWebhookServerError)?.isAddressInUse == true
+                    && !Task.isCancelled
+                if shouldRetry {
+                    try? await Task.sleep(for: .milliseconds(120))
+                    try Task.checkCancellation()
+                    serverStatus = .starting
+                    lastServerError = nil
+                    continue
+                }
+                if !Task.isCancelled {
+                    serverStatus = .failed(error.localizedDescription)
+                    lastServerError = error.localizedDescription
+                }
+                throw error
+            }
+        }
+
+        let fallback = lastError ?? LocalWebhookServerError.cancelled
+        serverStatus = .failed(fallback.localizedDescription)
+        lastServerError = fallback.localizedDescription
+        throw fallback
+    }
+
+    private func makeLocalWebhookServer(id serverID: UUID) -> LocalWebhookServer {
+        LocalWebhookServer(
             onStatusChange: { [weak self] status in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.activeServerID == serverID else { return }
                     self.serverStatus = status
                     if case .failed(let message) = status {
                         self.lastServerError = message
@@ -338,33 +426,19 @@ public final class WebhookStore {
                 return await self.handleIncomingHTTPRequest(request)
             }
         )
-        self.server = newServer
-
-        do {
-            let bound = try await newServer.start(port: targetPort)
-            serverStatus = .running(port: bound)
-            lastServerError = nil
-            return bound
-        } catch {
-            serverStatus = .failed(error.localizedDescription)
-            lastServerError = error.localizedDescription
-            throw error
-        }
-        #else
-        _ = port
-        throw NSError(domain: "MulticaBot.Webhook", code: -1, userInfo: [
-            NSLocalizedDescriptionKey: "本机 HTTP Webhook 监听仅在 macOS 桌面端运行"
-        ])
-        #endif
     }
+    #endif
 
     private func startServer(on port: UInt16) {
         #if os(macOS) && canImport(Network)
         serverLifecycleTask?.cancel()
-        serverLifecycleTask = Task { @MainActor [weak self] in
+        serverStatus = .starting
+        lastServerError = nil
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = try? await self.startServerAndWait(port: port)
+            _ = try? await self.performStartServerAndWait(port: port, cancelExistingLifecycleTask: false)
         }
+        serverLifecycleTask = task
         #else
         _ = port
         #endif

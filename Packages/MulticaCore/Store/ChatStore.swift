@@ -24,6 +24,17 @@ public struct PendingChangeRequest: Sendable, Equatable, Hashable {
     }
 }
 
+/// Ephemeral post-send feedback shown before the first streaming token or `liveRunStatus` arrives.
+public struct PendingThinkingState: Equatable, Hashable, Sendable {
+    public let startedAt: Date
+    public let label: String
+
+    public init(startedAt: Date, label: String = "正在思考") {
+        self.startedAt = startedAt
+        self.label = label
+    }
+}
+
 @MainActor
 @Observable
 public final class ChatStore {
@@ -49,6 +60,8 @@ public final class ChatStore {
         }
     }
     public private(set) var activeStreamingThreadIds: Set<String> = []
+    /// Timestamps of threads that recently sent a prompt and are awaiting the first token or run pill.
+    public private(set) var pendingReplyStartedAtByThread: [String: Date] = [:]
     public var composerDraftByThread: [String: String] = [:]
     /// Threads currently drafting editable `Request Changes` feedback before submitting.
     public private(set) var pendingChangeRequestByThread: [String: PendingChangeRequest] = [:]
@@ -200,6 +213,7 @@ public final class ChatStore {
         self.optimisticUserMessageIdsByThread = [:]
         self.activeStreamCountByThread = [:]
         self.activeStreamingThreadIds = []
+        self.pendingReplyStartedAtByThread = [:]
     }
 
     public func setSwitchingWorkspace(_ switching: Bool, clearCachedData: Bool = false) {
@@ -214,6 +228,7 @@ public final class ChatStore {
                 selectedThreadId = nil
                 loadingMessageThreadIds = []
                 activeStreamingThreadIds = []
+                pendingReplyStartedAtByThread = [:]
                 activeStreamCountByThread = [:]
                 streamingMessageIdsByThread = [:]
                 ephemeralStreamMessageIdsByThread = [:]
@@ -414,6 +429,57 @@ public final class ChatStore {
                 return runId
             }
         }
+        return nil
+    }
+
+    /// Returns lightweight "thinking" feedback immediately after sending a prompt (or when a thread
+    /// is running with no visible progress pill or streamed tokens yet). Yields smoothly to
+    /// `liveRunStatus` or the first non-empty streaming `agentText` token.
+    public func pendingThinkingState(for threadId: String) -> PendingThinkingState? {
+        if activeRunId(for: threadId) != nil {
+            return nil
+        }
+
+        let messages = messagesByThread[threadId] ?? []
+        let lastUserPromptIndex = messages.lastIndex { item in
+            if case .userPrompt = item.content { return true }
+            return false
+        }
+        let trailingSlice: ArraySlice<ChatMessageItem>
+        if let lastUserPromptIndex {
+            trailingSlice = messages[messages.index(after: lastUserPromptIndex)...]
+        } else {
+            trailingSlice = messages[...]
+        }
+
+        // Once streaming text has emitted its first non-whitespace token (or a review/blocker card
+        // appeared after the latest prompt), that message takes over visually.
+        for item in trailingSlice {
+            switch item.content {
+            case .agentText(let markdown, true):
+                if !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return nil
+                }
+            case .reviewGate, .blockerQuestion:
+                return nil
+            default:
+                break
+            }
+        }
+
+        if let startedAt = pendingReplyStartedAtByThread[threadId] {
+            return PendingThinkingState(startedAt: startedAt, label: "正在思考")
+        }
+
+        if isThreadRunning(threadId) {
+            if let last = messages.last, case .userPrompt = last.content {
+                return PendingThinkingState(startedAt: last.createdAt, label: "正在思考")
+            }
+            if activeStreamingThreadIds.contains(threadId) {
+                return PendingThinkingState(startedAt: messages.last?.createdAt ?? Date(), label: "正在思考")
+            }
+        }
+
         return nil
     }
 
@@ -627,6 +693,7 @@ public final class ChatStore {
         let promptItem = ChatMessageItem.userPrompt(text: trimmed, attachments: attachments)
         optimisticUserMessageIdsByThread[threadId, default: []].insert(promptItem.id)
         appendMessage(promptItem, to: threadId)
+        pendingReplyStartedAtByThread[threadId] = promptItem.createdAt
         touchThreadActivity(threadId)
 
         beginStreaming(in: threadId)
@@ -634,6 +701,9 @@ public final class ChatStore {
         defer {
             if !locallyStreamedMessageIds.isEmpty {
                 finalizeStreamingMessages(in: threadId, matchingMessageIds: locallyStreamedMessageIds)
+            }
+            if mode == .mock && activeRunId(for: threadId) == nil {
+                pendingReplyStartedAtByThread.removeValue(forKey: threadId)
             }
             endStreaming(in: threadId)
         }
@@ -653,6 +723,7 @@ public final class ChatStore {
                 applyStreamUpdate(update, in: threadId)
             }
         } catch {
+            pendingReplyStartedAtByThread.removeValue(forKey: threadId)
             recordErrorIfNeeded(error)
         }
     }
@@ -676,6 +747,9 @@ public final class ChatStore {
         let promptItem = ChatMessageItem.userPrompt(text: trimmed, attachments: attachments)
         optimisticUserMessageIdsByThread[threadId, default: []].insert(promptItem.id)
         appendMessage(promptItem, to: threadId)
+        if activeRunId(for: threadId) == nil {
+            pendingReplyStartedAtByThread[threadId] = promptItem.createdAt
+        }
         touchThreadActivity(threadId)
 
         let targetRunId = runId ?? activeRunId(for: threadId)
@@ -685,6 +759,9 @@ public final class ChatStore {
         defer {
             if !locallyStreamedMessageIds.isEmpty {
                 finalizeStreamingMessages(in: threadId, matchingMessageIds: locallyStreamedMessageIds)
+            }
+            if mode == .mock && activeRunId(for: threadId) == nil {
+                pendingReplyStartedAtByThread.removeValue(forKey: threadId)
             }
             endStreaming(in: threadId)
         }
@@ -709,6 +786,7 @@ public final class ChatStore {
                 applyStreamUpdate(update, in: threadId)
             }
         } catch {
+            pendingReplyStartedAtByThread.removeValue(forKey: threadId)
             recordErrorIfNeeded(error)
         }
     }
@@ -1269,6 +1347,9 @@ public final class ChatStore {
                 messagesByThread[threadId] = list
             }
             trackEphemeralStreamMessageId(messageId, in: threadId)
+            if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isStreaming {
+                pendingReplyStartedAtByThread.removeValue(forKey: threadId)
+            }
             updateSSEStreamingFlag(threadId: threadId, messageId: messageId, isStreaming: isStreaming)
             touchThreadActivity(threadId, throttleInterval: isPureStreamingContinuation ? 1.5 : 0)
             if !isStreaming && isDirectChatThread(threadId) {
@@ -1577,6 +1658,16 @@ public final class ChatStore {
                 list.append(message)
             }
             messagesByThread[threadId] = list
+            switch message.content {
+            case .agentText(let markdown, _):
+                if !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    pendingReplyStartedAtByThread.removeValue(forKey: threadId)
+                }
+            case .liveRunStatus, .reviewGate, .blockerQuestion:
+                pendingReplyStartedAtByThread.removeValue(forKey: threadId)
+            case .userPrompt, .wakeupDivider:
+                break
+            }
             touchThreadActivity(threadId)
 
         case .appendAgentTextDelta(let messageId, let delta, let isStreaming):
@@ -1597,6 +1688,9 @@ public final class ChatStore {
                 )
             }
             messagesByThread[threadId] = list
+            if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isStreaming {
+                pendingReplyStartedAtByThread.removeValue(forKey: threadId)
+            }
             touchThreadActivity(threadId)
 
         case .updateRunStatus(
@@ -1607,6 +1701,7 @@ public final class ChatStore {
             let appendLog,
             let isCompleted
         ):
+            pendingReplyStartedAtByThread.removeValue(forKey: threadId)
             applyRunStatusUpdate(
                 threadId: threadId,
                 messageId: messageId,
@@ -1787,6 +1882,15 @@ public final class ChatStore {
         if !hasActiveRun {
             supersededStreamMessageIdsByThread.removeValue(forKey: threadId)
         }
+        if let last = sanitized.last {
+            if case .userPrompt = last.content {
+                // Keep pending thinking indicator if the server hasn't produced a reply yet.
+            } else {
+                pendingReplyStartedAtByThread.removeValue(forKey: threadId)
+            }
+        } else {
+            pendingReplyStartedAtByThread.removeValue(forKey: threadId)
+        }
         syncActiveStreamingThreads(for: threadId)
         if isDirectChatThread(threadId) {
             scanAndBindReferencedIssues(in: threadId)
@@ -1802,6 +1906,7 @@ public final class ChatStore {
         completingRunId: String? = nil,
         matchingMessageIds: Set<UUID>? = nil
     ) {
+        pendingReplyStartedAtByThread.removeValue(forKey: threadId)
         if var list = messagesByThread[threadId] {
             var changed = false
             for idx in list.indices {

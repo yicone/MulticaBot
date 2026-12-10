@@ -578,4 +578,55 @@ final class WebhookTests: XCTestCase {
         XCTAssertTrue(latestRecord.isRejected)
         XCTAssertEqual(latestRecord.outcomeLabel, "已拒绝")
     }
+
+    #if os(macOS)
+    @MainActor
+    func testWebhookServerRestartOnSameExplicitPortSucceedsAndPreservesFullConflictError() async throws {
+        let store = WebhookStore(persistence: InMemoryWebhookConfigStore(), allowsLocalServer: true)
+        defer { store.stopServer() }
+
+        // Obtain a free loopback port, then explicitly rebind & restart on that exact same port multiple times.
+        let initialPort = try await store.startServerAndWait(port: 0)
+        XCTAssertEqual(store.serverStatus, .running(port: initialPort))
+        XCTAssertNil(store.lastServerError)
+
+        store.setReceiverPort(initialPort)
+        store.setReceiverEnabled(true)
+
+        for _ in 0..<3 {
+            let rebound = try await store.startServerAndWait(port: initialPort)
+            XCTAssertEqual(rebound, initialPort)
+            XCTAssertEqual(store.serverStatus, .running(port: initialPort))
+            XCTAssertNil(store.lastServerError)
+        }
+
+        // Trigger fire-and-forget restartServer() (the exact UI action) and wait for clean recovery.
+        store.restartServer()
+        var recovered = false
+        for _ in 0..<50 {
+            if store.serverStatus == .running(port: initialPort) {
+                recovered = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertTrue(recovered, "restartServer() must cleanly release and rebind the same port, got \(store.serverStatus)")
+        XCTAssertNil(store.lastServerError)
+
+        // Now start a second independent store on the occupied port -> must fail with full untruncated conflict detail.
+        let competingStore = WebhookStore(persistence: InMemoryWebhookConfigStore(), allowsLocalServer: true)
+        defer { competingStore.stopServer() }
+
+        do {
+            _ = try await competingStore.startServerAndWait(port: initialPort)
+            XCTFail("Expected bind failure when port \(initialPort) is already occupied")
+        } catch let error as LocalWebhookServerError {
+            XCTAssertTrue(error.isAddressInUse)
+            let fullError = try XCTUnwrap(competingStore.lastServerError)
+            XCTAssertTrue(fullError.contains("127.0.0.1:\(initialPort)"), "Error should include host:port, got: \(fullError)")
+            XCTAssertTrue(fullError.contains("端口已被占用"), "Error should explain port conflict, got: \(fullError)")
+            XCTAssertEqual(competingStore.serverStatus, .failed(fullError))
+        }
+    }
+    #endif
 }

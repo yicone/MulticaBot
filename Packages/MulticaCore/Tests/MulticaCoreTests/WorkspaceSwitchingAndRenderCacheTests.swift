@@ -433,4 +433,116 @@ final class WorkspaceSwitchingAndRenderCacheTests: XCTestCase {
         XCTAssertEqual(appendedDraft, "开启 Speed Insights ✨\n验收线上页面")
         XCTAssertEqual(ComposerCaretPolicy.endCaretUTF16Location(for: appendedDraft), appendedDraft.utf16.count)
     }
+
+    // MARK: - Post-Send Immediate Thinking Feedback
+
+    func testPendingThinkingStateAppearsImmediatelyAfterSendAndYieldsSmoothlyToLiveRunAndStreamingText() async {
+        let thread = ChatThread(
+            id: "chat:sess-thinking",
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [
+                AgentContact(
+                    id: "agent-mika",
+                    name: "Mika",
+                    role: "Lead",
+                    model: "claude-sonnet",
+                    runtimeId: "rt-1",
+                    status: .idle,
+                    avatarSymbol: "sparkles"
+                )
+            ]
+        )
+        let stubService = LiveDeferredReplyStubService(threads: [thread])
+        let store = ChatStore(
+            service: stubService,
+            mode: .live,
+            initialThreads: [thread],
+            initialMessagesByThread: [thread.id: []]
+        )
+
+        XCTAssertNil(store.pendingThinkingState(for: thread.id))
+
+        // 1. Send prompt in live mode (REST POST finishes before WebSocket streams anything)
+        await store.sendPrompt("请核验 Speed Insights 并收口", in: thread.id)
+        let thinkingAfterSend = store.pendingThinkingState(for: thread.id)
+        XCTAssertNotNil(thinkingAfterSend, "Thinking feedback must appear immediately after send before first token")
+        XCTAssertEqual(thinkingAfterSend?.label, "正在思考")
+
+        // 2. Active liveRunStatus arrives via WebSocket -> thinking row smoothly hands off to LiveRunPillView
+        let runMsg = ChatMessageItem.liveRunStatus(
+            runId: "run-live-1",
+            currentStep: "完成工具: run_command",
+            elapsedSeconds: 2,
+            logs: ["[exec] verifying"],
+            isCompleted: false
+        )
+        store.applySSEEvent(.messageUpserted(threadId: thread.id, message: runMsg))
+        XCTAssertNil(store.pendingThinkingState(for: thread.id))
+
+        // Complete the run and send a second prompt
+        let completedRun = ChatMessageItem.liveRunStatus(
+            id: runMsg.id,
+            runId: "run-live-1",
+            currentStep: "完成工具: run_command",
+            elapsedSeconds: 5,
+            logs: ["[exec] done"],
+            isCompleted: true
+        )
+        store.applySSEEvent(.messageUpserted(threadId: thread.id, message: completedRun))
+        store.applySSEEvent(.chatTurnFinished(threadId: thread.id, taskId: "run-live-1"))
+
+        await store.sendPrompt("继续处理下一个 PR", in: thread.id)
+        XCTAssertNotNil(store.pendingThinkingState(for: thread.id))
+
+        // 3. First non-empty streaming agentTextDelta arrives -> thinking row yields to streaming bubble
+        let streamMsgId = UUID()
+        store.applySSEEvent(
+            .agentTextDelta(
+                threadId: thread.id,
+                messageId: streamMsgId,
+                senderAgentId: "agent-mika",
+                senderName: "Mika",
+                delta: "好的，正在查看",
+                isStreaming: true
+            )
+        )
+        XCTAssertNil(store.pendingThinkingState(for: thread.id))
+
+        // 4. Send a third prompt and finish turn with chat:done -> thinking row clears cleanly
+        store.applySSEEvent(.chatTurnFinished(threadId: thread.id, taskId: nil))
+        await store.sendPrompt("确认结束", in: thread.id)
+        XCTAssertNotNil(store.pendingThinkingState(for: thread.id))
+        store.applySSEEvent(.chatTurnFinished(threadId: thread.id, taskId: nil))
+        XCTAssertNil(store.pendingThinkingState(for: thread.id))
+    }
+}
+
+private final class LiveDeferredReplyStubService: MulticaServiceProtocol, @unchecked Sendable {
+    let threads: [ChatThread]
+
+    init(threads: [ChatThread]) {
+        self.threads = threads
+    }
+
+    func fetchThreads() async throws -> [ChatThread] { threads }
+    func fetchMessages(for threadId: String) async throws -> [ChatMessageItem] { [] }
+    func fetchAgents() async throws -> [AgentContact] { threads.flatMap(\.participants) }
+    func fetchRuntimes() async throws -> [RuntimeNode] { [] }
+    func sendMessage(text: String, attachments: [URL], in threadId: String) async throws -> AsyncStream<ChatStreamUpdate> {
+        // Mirrors MulticaAPIClient.sendMessage: REST POST succeeds and closes stream; reply arrives later via WS.
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
+    func steerAgent(text: String, attachments: [URL], in threadId: String, runId: String?) async throws -> AsyncStream<ChatStreamUpdate> {
+        AsyncStream { continuation in
+            continuation.finish()
+        }
+    }
+    func submitReviewDecision(_ decision: ReviewDecision, for issueId: String, in threadId: String, comment: String?) async throws {}
+    func confirmReviewPassed(for issueId: String, in threadId: String, comment: String?) async throws {}
+    func answerBlocker(option: String, for issueId: String, in threadId: String) async throws {}
+    func replyAndResumeBlocker(reply: String, for issueId: String, in threadId: String) async throws {}
 }

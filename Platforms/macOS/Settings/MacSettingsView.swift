@@ -78,7 +78,9 @@ struct MacSettingsView: View {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
+                        .help(error)
                 }
 
                 LabeledContent("监听地址") {
