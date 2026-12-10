@@ -38,6 +38,18 @@ public struct PendingThinkingState: Equatable, Hashable, Sendable {
 @MainActor
 @Observable
 public final class ChatStore {
+    /// Upper bound on retained log lines per `.liveRunStatus` pill to prevent unbounded growth
+    /// during long-running builds/tests on memory-constrained iOS devices.
+    public nonisolated static let maxRunLogLines = 250
+    /// Upper bound on characters per single run log line.
+    public nonisolated static let maxRunLogLineLength = 1_000
+    /// Upper bound on in-memory messages retained per thread.
+    public nonisolated static let maxInMemoryMessagesPerThread = 250
+    /// Number of trailing messages kept for inactive threads during background / memory trimming.
+    public nonisolated static let maxInactiveThreadMessages = 40
+    /// Aggressive trim cap for inactive threads on `didReceiveMemoryWarning`.
+    public nonisolated static let maxInactiveThreadMessagesAggressive = 12
+
     internal struct LeadDispatchSnapshot: Sendable {
         let revision: UInt64
         let items: [LeadDispatchItem]
@@ -1636,14 +1648,16 @@ public final class ChatStore {
 
     private func applyStreamUpdate(_ update: ChatStreamUpdate, in threadId: String) {
         switch update {
-        case .upsertMessage(let message):
+        case .upsertMessage(let rawMessage):
+            let message = Self.sanitizedMessageForStorage(rawMessage)
             var list = messagesByThread[threadId] ?? []
             if let index = list.firstIndex(where: { $0.id == message.id }) {
                 if case .liveRunStatus(let existingRunId, let existingStep, let existingElapsed, var existingLogs, true) = list[index].content,
                    case .liveRunStatus(_, _, let incomingElapsed, let incomingLogs, false) = message.content {
                     for line in incomingLogs where !existingLogs.contains(line) {
-                        existingLogs.append(line)
+                        existingLogs.append(Self.boundedLogLine(line))
                     }
+                    Self.trimRunLogsInPlace(&existingLogs)
                     list[index].content = .liveRunStatus(
                         runId: existingRunId,
                         currentStep: existingStep,
@@ -1657,6 +1671,7 @@ public final class ChatStore {
             } else {
                 list.append(message)
             }
+            Self.trimThreadMessagesInPlace(&list, limit: Self.maxInMemoryMessagesPerThread)
             messagesByThread[threadId] = list
             switch message.content {
             case .agentText(let markdown, _):
@@ -1745,7 +1760,8 @@ public final class ChatStore {
                let existingIsCompleted
            ) = list[index].content {
             if let logLine, !logLine.isEmpty {
-                existingLogs.append(logLine)
+                existingLogs.append(Self.boundedLogLine(logLine))
+                Self.trimRunLogsInPlace(&existingLogs)
             }
             // Monotonic completion guard: once a run pill settles to completed, late or
             // out-of-order in-progress updates (such as a late steer ack) keep the pill
@@ -1769,7 +1785,7 @@ public final class ChatStore {
                 list[index].senderName = resolved
             }
         } else {
-            let logs = logLine.flatMap { $0.isEmpty ? nil : [$0] } ?? []
+            let logs = logLine.flatMap { $0.isEmpty ? nil : [Self.boundedLogLine($0)] } ?? []
             list.append(
                 ChatMessageItem.liveRunStatus(
                     id: messageId,
@@ -1855,7 +1871,7 @@ public final class ChatStore {
         var hasActiveRun = false
 
         for item in rawMessages {
-            var copy = item
+            var copy = Self.sanitizedMessageForStorage(item)
             if case .agentText(let markdown, true) = copy.content {
                 copy.content = .agentText(markdown: markdown, isStreaming: false)
             } else if case .liveRunStatus(_, _, _, _, false) = copy.content {
@@ -1874,6 +1890,7 @@ public final class ChatStore {
             }
         }
 
+        Self.trimThreadMessagesInPlace(&sanitized, limit: Self.maxInMemoryMessagesPerThread)
         messagesByThread[threadId] = sanitized
         syncLatestThreadQuickActions(for: threadId)
         streamingMessageIdsByThread.removeValue(forKey: threadId)
@@ -2003,8 +2020,128 @@ public final class ChatStore {
 
     private func appendMessage(_ message: ChatMessageItem, to threadId: String) {
         var list = messagesByThread[threadId] ?? []
-        list.append(message)
+        list.append(Self.sanitizedMessageForStorage(message))
+        Self.trimThreadMessagesInPlace(&list, limit: Self.maxInMemoryMessagesPerThread)
         messagesByThread[threadId] = list
+    }
+
+    // MARK: - Memory Convergence & Trimming
+
+    /// Reclaims cached diffs, render caches, inactive thread message tails, and orphaned
+    /// per-message metadata under iOS background transitions or system memory warnings.
+    public func trimMemory(
+        keepingActiveThreadId activeThreadId: String? = nil,
+        aggressive: Bool = false
+    ) {
+        let keptThreadId = activeThreadId ?? selectedThreadId
+        let inactiveLimit = aggressive
+            ? Self.maxInactiveThreadMessagesAggressive
+            : Self.maxInactiveThreadMessages
+
+        // Review diffs are fetched on demand via `loadDiff`; drop all cached parsed diff ASTs.
+        diffStateByIssue.removeAll(keepingCapacity: false)
+        MessageRenderCache.shared.clearAll()
+
+        var updatedMessages = messagesByThread
+        var didTrimAnyThread = false
+        for (threadId, var list) in messagesByThread {
+            let limit: Int
+            if threadId == keptThreadId {
+                limit = Self.maxInMemoryMessagesPerThread
+            } else if activeRunId(for: threadId) != nil || hasPendingReview(in: threadId) {
+                limit = max(inactiveLimit, 60)
+            } else {
+                limit = inactiveLimit
+            }
+            if list.count > limit {
+                Self.trimThreadMessagesInPlace(&list, limit: limit)
+                updatedMessages[threadId] = list
+                didTrimAnyThread = true
+            }
+        }
+        if didTrimAnyThread {
+            messagesByThread = updatedMessages
+        }
+
+        pruneOrphanedMessageMetadata()
+    }
+
+    private func pruneOrphanedMessageMetadata() {
+        var liveMessageIds = Set<UUID>()
+        for list in messagesByThread.values {
+            for item in list {
+                liveMessageIds.insert(item.id)
+            }
+        }
+        let liveThreadIds = Set(threads.map(\.id)).union(messagesByThread.keys)
+
+        quickActionsByMessageId = quickActionsByMessageId.filter { liveMessageIds.contains($0.key) }
+        selectedOptionChoiceByMessageId = selectedOptionChoiceByMessageId.filter { liveMessageIds.contains($0.key) }
+        ephemeralStreamMessageIdsByThread = ephemeralStreamMessageIdsByThread.compactMapValues { ids in
+            let filtered = ids.filter { liveMessageIds.contains($0) }
+            return filtered.isEmpty ? nil : filtered
+        }
+        supersededStreamMessageIdsByThread = supersededStreamMessageIdsByThread.filter { liveThreadIds.contains($0.key) }
+        optimisticUserMessageIdsByThread = optimisticUserMessageIdsByThread.compactMapValues { ids in
+            let filtered = ids.filter { liveMessageIds.contains($0) }
+            return filtered.isEmpty ? nil : filtered
+        }
+        pendingReplyStartedAtByThread = pendingReplyStartedAtByThread.filter { liveThreadIds.contains($0.key) }
+    }
+
+    nonisolated static func boundedLogLine(_ line: String) -> String {
+        guard line.count > maxRunLogLineLength else { return line }
+        return String(line.prefix(maxRunLogLineLength)) + "…"
+    }
+
+    nonisolated static func trimRunLogsInPlace(_ logs: inout [String]) {
+        if logs.count > maxRunLogLines {
+            logs.removeFirst(logs.count - maxRunLogLines)
+        }
+    }
+
+    nonisolated static func sanitizedMessageForStorage(_ message: ChatMessageItem) -> ChatMessageItem {
+        guard case .liveRunStatus(let runId, let step, let elapsed, let logs, let isCompleted) = message.content else {
+            return message
+        }
+        let needsTrim = logs.count > maxRunLogLines || logs.contains(where: { $0.count > maxRunLogLineLength })
+        guard needsTrim else { return message }
+        var bounded = logs.suffix(maxRunLogLines).map(boundedLogLine)
+        trimRunLogsInPlace(&bounded)
+        var copy = message
+        copy.content = .liveRunStatus(
+            runId: runId,
+            currentStep: step,
+            elapsedSeconds: elapsed,
+            logs: bounded,
+            isCompleted: isCompleted
+        )
+        return copy
+    }
+
+    nonisolated static func trimThreadMessagesInPlace(_ list: inout [ChatMessageItem], limit: Int) {
+        guard limit > 0, list.count > limit else { return }
+        let dropCount = list.count - limit
+        let dropped = list[..<dropCount]
+        var kept = Array(list[dropCount...])
+
+        // Preserve any active run pill or unresolved review/blocker card that fell before the window.
+        let preserved = dropped.filter { item in
+            switch item.content {
+            case .liveRunStatus(_, _, _, _, false):
+                return true
+            case .reviewGate(_, _, _, _, _, _, .pending):
+                return true
+            case .blockerQuestion(_, _, _, nil):
+                return true
+            default:
+                return false
+            }
+        }
+        if !preserved.isEmpty {
+            kept.insert(contentsOf: preserved, at: 0)
+        }
+        list = kept
     }
 
     private func touchThreadActivity(_ threadId: String, throttleInterval: TimeInterval = 0) {

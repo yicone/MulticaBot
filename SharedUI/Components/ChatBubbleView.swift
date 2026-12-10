@@ -279,7 +279,7 @@ private struct ProseText: View, Equatable {
     }
 
     private func attributed(caretVisible: Bool) -> AttributedString {
-        var result = InlineMarkdown.attributed(source)
+        var result = InlineMarkdown.attributedUncached(source)
         var caret = AttributedString(" ▍")
         caret.foregroundColor = Color.accentColor.opacity(caretVisible ? 1 : 0)
         result.append(caret)

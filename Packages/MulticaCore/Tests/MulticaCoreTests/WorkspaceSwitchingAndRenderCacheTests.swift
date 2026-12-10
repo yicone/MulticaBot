@@ -517,6 +517,119 @@ final class WorkspaceSwitchingAndRenderCacheTests: XCTestCase {
         store.applySSEEvent(.chatTurnFinished(threadId: thread.id, taskId: nil))
         XCTAssertNil(store.pendingThinkingState(for: thread.id))
     }
+
+    // MARK: - Memory Convergence (Log Capping, Inactive Thread Trimming, Metadata Pruning)
+
+    func testChatStoreCapsRunLogsAndTrimMemoryEvictsDiffsAndInactiveThreads() async {
+        let activeThread = ChatThread(
+            id: "chat:active",
+            title: "Active",
+            isGroup: false,
+            kind: .directChat,
+            participants: []
+        )
+        let inactiveThread = ChatThread(
+            id: "chat:inactive",
+            title: "Inactive",
+            isGroup: false,
+            kind: .directChat,
+            participants: []
+        )
+
+        let inactiveMessages = (0..<80).map { idx in
+            ChatMessageItem.agentText(
+                senderAgentId: "agent-1",
+                senderName: "Mika",
+                markdown: "Message #\(idx)",
+                isStreaming: false,
+                quickActions: [ChatQuickAction(label: "Act \(idx)", prompt: "Prompt \(idx)")]
+            )
+        }
+        let activeMessages = (0..<50).map { idx in
+            ChatMessageItem.agentText(
+                senderAgentId: "agent-1",
+                senderName: "Mika",
+                markdown: "Active #\(idx)",
+                isStreaming: false
+            )
+        }
+
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [activeThread, inactiveThread],
+            initialMessagesByThread: [
+                activeThread.id: activeMessages,
+                inactiveThread.id: inactiveMessages,
+            ]
+        )
+        store.selectThread(activeThread.id)
+
+        // 1. Streaming 300+ run log lines + an overlong line must stay bounded to maxRunLogLines / maxRunLogLineLength.
+        let runMsgId = UUID()
+        let overlongLine = String(repeating: "x", count: ChatStore.maxRunLogLineLength + 250)
+        for i in 0..<(ChatStore.maxRunLogLines + 60) {
+            let line = i == 0 ? overlongLine : "log-line-\(i)"
+            store.applySSEEvent(
+                .runStatusUpdated(
+                    threadId: activeThread.id,
+                    messageId: runMsgId,
+                    senderAgentId: "agent-1",
+                    senderName: "Mika",
+                    runId: "run-mem-1",
+                    currentStep: "running",
+                    elapsedSeconds: i,
+                    logLine: line,
+                    isCompleted: false
+                )
+            )
+        }
+        let runItem = store.messages(for: activeThread.id).last(where: { $0.id == runMsgId })
+        if case .liveRunStatus(_, _, _, let logs, _) = runItem?.content {
+            XCTAssertEqual(logs.count, ChatStore.maxRunLogLines)
+            XCTAssertEqual(logs.last, "log-line-\(ChatStore.maxRunLogLines + 59)")
+        } else {
+            XCTFail("Expected bounded liveRunStatus message")
+        }
+        XCTAssertLessThanOrEqual(
+            ChatStore.boundedLogLine(overlongLine).count,
+            ChatStore.maxRunLogLineLength + 1
+        )
+
+        // 2. Populate diff cache and orphaned quickActions metadata, then run aggressive trimMemory.
+        await store.loadDiff(forIssueId: "ISS-42", in: activeThread.id)
+        XCTAssertNotNil(store.diffStateByIssue["ISS-42"])
+
+        let orphanedMessageId = inactiveMessages[0].id
+        store.applySSEEvent(
+            .quickActionsUpdated(
+                threadId: inactiveThread.id,
+                messageId: orphanedMessageId,
+                taskId: nil,
+                actions: [ChatQuickAction(label: "Old", prompt: "Old")],
+                failed: false
+            )
+        )
+        XCTAssertNotNil(store.quickActionsByMessageId[orphanedMessageId])
+
+        store.trimMemory(keepingActiveThreadId: activeThread.id, aggressive: true)
+
+        XCTAssertTrue(store.diffStateByIssue.isEmpty, "Cached review diffs should be evicted under memory pressure")
+        XCTAssertEqual(
+            store.messages(for: inactiveThread.id).count,
+            ChatStore.maxInactiveThreadMessagesAggressive,
+            "Inactive thread history should be trimmed to aggressive cap"
+        )
+        XCTAssertEqual(
+            store.messages(for: activeThread.id).count,
+            51,
+            "Active thread messages should remain intact"
+        )
+        XCTAssertNil(
+            store.quickActionsByMessageId[orphanedMessageId],
+            "Orphaned quickActions metadata for trimmed messages should be pruned"
+        )
+    }
 }
 
 private final class LiveDeferredReplyStubService: MulticaServiceProtocol, @unchecked Sendable {

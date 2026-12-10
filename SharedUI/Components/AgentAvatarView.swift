@@ -16,8 +16,13 @@ final class AgentAvatarImageCache {
 
     private let cache: NSCache<NSString, PlatformAvatarImage> = {
         let store = NSCache<NSString, PlatformAvatarImage>()
+        #if os(iOS)
+        store.countLimit = 100
+        store.totalCostLimit = 12 * 1024 * 1024
+        #else
         store.countLimit = 200
         store.totalCostLimit = 32 * 1024 * 1024
+        #endif
         return store
     }()
 
@@ -26,6 +31,10 @@ final class AgentAvatarImageCache {
 
     init(session: URLSession = .shared) {
         self.session = session
+    }
+
+    func clearAll() {
+        cache.removeAllObjects()
     }
 
     func cachedImage(for key: String) -> PlatformAvatarImage? {
@@ -50,7 +59,7 @@ final class AgentAvatarImageCache {
             let image = await task.value
             inFlight.removeValue(forKey: rawURL)
             if let image {
-                cache.setObject(image, forKey: rawURL as NSString)
+                cache.setObject(image, forKey: rawURL as NSString, cost: Self.estimatedByteCost(of: image))
             }
             return image
         }
@@ -81,9 +90,21 @@ final class AgentAvatarImageCache {
         let image = await task.value
         inFlight.removeValue(forKey: rawURL)
         if let image {
-            cache.setObject(image, forKey: rawURL as NSString)
+            cache.setObject(image, forKey: rawURL as NSString, cost: Self.estimatedByteCost(of: image))
         }
         return image
+    }
+
+    private nonisolated static func estimatedByteCost(of image: PlatformAvatarImage) -> Int {
+        #if os(iOS)
+        let width = Int(image.size.width * image.scale)
+        let height = Int(image.size.height * image.scale)
+        return max(1, width * height * 4)
+        #else
+        let width = Int(image.size.width)
+        let height = Int(image.size.height)
+        return max(1, width * height * 4)
+        #endif
     }
 
     private nonisolated static func decodeDataURIImageOffMain(_ raw: String) -> PlatformAvatarImage? {
@@ -100,6 +121,20 @@ final class AgentAvatarImageCache {
     private nonisolated static func decodeImageOffMain(from data: Data) -> PlatformAvatarImage? {
         #if os(iOS)
         guard let image = UIImage(data: data) else { return nil }
+        // Avatars render at <= 44pt; cap decoded bitmap to 160x160px to avoid multi-MB textures.
+        let maxDimension: CGFloat = 160
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        if pixelWidth > maxDimension || pixelHeight > maxDimension {
+            let ratio = min(maxDimension / max(pixelWidth, 1), maxDimension / max(pixelHeight, 1))
+            let targetSize = CGSize(
+                width: max(1, floor(pixelWidth * ratio)),
+                height: max(1, floor(pixelHeight * ratio))
+            )
+            if let thumbnail = image.preparingThumbnail(of: targetSize) {
+                return thumbnail
+            }
+        }
         return image.preparingForDisplay() ?? image
         #else
         return NSImage(data: data)

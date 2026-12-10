@@ -60,6 +60,8 @@ public final class MulticaSyncCoordinator {
     private var streamTask: Task<Void, Never>?
     @ObservationIgnored
     private var catchUpTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var shouldResumeStreamOnForeground = false
 
     public init(
         mode: MulticaDataSourceMode = .mock,
@@ -419,6 +421,35 @@ public final class MulticaSyncCoordinator {
         catchUpTask = nil
         connectionState = .disconnected
         chatStore.setConnectionState(.disconnected)
+    }
+
+    /// Reclaims in-memory caches and inactive thread histories under system memory pressure.
+    public func handleMemoryPressure(aggressive: Bool = true) {
+        chatStore.trimMemory(
+            keepingActiveThreadId: chatStore.selectedThreadId,
+            aggressive: aggressive
+        )
+        URLCache.shared.removeAllCachedResponses()
+    }
+
+    /// Pauses background WebSocket churn and trims inactive caches when iOS backgrounds the app.
+    public func handleDidEnterBackground() {
+        if mode == .live && (streamTask != nil || connectionState != .disconnected) {
+            shouldResumeStreamOnForeground = true
+            stopEventStream()
+        }
+        handleMemoryPressure(aggressive: false)
+    }
+
+    /// Resumes the live WebSocket stream when returning to the foreground.
+    public func handleDidBecomeActive() async {
+        guard mode == .live else { return }
+        let needsReconnect = shouldResumeStreamOnForeground
+            || (streamTask == nil && connectionState == .disconnected)
+        shouldResumeStreamOnForeground = false
+        if needsReconnect {
+            await startEventStream()
+        }
     }
 
     /// Applies a single realtime event across all managed stores.

@@ -1,5 +1,8 @@
 import SwiftUI
 import MulticaCore
+#if os(iOS)
+import UIKit
+#endif
 
 /// Responsive navigation shell (SPEC.md §4.1).
 ///
@@ -22,6 +25,7 @@ public struct MainRootView: View {
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
     #endif
 
     /// - Parameters:
@@ -87,7 +91,34 @@ public struct MainRootView: View {
                     ShellDeepLinkCenter.shared.open(link)
                 }
             }
+            #if os(iOS)
+            .onChange(of: scenePhase) { _, newPhase in
+                switch newPhase {
+                case .background:
+                    purgeSharedUICaches()
+                    coordinator?.handleDidEnterBackground()
+                case .active:
+                    Task {
+                        await coordinator?.handleDidBecomeActive()
+                    }
+                default:
+                    break
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                purgeSharedUICaches()
+                coordinator?.handleMemoryPressure(aggressive: true)
+            }
+            #endif
     }
+
+    #if os(iOS)
+    private func purgeSharedUICaches() {
+        MessageRenderCache.shared.clearAll()
+        InlineMarkdown.clearAll()
+        AgentAvatarImageCache.shared.clearAll()
+    }
+    #endif
 
     private func resetNavigationForWorkspaceSwitch() {
         if !router.chatPath.isEmpty {

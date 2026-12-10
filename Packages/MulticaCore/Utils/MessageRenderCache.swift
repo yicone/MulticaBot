@@ -42,31 +42,36 @@ public final class MessageRenderCache: @unchecked Sendable {
 
     private let segmentCache: NSCache<NSString, SegmentBox> = {
         let cache = NSCache<NSString, SegmentBox>()
-        cache.countLimit = 400
+        cache.countLimit = 300
+        cache.totalCostLimit = 4 * 1024 * 1024
         return cache
     }()
 
     private let previewCache: NSCache<NSString, PreviewBox> = {
         let cache = NSCache<NSString, PreviewBox>()
-        cache.countLimit = 500
+        cache.countLimit = 400
+        cache.totalCostLimit = 2 * 1024 * 1024
         return cache
     }()
 
     private let webhookCache: NSCache<NSString, WebhookBox> = {
         let cache = NSCache<NSString, WebhookBox>()
-        cache.countLimit = 400
+        cache.countLimit = 300
+        cache.totalCostLimit = 1 * 1024 * 1024
         return cache
     }()
 
     private let classificationCache: NSCache<NSString, ClassificationBox> = {
         let cache = NSCache<NSString, ClassificationBox>()
-        cache.countLimit = 800
+        cache.countLimit = 600
+        cache.totalCostLimit = 1 * 1024 * 1024
         return cache
     }()
 
     private let optionPromptCache: NSCache<NSString, OptionPromptBox> = {
         let cache = NSCache<NSString, OptionPromptBox>()
-        cache.countLimit = 600
+        cache.countLimit = 400
+        cache.totalCostLimit = 1 * 1024 * 1024
         return cache
     }()
 
@@ -95,7 +100,7 @@ public final class MessageRenderCache: @unchecked Sendable {
             return cached.segments
         }
         let parsed = Self.parseMarkdownSegments(markdown)
-        segmentCache.setObject(SegmentBox(parsed), forKey: key)
+        segmentCache.setObject(SegmentBox(parsed), forKey: key, cost: max(1, markdown.utf8.count * 2))
         return parsed
     }
 
@@ -136,7 +141,7 @@ public final class MessageRenderCache: @unchecked Sendable {
             return cached.text
         }
         let plain = Self.stripInlineMarkdownToSingleLine(markdown)
-        previewCache.setObject(PreviewBox(plain), forKey: key)
+        previewCache.setObject(PreviewBox(plain), forKey: key, cost: max(1, markdown.utf8.count + plain.utf8.count))
         return plain
     }
 
@@ -198,7 +203,7 @@ public final class MessageRenderCache: @unchecked Sendable {
             return cached.envelope
         }
         let parsed = WebhookEnvelope.parse(from: rawText)
-        webhookCache.setObject(WebhookBox(parsed), forKey: key)
+        webhookCache.setObject(WebhookBox(parsed), forKey: key, cost: max(1, rawText.utf8.count))
         return parsed
     }
 
@@ -217,7 +222,7 @@ public final class MessageRenderCache: @unchecked Sendable {
             return cached.classification
         }
         let computed = MessageSignalClassifier.classify(item, in: thread)
-        classificationCache.setObject(ClassificationBox(computed), forKey: key)
+        classificationCache.setObject(ClassificationBox(computed), forKey: key, cost: 128)
         return computed
     }
 
@@ -232,7 +237,7 @@ public final class MessageRenderCache: @unchecked Sendable {
             return cached.prompt
         }
         let computed = AgentOptionPromptExtractor.extract(from: item)
-        optionPromptCache.setObject(OptionPromptBox(computed), forKey: key)
+        optionPromptCache.setObject(OptionPromptBox(computed), forKey: key, cost: 256)
         return computed
     }
 

@@ -119,15 +119,35 @@ enum InlineMarkdown {
 
     private static let inlineCache: NSCache<NSString, AttributedBox> = {
         let cache = NSCache<NSString, AttributedBox>()
-        cache.countLimit = 600
+        cache.countLimit = 400
+        cache.totalCostLimit = 4 * 1024 * 1024
         return cache
     }()
 
     private static let userBubbleCache: NSCache<NSString, AttributedBox> = {
         let cache = NSCache<NSString, AttributedBox>()
-        cache.countLimit = 400
+        cache.countLimit = 250
+        cache.totalCostLimit = 2 * 1024 * 1024
         return cache
     }()
+
+    static func clearAll() {
+        inlineCache.removeAllObjects()
+        userBubbleCache.removeAllObjects()
+    }
+
+    /// Parses inline Markdown without inserting into `inlineCache`. Used for actively streaming
+    /// bubbles so intermediate growing prefixes do not bloat memory.
+    static func attributedUncached(_ source: String) -> AttributedString {
+        guard !source.isEmpty else { return AttributedString() }
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let parsed = try? AttributedString(markdown: source, options: options) {
+            return parsed
+        }
+        return AttributedString(MessageTextSanitizer.normalizeRedundantMailtoLinks(source))
+    }
 
     /// Inline-only Markdown (bold, code, links) that keeps the author's line breaks.
     /// Cached in a bounded `NSCache` so completed bubbles never re-run `cmark-gfm` during scroll.
@@ -137,16 +157,8 @@ enum InlineMarkdown {
         if let cached = inlineCache.object(forKey: key) {
             return cached.value
         }
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        let resolved: AttributedString
-        if let parsed = try? AttributedString(markdown: source, options: options) {
-            resolved = parsed
-        } else {
-            resolved = AttributedString(MessageTextSanitizer.normalizeRedundantMailtoLinks(source))
-        }
-        inlineCache.setObject(AttributedBox(resolved), forKey: key)
+        let resolved = attributedUncached(source)
+        inlineCache.setObject(AttributedBox(resolved), forKey: key, cost: max(1, source.utf8.count * 4))
         return resolved
     }
 
@@ -163,7 +175,7 @@ enum InlineMarkdown {
             result[run.range].foregroundColor = .white
             result[run.range].underlineStyle = .single
         }
-        userBubbleCache.setObject(AttributedBox(result), forKey: key)
+        userBubbleCache.setObject(AttributedBox(result), forKey: key, cost: max(1, source.utf8.count * 4))
         return result
     }
 }
