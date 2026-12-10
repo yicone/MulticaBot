@@ -114,6 +114,12 @@ public final class ChatStore {
     public internal(set) var derivedProgressCardsByThread: [String: [DerivedIssueProgressCard]] = [:]
     /// User's selected choice for inline `AgentOptionPromptCard`s, keyed by source message ID.
     public internal(set) var selectedOptionChoiceByMessageId: [UUID: AgentOptionChoice] = [:]
+    /// Ephemeral draft while configuring a new Agent session (never pollutes `threads` until committed).
+    public var activeNewSessionDraft: NewAgentSessionDraft?
+    /// True while `createAgentSession` is awaiting the backend/mock service response.
+    public private(set) var isCreatingSession: Bool = false
+    /// Scoped error shown inside the new-session creation sheet without leaking into unrelated threads.
+    public private(set) var sessionCreationError: String?
 
     public var onAgentStatusChanged: (@MainActor (String, AgentStatus) -> Void)?
     public var onSSEEvent: (@MainActor (MulticaSSEEvent) -> Void)?
@@ -226,6 +232,9 @@ public final class ChatStore {
         self.activeStreamCountByThread = [:]
         self.activeStreamingThreadIds = []
         self.pendingReplyStartedAtByThread = [:]
+        self.activeNewSessionDraft = nil
+        self.isCreatingSession = false
+        self.sessionCreationError = nil
     }
 
     public func setSwitchingWorkspace(_ switching: Bool, clearCachedData: Bool = false) {
@@ -233,6 +242,8 @@ public final class ChatStore {
         if switching {
             isLoading = true
             lastErrorMessage = nil
+            activeNewSessionDraft = nil
+            sessionCreationError = nil
             if clearCachedData {
                 loadGeneration += 1
                 threads = []
@@ -511,9 +522,105 @@ public final class ChatStore {
                 cancelRequestChanges(in: previousThreadId, clearDraft: true)
             }
         }
+        if activeNewSessionDraft != nil {
+            cancelNewSessionDraft()
+        }
         selectedThreadId = threadId
         if let index = threads.firstIndex(where: { $0.id == threadId }) {
             threads[index].unreadCount = 0
+        }
+    }
+
+    // MARK: - New Agent Session Lifecycle
+
+    /// Resolves the default Agent for 「新建 Agent 会话」: current Direct Chat's Agent if
+    /// viewing a Direct Chat, otherwise the first available Agent in `agents`.
+    public func defaultAgentForNewSession(agents: [AgentContact]) -> AgentContact? {
+        AgentSessionCreationPolicy.defaultAgent(selectedThread: selectedThread, agents: agents)
+    }
+
+    /// Starts an ephemeral new-session draft without mutating `threads` or issuing network calls.
+    @discardableResult
+    public func startNewSessionDraft(agents: [AgentContact]) -> NewAgentSessionDraft? {
+        sessionCreationError = nil
+        guard let defaultAgent = defaultAgentForNewSession(agents: agents) else {
+            activeNewSessionDraft = nil
+            return nil
+        }
+        let draft = NewAgentSessionDraft(selectedAgentId: defaultAgent.id)
+        activeNewSessionDraft = draft
+        return draft
+    }
+
+    /// Cancels an uncommitted new-session draft, leaving zero ghost threads, drafts, or errors.
+    public func cancelNewSessionDraft() {
+        activeNewSessionDraft = nil
+        sessionCreationError = nil
+    }
+
+    /// Creates a new Direct Chat session with `agent`, selects it, refreshes the sidebar thread
+    /// list, and optionally sends `initialMessage` right away.
+    @discardableResult
+    public func createAgentSession(
+        agent: AgentContact,
+        title: String? = nil,
+        initialMessage: String? = nil
+    ) async -> ChatThread? {
+        guard !isCreatingSession else { return nil }
+        isCreatingSession = true
+        sessionCreationError = nil
+        defer { isCreatingSession = false }
+
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+        let trimmedInitial = initialMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        do {
+            var created = try await service.createChatSession(agentId: agent.id, title: effectiveTitle)
+            if created.participants.isEmpty {
+                created.participants = [agent]
+            }
+            if created.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                created.title = effectiveTitle ?? agent.name
+            }
+
+            if let existingIndex = threads.firstIndex(where: { $0.id == created.id }) {
+                threads[existingIndex] = created
+            } else {
+                threads.insert(created, at: 0)
+            }
+            if messagesByThread[created.id] == nil {
+                messagesByThread[created.id] = []
+            }
+
+            activeNewSessionDraft = nil
+            sessionCreationError = nil
+            selectedThreadId = created.id
+
+            // Refresh sidebar list so server-side ordering/metadata stays in sync while
+            // guaranteeing the newly created session remains present and selected.
+            if let refreshed = try? await service.fetchThreads() {
+                var merged = refreshed
+                if let idx = merged.firstIndex(where: { $0.id == created.id }) {
+                    if merged[idx].participants.isEmpty {
+                        merged[idx].participants = created.participants
+                    }
+                    merged[idx].unreadCount = 0
+                } else {
+                    merged.insert(created, at: 0)
+                }
+                threads = merged
+                selectedThreadId = created.id
+            }
+
+            if let trimmedInitial, !trimmedInitial.isEmpty {
+                await sendPrompt(trimmedInitial, in: created.id)
+            }
+
+            return threads.first(where: { $0.id == created.id }) ?? created
+        } catch {
+            sessionCreationError = error.localizedDescription
+            return nil
         }
     }
 

@@ -97,11 +97,13 @@ struct MobileTabShell: View {
                     chatStore: chatStore,
                     agentStore: agentStore,
                     workspace: workspaceWithSettings,
-                    onDismissWorkspaceError: { coordinator?.clearWorkspaceSwitchError() }
+                    onDismissWorkspaceError: { coordinator?.clearWorkspaceSwitchError() },
+                    onNewAgentSession: { router.presentNewSessionSheet() }
                 )
                     .navigationTitle("消息")
                     .toolbar {
                         settingsButtonItem
+                        newSessionButtonItem
                         statusPillItem
                     }
                     .navigationDestination(for: String.self) { threadId in
@@ -122,11 +124,15 @@ struct MobileTabShell: View {
                     },
                     onSelectThread: { _ in
                         router.isShowingPendingDecisions = false
+                    },
+                    onNewAgentSession: {
+                        router.presentNewSessionSheet()
                     }
                 )
                 .navigationTitle("消息")
                 .toolbar {
                     settingsButtonItem
+                    newSessionButtonItem
                 }
             } detail: {
                 NavigationStack {
@@ -184,6 +190,17 @@ struct MobileTabShell: View {
         }
     }
 
+    private var newSessionButtonItem: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                router.presentNewSessionSheet()
+            } label: {
+                Image(systemName: "square.and.pencil")
+            }
+            .accessibilityLabel("新建 Agent 会话")
+        }
+    }
+
     private var statusPillItem: some ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) {
             StatusPillView(
@@ -204,6 +221,7 @@ private struct CompactChatListView: View {
     let agentStore: AgentStore
     let workspace: WorkspaceSwitcherModel
     let onDismissWorkspaceError: () -> Void
+    let onNewAgentSession: () -> Void
 
     @State private var filter: SidebarThreadFilter = .all
     @State private var searchText: String = ""
@@ -289,7 +307,7 @@ private struct CompactChatListView: View {
                 )
             } else {
                 List {
-                    if filter != .issues, !groups.agents.isEmpty {
+                    if filter != .issues, (!groups.agents.isEmpty || !hasActiveQuery) {
                         Section {
                             if filter == .chats || isAgentsExpanded {
                                 ForEach(groups.agents) { thread in
@@ -302,7 +320,10 @@ private struct CompactChatListView: View {
                                 count: groups.agents.count,
                                 attentionCount: attentionAgentCount,
                                 isCollapsible: filter == .all,
-                                isExpanded: $isAgentsExpanded
+                                isExpanded: $isAgentsExpanded,
+                                trailingActionSymbol: "plus.circle",
+                                trailingActionLabel: "新建 Agent 会话",
+                                onTrailingAction: onNewAgentSession
                             )
                         }
                     }

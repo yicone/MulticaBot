@@ -142,9 +142,16 @@ public protocol MulticaServiceProtocol: Sendable {
     func cancelChatWakeup(wakeupId: String, in threadId: String) async throws
     /// Retries a failed Direct Chat wakeup (`POST /api/chat/sessions/{id}/wakeups/{wakeupId}/retry`).
     func retryChatWakeup(wakeupId: String, in threadId: String) async throws
+    /// Creates a new 1:1 Direct Chat session with `agentId` (`POST /api/chat/sessions`).
+    func createChatSession(agentId: String, title: String?) async throws -> ChatThread
 }
 
 public extension MulticaServiceProtocol {
+    func createChatSession(agentId: String, title: String?) async throws -> ChatThread {
+        _ = (agentId, title)
+        throw MulticaAPIError.notImplemented
+    }
+
     func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String {
         _ = (issueId, threadId)
         throw MulticaAPIError.notImplemented
@@ -1287,6 +1294,16 @@ struct WireMessageDTO: Decodable, Sendable {
 
 // MARK: - Request / Response Payloads
 
+private struct CreateChatSessionPostBody: Encodable, Sendable {
+    let agentId: String
+    let title: String?
+}
+
+private struct CreateChatSessionEnvelope: Decodable, Sendable {
+    let session: WireChatSessionDTO?
+    let chatSession: WireChatSessionDTO?
+}
+
 private struct ChatMessagePostBody: Encodable, Sendable {
     let content: String
     let steer: Bool
@@ -1733,6 +1750,60 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         return threads.sorted { lhs, rhs in
             lhs.lastActivityAt > rhs.lastActivityAt
         }
+    }
+
+    /// Creates a new Direct Chat session (`POST /api/chat/sessions`) for `agentId`.
+    public func createChatSession(agentId: String, title: String? = nil) async throws -> ChatThread {
+        let trimmedAgentId = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAgentId.isEmpty else {
+            throw MulticaAPIError.httpError(statusCode: 400, code: "invalid_agent_id", message: "请选择一个有效的 Agent")
+        }
+
+        let trimmedTitle = nonEmpty(title)
+        let body = CreateChatSessionPostBody(agentId: trimmedAgentId, title: trimmedTitle)
+        let request = try await buildRequest(
+            method: "POST",
+            relativePath: "chat/sessions",
+            body: body
+        )
+        let data = try await execute(request)
+
+        let sessionDTO: WireChatSessionDTO
+        if let wrapped = try? MulticaJSONCoding.makeDecoder().decode(CreateChatSessionEnvelope.self, from: data),
+           let nested = wrapped.session ?? wrapped.chatSession {
+            sessionDTO = nested
+        } else {
+            sessionDTO = try decodeObject(WireChatSessionDTO.self, from: data)
+        }
+
+        var agentLookup = await cache.agentsById()
+        if agentLookup[trimmedAgentId] == nil, let fetchedAgents = try? await fetchAgents() {
+            agentLookup = Dictionary(uniqueKeysWithValues: fetchedAgents.map { ($0.id, $0) })
+        }
+
+        let resolvedAgentId = AgentContact.normalizedAgentId(sessionDTO.agentId) ?? trimmedAgentId
+        await cache.setSessionAgentIds([sessionDTO.id: resolvedAgentId])
+
+        let agent = agentLookup[resolvedAgentId] ?? agentLookup[trimmedAgentId]
+        let resolvedTitle = nonEmpty(sessionDTO.title) ?? trimmedTitle ?? agent?.name ?? "Direct Chat"
+        let lastActivity = sessionDTO.lastMessage?.createdAt
+            ?? sessionDTO.lastMessageAt
+            ?? sessionDTO.updatedAt
+            ?? sessionDTO.createdAt
+            ?? Date()
+
+        return ChatThread(
+            id: ChatThread.directChatThreadId(sessionId: sessionDTO.id),
+            title: resolvedTitle,
+            isGroup: false,
+            kind: .directChat,
+            participants: agent.map { [$0] } ?? [],
+            activeIssueId: nil,
+            issueIdentifier: nil,
+            unreadCount: sessionDTO.unreadCount ?? 0,
+            lastActivityAt: lastActivity,
+            isPinned: sessionDTO.pinned ?? false
+        )
     }
 
     // MARK: - Dual-Track Messages

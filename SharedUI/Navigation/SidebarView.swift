@@ -139,6 +139,7 @@ struct SidebarView: View {
     var isPendingDecisionsSelected: Bool = false
     var onSelectPendingDecisions: (() -> Void)? = nil
     var onSelectThread: ((String) -> Void)? = nil
+    var onNewAgentSession: (() -> Void)? = nil
 
     init(
         chatStore: ChatStore,
@@ -148,7 +149,8 @@ struct SidebarView: View {
         localRuntimeId: String?,
         isPendingDecisionsSelected: Bool = false,
         onSelectPendingDecisions: (() -> Void)? = nil,
-        onSelectThread: ((String) -> Void)? = nil
+        onSelectThread: ((String) -> Void)? = nil,
+        onNewAgentSession: (() -> Void)? = nil
     ) {
         self.chatStore = chatStore
         self.agentStore = agentStore
@@ -158,6 +160,7 @@ struct SidebarView: View {
         self.isPendingDecisionsSelected = isPendingDecisionsSelected
         self.onSelectPendingDecisions = onSelectPendingDecisions
         self.onSelectThread = onSelectThread
+        self.onNewAgentSession = onNewAgentSession
     }
 
     @State private var filter: SidebarThreadFilter = .all
@@ -282,7 +285,8 @@ struct SidebarView: View {
         }()
 
         List(selection: selection) {
-            if filter != .issues, !groups.agents.isEmpty {
+            let hasActiveQuery = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if filter != .issues, (!groups.agents.isEmpty || (!hasActiveQuery && onNewAgentSession != nil)) {
                 Section {
                     if filter == .chats || isAgentsExpanded {
                         ForEach(groups.agents) { thread in
@@ -296,7 +300,11 @@ struct SidebarView: View {
                         count: groups.agents.count,
                         attentionCount: attentionAgentCount,
                         isCollapsible: filter == .all,
-                        isExpanded: $isAgentsExpanded
+                        isExpanded: $isAgentsExpanded,
+                        trailingActionSymbol: onNewAgentSession != nil ? "plus.circle" : nil,
+                        trailingActionLabel: "新建 Agent 会话",
+                        trailingActionHelp: "新建 Agent 会话 (⌘N)",
+                        onTrailingAction: onNewAgentSession
                     )
                 }
             }
@@ -546,6 +554,10 @@ struct CollapsibleSidebarSectionHeader: View {
     var attentionLabel: String = "待决策"
     let isCollapsible: Bool
     @Binding var isExpanded: Bool
+    var trailingActionSymbol: String? = nil
+    var trailingActionLabel: String? = nil
+    var trailingActionHelp: String? = nil
+    var onTrailingAction: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 5) {
@@ -560,6 +572,26 @@ struct CollapsibleSidebarSectionHeader: View {
                 .buttonStyle(.plain)
             } else {
                 headerContent
+            }
+
+            if let symbol = trailingActionSymbol, let onTrailingAction {
+                Button(action: onTrailingAction) {
+                    Image(systemName: symbol)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                        #if os(iOS)
+                        .frame(minWidth: 32, minHeight: 28)
+                        .contentShape(Rectangle())
+                        #else
+                        .padding(.horizontal, 2)
+                        .contentShape(Rectangle())
+                        #endif
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(trailingActionLabel ?? "新建")
+                #if os(macOS)
+                .help(trailingActionHelp ?? trailingActionLabel ?? "新建")
+                #endif
             }
         }
     }
@@ -1213,4 +1245,323 @@ private struct LocalRuntimeStatusView: View {
         onSelectPendingDecisions: {}
     )
     .frame(width: 260, height: 520)
+}
+
+// MARK: - New Agent Session Sheet (macOS & iOS)
+
+/// Sheet for creating a new 1:1 Direct Chat session with an Agent.
+/// Uses an uncommitted `NewAgentSessionDraft` so cancelling or dismissing leaves zero
+/// ghost threads, drafts, or errors in `ChatStore`.
+struct NewAgentSessionSheet: View {
+    let chatStore: ChatStore
+    let agentStore: AgentStore
+    let router: MainShellRouter
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedAgentId: String?
+    @State private var sessionTitle: String = ""
+    @State private var initialMessage: String = ""
+    @FocusState private var isMessageFocused: Bool
+
+    private var availableAgents: [AgentContact] {
+        agentStore.agents
+    }
+
+    private var selectedAgent: AgentContact? {
+        if let selectedAgentId,
+           let match = availableAgents.first(where: { $0.id == selectedAgentId }) {
+            return match
+        }
+        return chatStore.defaultAgentForNewSession(agents: availableAgents)
+    }
+
+    private var trimmedInitialMessage: String {
+        initialMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var primaryActionTitle: String {
+        trimmedInitialMessage.isEmpty ? "进入空会话" : "创建并发送"
+    }
+
+    var body: some View {
+        #if os(macOS)
+        macOSBody
+            .task { await prepareDraft() }
+            .onDisappear { chatStore.cancelNewSessionDraft() }
+        #else
+        iOSBody
+            .task { await prepareDraft() }
+            .onDisappear { chatStore.cancelNewSessionDraft() }
+        #endif
+    }
+
+    private func prepareDraft() async {
+        if agentStore.agents.isEmpty {
+            await agentStore.loadAgents()
+        }
+        let draft = chatStore.startNewSessionDraft(agents: agentStore.agents)
+        if selectedAgentId == nil {
+            selectedAgentId = draft?.selectedAgentId ?? agentStore.agents.first?.id
+        }
+    }
+
+    private func cancel() {
+        chatStore.cancelNewSessionDraft()
+        dismiss()
+    }
+
+    private func createSession() {
+        guard let agent = selectedAgent, !chatStore.isCreatingSession else { return }
+        let titleCopy = sessionTitle
+        let messageCopy = initialMessage
+        Task {
+            if let created = await chatStore.createAgentSession(
+                agent: agent,
+                title: titleCopy,
+                initialMessage: messageCopy
+            ) {
+                router.openThread(created.id, in: chatStore, focusComposer: false)
+                dismiss()
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(220))
+                    router.requestComposerFocus(for: created.id)
+                }
+            }
+        }
+    }
+
+    #if os(macOS)
+    private var macOSBody: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.and.pencil")
+                    .font(.title3)
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("新建 Agent 会话")
+                        .font(.headline)
+                    Text("选择目标 Agent，可直接输入首条消息或先进入空会话。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("目标 Agent")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                if agentStore.isLoading && availableAgents.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在加载 Agent 列表…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 80)
+                } else if availableAgents.isEmpty {
+                    Text("当前工作区暂无可用 Agent")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 60)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 4) {
+                            ForEach(availableAgents) { agent in
+                                agentChoiceRow(agent)
+                            }
+                        }
+                        .padding(4)
+                    }
+                    .frame(maxHeight: 196)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                    )
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("会话标题（可选）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("留空将自动使用 Agent 名称或服务端默认标题", text: $sessionTitle)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("首条消息（可选）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("输入指令立即发送；留空则创建空会话并聚焦输入框…", text: $initialMessage, axis: .vertical)
+                    .lineLimit(3...5)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isMessageFocused)
+            }
+
+            if let error = chatStore.sessionCreationError, !error.isEmpty {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Button("取消", role: .cancel, action: cancel)
+                    .keyboardShortcut(.cancelAction)
+
+                Spacer(minLength: 0)
+
+                if chatStore.isCreatingSession {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                Button(primaryActionTitle, action: createSession)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selectedAgent == nil || chatStore.isCreatingSession)
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+        }
+        .padding(18)
+        .frame(width: 440)
+    }
+    #endif
+
+    #if os(iOS)
+    private var iOSBody: some View {
+        NavigationStack {
+            Form {
+                if let error = chatStore.sessionCreationError, !error.isEmpty {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Section("选择目标 Agent") {
+                    if agentStore.isLoading && availableAgents.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("正在加载 Agent 列表…")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if availableAgents.isEmpty {
+                        Text("当前工作区暂无可用 Agent")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(availableAgents) { agent in
+                            agentChoiceRow(agent)
+                        }
+                    }
+                }
+
+                Section("会话标题（可选）") {
+                    TextField("留空自动命名", text: $sessionTitle)
+                }
+
+                Section {
+                    TextField(
+                        "输入首条消息（可选；留空则直接进入空会话）",
+                        text: $initialMessage,
+                        axis: .vertical
+                    )
+                    .lineLimit(3...6)
+                    .focused($isMessageFocused)
+                } header: {
+                    Text("首条消息（可选）")
+                } footer: {
+                    Text("创建成功后会自动切换至新会话并聚焦底部输入框。")
+                }
+            }
+            .navigationTitle("新建 Agent 会话")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: cancel)
+                        .disabled(chatStore.isCreatingSession)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if chatStore.isCreatingSession {
+                        ProgressView()
+                    } else {
+                        Button(primaryActionTitle, action: createSession)
+                            .fontWeight(.semibold)
+                            .disabled(selectedAgent == nil)
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+    #endif
+
+    private func agentChoiceRow(_ agent: AgentContact) -> some View {
+        let isSelected = selectedAgent?.id == agent.id
+        return Button {
+            selectedAgentId = agent.id
+        } label: {
+            HStack(spacing: 10) {
+                AgentAvatarView(
+                    agent: agent,
+                    showStatus: true,
+                    size: 28,
+                    enableHoverCard: false
+                )
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(agent.name)
+                            .font(.callout)
+                            .fontWeight(isSelected ? .semibold : .medium)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        Text(agent.status.localizedLabel)
+                            .font(.caption2)
+                            .foregroundStyle(agent.status.tint)
+                    }
+
+                    let detail = !agent.model.isEmpty && agent.model != "Multica Agent"
+                        ? agent.model
+                        : agent.role
+                    if !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityLabel("已选中")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            #if os(macOS)
+            .background(
+                isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            #endif
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 }

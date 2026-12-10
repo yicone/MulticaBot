@@ -16,6 +16,8 @@ public struct ChatBubbleView: View, Equatable {
     public let agent: AgentContact?
     public let signalTags: [MessageSignalCategory]
     public let requiresDecision: Bool
+    public let searchQuery: String
+    public let activeSearchOccurrenceIndex: Int?
 
     public init(
         role: Role,
@@ -25,7 +27,9 @@ public struct ChatBubbleView: View, Equatable {
         avatarEmoji: String? = nil,
         agent: AgentContact? = nil,
         signalTags: [MessageSignalCategory] = [],
-        requiresDecision: Bool = false
+        requiresDecision: Bool = false,
+        searchQuery: String = "",
+        activeSearchOccurrenceIndex: Int? = nil
     ) {
         self.role = role
         self.createdAt = createdAt
@@ -35,12 +39,20 @@ public struct ChatBubbleView: View, Equatable {
         self.agent = agent
         self.signalTags = signalTags
         self.requiresDecision = requiresDecision
+        self.searchQuery = searchQuery
+        self.activeSearchOccurrenceIndex = activeSearchOccurrenceIndex
     }
 
     public var body: some View {
         switch role {
         case .user(let text, let attachmentCount):
-            UserPromptBubble(text: text, attachmentCount: attachmentCount, createdAt: createdAt)
+            UserPromptBubble(
+                text: text,
+                attachmentCount: attachmentCount,
+                createdAt: createdAt,
+                searchQuery: searchQuery,
+                activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
+            )
         case .agent(let senderName, let markdown, let isStreaming):
             let displayName: String = {
                 guard let trimmed = senderName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -59,7 +71,9 @@ public struct ChatBubbleView: View, Equatable {
                 avatarEmoji: avatarEmoji,
                 agent: agent,
                 signalTags: signalTags,
-                requiresDecision: requiresDecision
+                requiresDecision: requiresDecision,
+                searchQuery: searchQuery,
+                activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
             )
         }
     }
@@ -71,6 +85,20 @@ private struct UserPromptBubble: View, Equatable {
     let text: String
     let attachmentCount: Int
     let createdAt: Date
+    let searchQuery: String
+    let activeSearchOccurrenceIndex: Int?
+
+    private var renderedText: AttributedString {
+        let base = InlineMarkdown.attributedForUserBubble(text)
+        guard !searchQuery.isEmpty else { return base }
+        return InlineMarkdown.applySearchHighlight(
+            to: base,
+            query: searchQuery,
+            activeOccurrenceIndex: activeSearchOccurrenceIndex,
+            occurrenceOffset: 0,
+            isUserBubble: true
+        ).attributed
+    }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 0) {
@@ -79,7 +107,7 @@ private struct UserPromptBubble: View, Equatable {
             VStack(alignment: .trailing, spacing: 3) {
                 VStack(alignment: .leading, spacing: 6) {
                     if !text.isEmpty {
-                        Text(InlineMarkdown.attributedForUserBubble(text))
+                        Text(renderedText)
                             .font(.body)
                             .tint(.white)
                             .textSelection(.enabled)
@@ -95,6 +123,13 @@ private struct UserPromptBubble: View, Equatable {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(
+                            activeSearchOccurrenceIndex != nil ? Color.yellow : Color.clear,
+                            lineWidth: activeSearchOccurrenceIndex != nil ? 2 : 0
+                        )
+                )
 
                 Text(MessageTimestampFormatter.string(for: createdAt))
                     .font(.caption2)
@@ -118,6 +153,8 @@ private struct AgentReplyBubble: View {
     let agent: AgentContact?
     let signalTags: [MessageSignalCategory]
     let requiresDecision: Bool
+    let searchQuery: String
+    let activeSearchOccurrenceIndex: Int?
 
     @State private var isVisibleInViewport = true
     @Environment(\.scenePhase) private var scenePhase
@@ -188,7 +225,9 @@ private struct AgentReplyBubble: View {
                 MarkdownMessageBody(
                     markdown: markdown,
                     isStreaming: isStreaming,
-                    isAnimatingCaret: shouldAnimate
+                    isAnimatingCaret: shouldAnimate,
+                    searchQuery: searchQuery,
+                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
                 )
                 .equatable()
                 .padding(.horizontal, 12)
@@ -197,10 +236,12 @@ private struct AgentReplyBubble: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 14)
                         .strokeBorder(
-                            isStreaming
-                                ? Color.accentColor.opacity(0.45)
-                                : (requiresDecision ? (visibleSignalTags.first?.tint ?? .orange).opacity(0.35) : Color.clear),
-                            lineWidth: 1
+                            activeSearchOccurrenceIndex != nil
+                                ? Color.orange.opacity(0.85)
+                                : (isStreaming
+                                    ? Color.accentColor.opacity(0.45)
+                                    : (requiresDecision ? (visibleSignalTags.first?.tint ?? .orange).opacity(0.35) : Color.clear)),
+                            lineWidth: activeSearchOccurrenceIndex != nil ? 1.75 : 1
                         )
                 )
             }
@@ -235,26 +276,76 @@ private struct MarkdownMessageBody: View, Equatable {
     let markdown: String
     let isStreaming: Bool
     let isAnimatingCaret: Bool
+    let searchQuery: String
+    let activeSearchOccurrenceIndex: Int?
 
     var body: some View {
         let segments = isStreaming
             ? MessageRenderCache.parseMarkdownSegments(markdown)
             : MessageRenderCache.shared.markdownSegments(for: markdown)
+        let segmentOffsets = computeOccurrenceOffsets(for: segments)
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
                 let isLast = index == segments.count - 1
+                let offset = segmentOffsets[index]
                 switch segment {
                 case .prose(let text):
-                    ProseText(source: text, showsCaret: isStreaming && isLast, isAnimatingCaret: isAnimatingCaret)
+                    ProseText(
+                        source: text,
+                        showsCaret: isStreaming && isLast,
+                        isAnimatingCaret: isAnimatingCaret,
+                        searchQuery: searchQuery,
+                        activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                        occurrenceOffset: offset
+                    )
                 case .code(let code):
-                    CodeBlockText(code: code)
+                    CodeBlockText(
+                        code: code,
+                        searchQuery: searchQuery,
+                        activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                        occurrenceOffset: offset
+                    )
                 }
             }
 
             if isStreaming, case .code = segments.last {
-                ProseText(source: "", showsCaret: true, isAnimatingCaret: isAnimatingCaret)
+                ProseText(
+                    source: "",
+                    showsCaret: true,
+                    isAnimatingCaret: isAnimatingCaret,
+                    searchQuery: "",
+                    activeSearchOccurrenceIndex: nil,
+                    occurrenceOffset: 0
+                )
             }
         }
+    }
+
+    private func computeOccurrenceOffsets(for segments: [CachedMarkdownSegment]) -> [Int] {
+        guard !searchQuery.isEmpty else {
+            return Array(repeating: 0, count: segments.count)
+        }
+        var offsets: [Int] = []
+        offsets.reserveCapacity(segments.count)
+        var running = 0
+        for segment in segments {
+            offsets.append(running)
+            switch segment {
+            case .prose(let prose):
+                let base = isStreaming
+                    ? InlineMarkdown.attributedUncached(prose)
+                    : InlineMarkdown.attributed(prose)
+                running += InlineMarkdown.applySearchHighlight(
+                    to: base,
+                    query: searchQuery,
+                    activeOccurrenceIndex: nil,
+                    occurrenceOffset: running
+                ).matchCount
+            case .code(let code):
+                running += ConversationSearchEngine.matchRanges(of: searchQuery, in: code).count
+            }
+        }
+        return offsets
     }
 }
 
@@ -262,6 +353,9 @@ private struct ProseText: View, Equatable {
     let source: String
     let showsCaret: Bool
     let isAnimatingCaret: Bool
+    let searchQuery: String
+    let activeSearchOccurrenceIndex: Int?
+    let occurrenceOffset: Int
 
     var body: some View {
         if showsCaret {
@@ -272,14 +366,33 @@ private struct ProseText: View, Equatable {
                     .textSelection(.enabled)
             }
         } else {
-            Text(InlineMarkdown.attributed(source))
+            Text(renderedAttributed)
                 .font(.body)
                 .textSelection(.enabled)
         }
     }
 
+    private var renderedAttributed: AttributedString {
+        let base = InlineMarkdown.attributed(source)
+        guard !searchQuery.isEmpty else { return base }
+        return InlineMarkdown.applySearchHighlight(
+            to: base,
+            query: searchQuery,
+            activeOccurrenceIndex: activeSearchOccurrenceIndex,
+            occurrenceOffset: occurrenceOffset
+        ).attributed
+    }
+
     private func attributed(caretVisible: Bool) -> AttributedString {
         var result = InlineMarkdown.attributedUncached(source)
+        if !searchQuery.isEmpty {
+            result = InlineMarkdown.applySearchHighlight(
+                to: result,
+                query: searchQuery,
+                activeOccurrenceIndex: activeSearchOccurrenceIndex,
+                occurrenceOffset: occurrenceOffset
+            ).attributed
+        }
         var caret = AttributedString(" ▍")
         caret.foregroundColor = Color.accentColor.opacity(caretVisible ? 1 : 0)
         result.append(caret)
@@ -289,10 +402,24 @@ private struct ProseText: View, Equatable {
 
 private struct CodeBlockText: View, Equatable {
     let code: String
+    let searchQuery: String
+    let activeSearchOccurrenceIndex: Int?
+    let occurrenceOffset: Int
+
+    private var renderedCode: AttributedString {
+        let base = AttributedString(code)
+        guard !searchQuery.isEmpty else { return base }
+        return InlineMarkdown.applySearchHighlight(
+            to: base,
+            query: searchQuery,
+            activeOccurrenceIndex: activeSearchOccurrenceIndex,
+            occurrenceOffset: occurrenceOffset
+        ).attributed
+    }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            Text(code)
+            Text(renderedCode)
                 .font(.system(.callout, design: .monospaced))
                 .textSelection(.enabled)
                 .padding(8)

@@ -29,6 +29,20 @@ struct ConversationView: View {
 
     @Environment(WebhookStore.self) private var webhookStore: WebhookStore?
     @State private var isShowingWebhookSheet = false
+    @State private var isSearchBarPresented = false
+    @State private var searchQuery = ""
+    @State private var searchState = ConversationSearchState()
+    @State private var searchFocusRequestToken = 0
+    @State private var scrollRequest: ConversationScrollRequest?
+    @State private var scrollRequestCounter = 0
+    @State private var outline: ConversationOutline = .empty()
+    @State private var activeOutlineNodeId: UUID?
+    @State private var suppressOutlineScrollSyncUntil: Date = .distantPast
+    #if os(macOS)
+    @State private var isOutlineOverlayExpanded = false
+    #else
+    @State private var isOutlineSheetPresented = false
+    #endif
 
     private var isRunning: Bool {
         chatStore.isThreadRunning(thread.id)
@@ -71,6 +85,8 @@ struct ConversationView: View {
         let linkedDerivedIssues = isDirectChatSession ? chatStore.linkedDerivedIssues(for: thread.id) : []
         let isLoadingMessages = chatStore.isLoadingMessages(for: thread.id)
         let pendingChangeRequest = chatStore.pendingChangeRequest(for: thread.id)
+        let matchedMessageIds = Set(searchState.matches.map(\.messageId))
+        let outlineSyncToken = computeOutlineSyncToken(messages: visibleMessages)
 
         VStack(spacing: 0) {
             ConversationStatusHeader(
@@ -84,6 +100,20 @@ struct ConversationView: View {
             )
 
             Divider()
+
+            if isSearchBarPresented {
+                ConversationSearchBar(
+                    query: $searchQuery,
+                    counterText: searchState.counterText,
+                    hasMatches: !searchState.matches.isEmpty,
+                    focusRequestToken: searchFocusRequestToken,
+                    onPrevious: { navigateSearch(delta: -1) },
+                    onNext: { navigateSearch(delta: 1) },
+                    onDismiss: dismissSearch
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
+                Divider()
+            }
 
             if thread.kind != .issue {
                 let unanchoredWakeups = chatStore.unanchoredActiveWakeups(in: thread.id)
@@ -101,7 +131,7 @@ struct ConversationView: View {
                 }
             }
 
-            ZStack {
+            ZStack(alignment: .topTrailing) {
                 if isLoadingMessages && rawMessages.isEmpty {
                     ConversationLoadingView()
                 } else {
@@ -112,9 +142,61 @@ struct ConversationView: View {
                         chatStore: chatStore,
                         agentStore: agentStore,
                         router: router,
+                        searchQuery: searchState.trimmedQuery,
+                        activeSearchMatch: searchState.activeMatch,
+                        matchedMessageIds: matchedMessageIds,
+                        scrollRequest: scrollRequest,
+                        outline: outline,
+                        onActiveOutlineNodeChanged: { newNodeId in
+                            guard Date() >= suppressOutlineScrollSyncUntil else { return }
+                            if let newNodeId, activeOutlineNodeId != newNodeId {
+                                activeOutlineNodeId = newNodeId
+                            }
+                        },
                         onExecuteDerivedAction: executeDerivedAction
                     )
                 }
+
+                #if os(macOS)
+                if !outline.isEmpty {
+                    ConversationOutlineMinimapBar(
+                        outline: outline,
+                        activeNodeId: activeOutlineNodeId,
+                        isOverlayExpanded: isOutlineOverlayExpanded,
+                        onToggleOverlay: {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                isOutlineOverlayExpanded.toggle()
+                            }
+                        },
+                        onSelectNode: { messageId in
+                            jumpToOutlineNode(messageId)
+                        }
+                    )
+                    .frame(maxHeight: .infinity, alignment: .center)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 12)
+                    .zIndex(20)
+
+                    if isOutlineOverlayExpanded {
+                        ConversationOutlineFloatingCard(
+                            outline: outline,
+                            activeNodeId: activeOutlineNodeId,
+                            onSelectNode: { messageId in
+                                jumpToOutlineNode(messageId)
+                            },
+                            onCollapse: {
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    isOutlineOverlayExpanded = false
+                                }
+                            }
+                        )
+                        .padding(.top, 10)
+                        .padding(.trailing, 32)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                        .zIndex(30)
+                    }
+                }
+                #endif
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
@@ -154,15 +236,98 @@ struct ConversationView: View {
                 }
             }
         }
+        .sheet(isPresented: $isOutlineSheetPresented) {
+            NavigationStack {
+                ConversationOutlineTreeView(
+                    outline: outline,
+                    activeNodeId: activeOutlineNodeId,
+                    showsHeaderTitle: false,
+                    onSelectNode: { messageId in
+                        isOutlineSheetPresented = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(180))
+                            jumpToOutlineNode(messageId)
+                        }
+                    }
+                )
+                .navigationTitle(outline.sessionTitle.isEmpty ? "会话目录" : outline.sessionTitle)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") {
+                            isOutlineSheetPresented = false
+                        }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         #endif
         .task(id: thread.id) {
             // Marks the visible thread read and refreshes messages without flashing cached content.
             chatStore.selectThread(thread.id)
             await chatStore.loadMessages(for: thread.id)
         }
+        .onAppear {
+            rebuildOutline(from: visibleMessages)
+        }
+        .onChange(of: outlineSyncToken) { _, _ in
+            let latestMessages = chatStore.displayedMessages(for: thread.id)
+            rebuildOutline(from: latestMessages)
+            if isSearchBarPresented && !searchQuery.isEmpty {
+                searchState.update(query: searchQuery, in: latestMessages)
+            }
+        }
+        .onChange(of: searchQuery) { _, newQuery in
+            let latestMessages = chatStore.displayedMessages(for: thread.id)
+            let active = searchState.update(query: newQuery, in: latestMessages)
+            if let active {
+                requestScroll(to: active.messageId, anchor: .center)
+            }
+        }
+        .onChange(of: router.conversationSearchRequestCount) { _, _ in
+            openSearch()
+        }
+        #if os(macOS)
+        .onExitCommand {
+            if isSearchBarPresented {
+                dismissSearch()
+            }
+        }
+        #endif
         .toolbar {
-            if chatStore.mode == .mock {
-                ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    if isSearchBarPresented {
+                        searchFocusRequestToken += 1
+                    } else {
+                        openSearch()
+                    }
+                } label: {
+                    Label("搜索消息", systemImage: "magnifyingglass")
+                }
+                #if os(macOS)
+                .help("在当前会话中搜索 (⌘F)")
+                #endif
+
+                Button {
+                    #if os(macOS)
+                    withAnimation(.snappy(duration: 0.2)) {
+                        isOutlineOverlayExpanded.toggle()
+                    }
+                    #else
+                    isOutlineSheetPresented = true
+                    #endif
+                } label: {
+                    Label("会话目录", systemImage: "list.bullet.indent")
+                }
+                .disabled(outline.isEmpty)
+                #if os(macOS)
+                .help(isOutlineOverlayExpanded ? "收起会话目录" : "展开会话目录")
+                #endif
+
+                if chatStore.mode == .mock {
                     Button {
                         Task {
                             await chatStore.runDemoSimulation(in: thread.id)
@@ -170,10 +335,82 @@ struct ConversationView: View {
                     } label: {
                         Label("模拟运行", systemImage: "play.circle")
                     }
+                    #if os(macOS)
                     .help("Mock：模拟一次完整的 Agent 运行")
+                    #endif
                 }
             }
         }
+    }
+
+    private func computeOutlineSyncToken(messages: [ChatMessageItem]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(thread.id)
+        hasher.combine(thread.title)
+        hasher.combine(messages.count)
+        hasher.combine(messages.first?.id)
+        hasher.combine(messages.last?.id)
+        hasher.combine(chatStore.summaryRevision)
+        return hasher.finalize()
+    }
+
+    private func rebuildOutline(from messages: [ChatMessageItem]) {
+        let extracted = ConversationOutlineExtractor.extract(
+            sessionTitle: thread.title,
+            messages: messages,
+            thread: thread,
+            resolveAgent: { agentStore.agent(withId: $0) }
+        )
+        outline = extracted
+        if let current = activeOutlineNodeId, extracted.contains(nodeId: current) {
+            return
+        }
+        activeOutlineNodeId = extracted.ticks.last?.messageId
+    }
+
+    private func openSearch() {
+        withAnimation(.snappy(duration: 0.18)) {
+            isSearchBarPresented = true
+        }
+        searchFocusRequestToken += 1
+        if !searchQuery.isEmpty {
+            let latestMessages = chatStore.displayedMessages(for: thread.id)
+            if let active = searchState.update(query: searchQuery, in: latestMessages) {
+                requestScroll(to: active.messageId, anchor: .center)
+            }
+        }
+    }
+
+    private func dismissSearch() {
+        withAnimation(.snappy(duration: 0.18)) {
+            isSearchBarPresented = false
+        }
+        searchQuery = ""
+        searchState.clear()
+    }
+
+    private func navigateSearch(delta: Int) {
+        let target: ConversationSearchMatch? = delta >= 0
+            ? searchState.nextMatch()
+            : searchState.previousMatch()
+        if let target {
+            requestScroll(to: target.messageId, anchor: .center)
+        }
+    }
+
+    private func jumpToOutlineNode(_ messageId: UUID) {
+        activeOutlineNodeId = messageId
+        suppressOutlineScrollSyncUntil = Date().addingTimeInterval(0.45)
+        requestScroll(to: messageId, anchor: .top)
+    }
+
+    private func requestScroll(to messageId: UUID, anchor: UnitPoint) {
+        scrollRequestCounter &+= 1
+        scrollRequest = ConversationScrollRequest(
+            messageId: messageId,
+            anchor: anchor,
+            token: scrollRequestCounter
+        )
     }
 
     @ViewBuilder
@@ -613,6 +850,12 @@ private enum ConversationTimelineEntry: Identifiable {
     }
 }
 
+private struct ConversationScrollRequest: Equatable {
+    let messageId: UUID
+    let anchor: UnitPoint
+    let token: Int
+}
+
 private struct MessageListView: View {
     let thread: ChatThread
     let messages: [ChatMessageItem]
@@ -620,6 +863,12 @@ private struct MessageListView: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
     let router: MainShellRouter
+    let searchQuery: String
+    let activeSearchMatch: ConversationSearchMatch?
+    let matchedMessageIds: Set<UUID>
+    let scrollRequest: ConversationScrollRequest?
+    let outline: ConversationOutline
+    let onActiveOutlineNodeChanged: (UUID?) -> Void
     let onExecuteDerivedAction: (LeadDispatchAction) -> Void
 
     private static let bottomAnchor = "conversation-bottom"
@@ -685,6 +934,7 @@ private struct MessageListView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
+                let currentVisibleRange = window.visibleRange(of: messages.count)
                 VStack(alignment: .leading, spacing: ChatLayoutMetrics.rowSpacing) {
                     let earlierCount = window.nextPageCount(of: messages.count)
                     if earlierCount > 0 {
@@ -696,6 +946,10 @@ private struct MessageListView: View {
                     ForEach(timelineEntries) { entry in
                         switch entry {
                         case .message(let item):
+                            let rowSearchQuery = matchedMessageIds.contains(item.id) ? searchQuery : ""
+                            let rowActiveOccurrence = activeSearchMatch?.messageId == item.id
+                                ? activeSearchMatch?.occurrenceIndexInMessage
+                                : nil
                             #if os(macOS)
                             ChatMessageRow(
                                 item: item,
@@ -703,6 +957,8 @@ private struct MessageListView: View {
                                 chatStore: chatStore,
                                 agentStore: agentStore,
                                 router: router,
+                                searchQuery: rowSearchQuery,
+                                activeSearchOccurrenceIndex: rowActiveOccurrence,
                                 onOptionPreviewVisibilityChanged: { isVisible in
                                     if isVisible {
                                         hoveredOptionMessageId = item.id
@@ -719,7 +975,9 @@ private struct MessageListView: View {
                                 thread: thread,
                                 chatStore: chatStore,
                                 agentStore: agentStore,
-                                router: router
+                                router: router,
+                                searchQuery: rowSearchQuery,
+                                activeSearchOccurrenceIndex: rowActiveOccurrence
                             )
                             .id(entry.id)
                             #endif
@@ -761,6 +1019,25 @@ private struct MessageListView: View {
                 .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
                 .padding(.top, 12)
                 .padding(.bottom, 16)
+                .onGeometryChange(for: UUID?.self) { content in
+                    guard !outline.isEmpty else { return nil }
+                    let space = NamedCoordinateSpace.scrollView(axis: .vertical)
+                    guard let viewport = content.bounds(of: space) else { return nil }
+                    let frame = content.frame(in: space)
+                    let scrollableHeight = max(0, frame.height - viewport.height)
+                    let progress: Double
+                    if scrollableHeight <= 1 {
+                        progress = 1.0
+                    } else {
+                        progress = min(1.0, max(0.0, Double((-frame.minY) / scrollableHeight)))
+                    }
+                    return outline.activeNodeId(
+                        scrollProgress: progress,
+                        visibleWindowRange: currentVisibleRange
+                    )
+                } action: { newNodeId in
+                    onActiveOutlineNodeChanged(newNodeId)
+                }
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
@@ -771,6 +1048,10 @@ private struct MessageListView: View {
                 if follow.shouldFollowContentChange(lastMessageIsOwnPrompt: lastMessageIsOwnPrompt) {
                     scrollToBottom(with: proxy)
                 }
+            }
+            .onChange(of: scrollRequest) { _, request in
+                guard let request else { return }
+                jumpToMessage(id: request.messageId, anchor: request.anchor, with: proxy)
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.height
@@ -788,6 +1069,26 @@ private struct MessageListView: View {
     /// scroll view says it is and there is nothing to correct afterwards.
     private func scrollToBottom(with proxy: ScrollViewProxy) {
         proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+    }
+
+    /// Expands `MessageWindow` if the target message is clipped, then smoothly scrolls it into view.
+    private func jumpToMessage(id: UUID, anchor: UnitPoint, with proxy: ScrollViewProxy) {
+        guard let targetIndex = messages.firstIndex(where: { $0.id == id }) else { return }
+        follow.bottomVisibilityChanged(false)
+        let expanded = window.revealIndex(targetIndex, total: messages.count)
+        let targetEntryId = "msg:\(id.uuidString)"
+        if expanded {
+            Task { @MainActor in
+                await Task.yield()
+                withAnimation(.easeInOut(duration: 0.24)) {
+                    proxy.scrollTo(targetEntryId, anchor: anchor)
+                }
+            }
+        } else {
+            withAnimation(.easeInOut(duration: 0.24)) {
+                proxy.scrollTo(targetEntryId, anchor: anchor)
+            }
+        }
     }
 
     /// Reveals a page of earlier messages and keeps the reader on the message they were at.
@@ -912,6 +1213,8 @@ struct ChatMessageRow: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
     let router: MainShellRouter
+    var searchQuery: String = ""
+    var activeSearchOccurrenceIndex: Int? = nil
     var onOptionPreviewVisibilityChanged: (Bool) -> Void = { _ in }
 
     private var resolvedAgent: AgentContact? {
@@ -948,10 +1251,13 @@ struct ChatMessageRow: View {
                     envelope: webhook,
                     createdAt: item.createdAt
                 )
+                .overlay(searchCardHighlightOverlay(cornerRadius: 10))
             } else {
                 ChatBubbleView(
                     role: .user(text: text, attachmentCount: attachments.count),
-                    createdAt: item.createdAt
+                    createdAt: item.createdAt,
+                    searchQuery: searchQuery,
+                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
                 )
                 .equatable()
             }
@@ -966,7 +1272,9 @@ struct ChatMessageRow: View {
                     avatarEmoji: resolvedAgent?.avatarEmoji,
                     agent: resolvedAgent,
                     signalTags: classification.tags,
-                    requiresDecision: classification.requiresDecision
+                    requiresDecision: classification.requiresDecision,
+                    searchQuery: searchQuery,
+                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
                 )
                 .equatable()
 
@@ -1056,6 +1364,7 @@ struct ChatMessageRow: View {
                     isCompleted: isCompleted,
                     onInspect: inspectRunAction
                 )
+                .overlay(searchCardHighlightOverlay(cornerRadius: 12))
             }
 
         case .reviewGate(let issueId, let title, let filesChanged, let additions, let deletions, let summary, let status):
@@ -1073,6 +1382,7 @@ struct ChatMessageRow: View {
                 onRequestChanges: requestChanges,
                 onInspect: inspectReviewAction
             )
+            .overlay(searchCardHighlightOverlay(cornerRadius: 12))
 
         case .blockerQuestion(let issueId, let prompt, let options, let selectedOption):
             BlockerAlertCard(
@@ -1091,6 +1401,7 @@ struct ChatMessageRow: View {
                     }
                 }
             )
+            .overlay(searchCardHighlightOverlay(cornerRadius: 12))
 
         case .wakeupDivider(let wakeupId, let fallbackTitle):
             let resolvedTitle = wakeupId.flatMap { chatStore.wakeup(withId: $0, in: thread.id)?.title }
@@ -1099,6 +1410,19 @@ struct ChatMessageRow: View {
                 title: resolvedTitle,
                 createdAt: item.createdAt
             )
+            .overlay(searchCardHighlightOverlay(cornerRadius: 10))
+        }
+    }
+
+    @ViewBuilder
+    private func searchCardHighlightOverlay(cornerRadius: CGFloat) -> some View {
+        if !searchQuery.isEmpty {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .strokeBorder(
+                    activeSearchOccurrenceIndex != nil ? Color.orange.opacity(0.85) : Color.yellow.opacity(0.65),
+                    lineWidth: activeSearchOccurrenceIndex != nil ? 2 : 1.25
+                )
+                .allowsHitTesting(false)
         }
     }
 
@@ -2871,6 +3195,506 @@ private struct UnanchoredWakeupsStrip: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .background(Color.accentColor.opacity(0.05))
+    }
+}
+
+// MARK: - In-Conversation Search Bar
+
+private struct ConversationSearchBar: View {
+    @Binding var query: String
+    let counterText: String
+    let hasMatches: Bool
+    let focusRequestToken: Int
+    let onPrevious: () -> Void
+    let onNext: () -> Void
+    let onDismiss: () -> Void
+
+    @FocusState private var isFieldFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                TextField("搜索当前会话消息…", text: $query)
+                    .textFieldStyle(.plain)
+                    #if os(iOS)
+                    .font(.callout)
+                    .submitLabel(.search)
+                    #else
+                    .font(.callout)
+                    #endif
+                    .focused($isFieldFocused)
+                    .onSubmit {
+                        onNext()
+                    }
+                    .onKeyPress(.escape) {
+                        onDismiss()
+                        return .handled
+                    }
+                    #if os(macOS)
+                    .onKeyPress(keys: [.return]) { press in
+                        if press.modifiers.contains(.shift) {
+                            onPrevious()
+                        } else {
+                            onNext()
+                        }
+                        return .handled
+                    }
+                    #endif
+
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        isFieldFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除关键词")
+                }
+            }
+            .padding(.horizontal, 8)
+            #if os(iOS)
+            .padding(.vertical, 6)
+            #else
+            .padding(.vertical, 5)
+            #endif
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+
+            Text(counterText)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(hasMatches ? Color.primary : Color.secondary)
+                .frame(minWidth: 42, alignment: .center)
+                .accessibilityLabel("匹配结果 \(counterText)")
+
+            HStack(spacing: 2) {
+                Button(action: onPrevious) {
+                    Image(systemName: "chevron.up")
+                        .font(.caption.weight(.semibold))
+                        #if os(iOS)
+                        .frame(width: 32, height: 32)
+                        #else
+                        .frame(width: 24, height: 24)
+                        #endif
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasMatches)
+                .accessibilityLabel("上一条")
+                #if os(macOS)
+                .help("上一条 (⇧↩)")
+                #endif
+
+                Button(action: onNext) {
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        #if os(iOS)
+                        .frame(width: 32, height: 32)
+                        #else
+                        .frame(width: 24, height: 24)
+                        #endif
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasMatches)
+                .accessibilityLabel("下一条")
+                #if os(macOS)
+                .help("下一条 (↩)")
+                #endif
+            }
+            .padding(.horizontal, 2)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    #if os(iOS)
+                    .frame(width: 32, height: 32)
+                    #else
+                    .frame(width: 24, height: 24)
+                    #endif
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭搜索")
+            #if os(macOS)
+            .help("关闭搜索 (Esc)")
+            #endif
+        }
+        .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+        .padding(.vertical, 6)
+        #if os(iOS)
+        .background(Color(.secondarySystemBackground))
+        #else
+        .background(.bar)
+        #endif
+        .onAppear {
+            isFieldFocused = true
+        }
+        .onChange(of: focusRequestToken) { _, _ in
+            isFieldFocused = true
+        }
+    }
+}
+
+// MARK: - Conversation Outline (macOS Minimap + Floating Overlay & Shared Tree)
+
+#if os(macOS)
+/// Slim right-edge vertical tick bar showing outline structure and current scroll position,
+/// with a wider accent tick for the active node and one-click toggle for the floating card.
+private struct ConversationOutlineMinimapBar: View {
+    let outline: ConversationOutline
+    let activeNodeId: UUID?
+    let isOverlayExpanded: Bool
+    let onToggleOverlay: () -> Void
+    let onSelectNode: (UUID) -> Void
+
+    @State private var isHovered = false
+    @State private var hoveredTickId: UUID?
+
+    private var displayedTicks: [ConversationOutlineTick] {
+        // Keep the minimap crisp even in very long sessions by sampling evenly if > 44 ticks,
+        // always retaining the active tick.
+        let all = outline.ticks
+        guard all.count > 44 else { return all }
+        let stride = max(1, all.count / 40)
+        var picked: [ConversationOutlineTick] = []
+        picked.reserveCapacity(44)
+        for (idx, tick) in all.enumerated() {
+            if idx == 0 || idx == all.count - 1 || idx.isMultiple(of: stride) || tick.messageId == activeNodeId {
+                picked.append(tick)
+            }
+        }
+        return picked
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Button(action: onToggleOverlay) {
+                Image(systemName: isOverlayExpanded ? "chevron.right" : "list.bullet.indent")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isOverlayExpanded ? Color.accentColor : Color.secondary)
+                    .frame(width: 20, height: 20)
+                    .background(
+                        isOverlayExpanded ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06),
+                        in: Circle()
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(isOverlayExpanded ? "收起会话目录" : "展开会话目录")
+
+            VStack(alignment: .trailing, spacing: 4) {
+                ForEach(displayedTicks) { tick in
+                    let isActive = tick.messageId == activeNodeId
+                    let isTickHovered = hoveredTickId == tick.messageId
+                    let tickWidth: CGFloat = isActive
+                        ? 16
+                        : (tick.isParent ? (isHovered ? 13 : 11) : (isHovered ? 9 : 6))
+                    let tickHeight: CGFloat = isActive ? 2.5 : (tick.isParent ? 2.0 : 1.5)
+
+                    Button {
+                        onSelectNode(tick.messageId)
+                    } label: {
+                        HStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            Capsule()
+                                .fill(
+                                    isActive
+                                        ? Color.accentColor
+                                        : (isTickHovered
+                                            ? Color.accentColor.opacity(0.75)
+                                            : (tick.isParent ? Color.primary.opacity(0.42) : Color.secondary.opacity(0.32)))
+                                )
+                                .frame(width: tickWidth, height: tickHeight)
+                        }
+                        .frame(width: 20, height: 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        if hovering {
+                            hoveredTickId = tick.messageId
+                        } else if hoveredTickId == tick.messageId {
+                            hoveredTickId = nil
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 2)
+            .background(
+                (isHovered || isOverlayExpanded) ? Color.primary.opacity(0.05) : Color.clear,
+                in: Capsule()
+            )
+            .onTapGesture {
+                if !isOverlayExpanded {
+                    onToggleOverlay()
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovered = hovering
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("会话目录刻度条")
+    }
+}
+
+/// Right-side floating overlay card for 「会话目录」 on macOS that overlays cleanly without
+/// squeezing the main message timeline width.
+private struct ConversationOutlineFloatingCard: View {
+    let outline: ConversationOutline
+    let activeNodeId: UUID?
+    let onSelectNode: (UUID) -> Void
+    let onCollapse: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(outline.sessionTitle.isEmpty ? "会话目录" : outline.sessionTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                Button(action: onCollapse) {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Color.primary.opacity(0.06), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("收起会话目录")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            ConversationOutlineTreeView(
+                outline: outline,
+                activeNodeId: activeNodeId,
+                showsHeaderTitle: false,
+                onSelectNode: onSelectNode
+            )
+        }
+        .frame(width: 296)
+        .frame(maxHeight: 460)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
+    }
+}
+#endif
+
+/// Structured navigation tree shared by the macOS floating overlay card and the iOS sheet.
+/// Matches the visual hierarchy: parent user turns with trailing participant avatars,
+/// and indented Agent child updates beneath a subtle vertical guide line with right-aligned relative time.
+private struct ConversationOutlineTreeView: View {
+    let outline: ConversationOutline
+    let activeNodeId: UUID?
+    var showsHeaderTitle: Bool = true
+    let onSelectNode: (UUID) -> Void
+
+    var body: some View {
+        if outline.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "list.bullet.indent")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                Text("当前会话暂无可索引的目录节点")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 140)
+            .padding()
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        if showsHeaderTitle {
+                            Text(outline.sessionTitle.isEmpty ? "会话目录" : outline.sessionTitle)
+                                .font(.headline)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .padding(.horizontal, 12)
+                                .padding(.top, 8)
+                        }
+
+                        ForEach(outline.parents) { parent in
+                            ConversationOutlineParentSection(
+                                parent: parent,
+                                activeNodeId: activeNodeId,
+                                onSelectNode: onSelectNode
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 10)
+                }
+                .onAppear {
+                    if let activeNodeId {
+                        proxy.scrollTo(activeNodeId, anchor: .center)
+                    }
+                }
+                .onChange(of: activeNodeId) { _, newId in
+                    guard let newId else { return }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        proxy.scrollTo(newId, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct ConversationOutlineParentSection: View {
+    let parent: ConversationOutlineParentNode
+    let activeNodeId: UUID?
+    let onSelectNode: (UUID) -> Void
+
+    private var isParentActive: Bool {
+        activeNodeId == parent.messageId
+    }
+
+    private var hasActiveChild: Bool {
+        parent.children.contains { $0.messageId == activeNodeId }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Button {
+                onSelectNode(parent.messageId)
+            } label: {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(parent.title)
+                        .font(.callout)
+                        .fontWeight(isParentActive ? .semibold : .medium)
+                        .foregroundStyle(isParentActive ? Color.accentColor : Color.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if !parent.participantAvatars.isEmpty {
+                        ConversationOutlineAvatarCluster(avatars: parent.participantAvatars)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    isParentActive ? Color.accentColor.opacity(0.12) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .id(parent.messageId)
+
+            if !parent.children.isEmpty {
+                HStack(alignment: .top, spacing: 0) {
+                    Rectangle()
+                        .fill(hasActiveChild ? Color.accentColor.opacity(0.42) : Color.primary.opacity(0.12))
+                        .frame(width: 1.5)
+                        .padding(.vertical, 4)
+                        .padding(.leading, 12)
+                        .padding(.trailing, 8)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        ForEach(parent.children) { child in
+                            let isChildActive = activeNodeId == child.messageId
+                            Button {
+                                onSelectNode(child.messageId)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    ConversationOutlineMiniAvatar(avatar: child.avatar, size: 16)
+
+                                    Text(child.summary)
+                                        .font(.caption)
+                                        .fontWeight(isChildActive ? .semibold : .regular)
+                                        .foregroundStyle(isChildActive ? Color.accentColor : Color.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    Text(child.relativeTimeText)
+                                        .font(.caption2)
+                                        .monospacedDigit()
+                                        .foregroundStyle(isChildActive ? Color.accentColor.opacity(0.85) : Color.secondary.opacity(0.75))
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 5)
+                                .background(
+                                    isChildActive ? Color.accentColor.opacity(0.12) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+                            .id(child.messageId)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct ConversationOutlineAvatarCluster: View {
+    let avatars: [ConversationOutlineAvatar]
+
+    var body: some View {
+        HStack(spacing: -5) {
+            ForEach(avatars.prefix(4)) { avatar in
+                ConversationOutlineMiniAvatar(avatar: avatar, size: 18)
+                    .overlay(
+                        Circle()
+                            .stroke(.background, lineWidth: 1.2)
+                    )
+            }
+        }
+        .fixedSize()
+    }
+}
+
+private struct ConversationOutlineMiniAvatar: View {
+    let avatar: ConversationOutlineAvatar
+    let size: CGFloat
+
+    var body: some View {
+        if avatar.isUser {
+            Image(systemName: avatar.symbol)
+                .font(.system(size: size * 0.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(Color.accentColor.opacity(0.85), in: Circle())
+        } else {
+            AgentAvatarView(
+                symbol: avatar.symbol,
+                status: nil,
+                size: size,
+                tint: .accentColor,
+                avatarUrl: avatar.avatarUrl,
+                avatarEmoji: avatar.avatarEmoji,
+                agent: nil,
+                enableHoverCard: false
+            )
+        }
     }
 }
 

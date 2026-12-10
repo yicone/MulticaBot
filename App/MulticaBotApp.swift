@@ -62,6 +62,20 @@ struct MulticaBotApp: App {
                 .environment(coordinator.webhookStore)
         }
         .defaultSize(width: 1200, height: 800)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("新建 Agent 会话") {
+                    NotificationCenter.default.post(name: .multicaNewAgentSession, object: nil)
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
+            CommandGroup(after: .textEditing) {
+                Button("在会话中搜索…") {
+                    NotificationCenter.default.post(name: .multicaFindInConversation, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+            }
+        }
 
         MenuBarExtra {
             MulticaMenuBarView(

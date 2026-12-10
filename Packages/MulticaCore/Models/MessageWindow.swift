@@ -41,4 +41,16 @@ public struct MessageWindow: Sendable, Equatable {
     public mutating func showEarlier() {
         minimumCount += Self.pageSize
     }
+
+    /// Expands the window just enough so `index` (in `0..<total`) is included in
+    /// `visibleRange(of: total)`. Returns `true` if the window expanded.
+    @discardableResult
+    public mutating func revealIndex(_ index: Int, total: Int) -> Bool {
+        guard total > 0, index >= 0, index < total else { return false }
+        let range = visibleRange(of: total)
+        guard index < range.lowerBound else { return false }
+        let needed = total - index
+        minimumCount = max(minimumCount, needed)
+        return true
+    }
 }

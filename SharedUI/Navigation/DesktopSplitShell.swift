@@ -31,6 +31,9 @@ struct DesktopSplitShell: View {
                 },
                 onSelectThread: { _ in
                     router.isShowingPendingDecisions = false
+                },
+                onNewAgentSession: {
+                    router.presentNewSessionSheet()
                 }
             )
             .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 320)
@@ -43,6 +46,14 @@ struct DesktopSplitShell: View {
                         .inspectorColumnWidth(min: 380, ideal: 640, max: 1000)
                 }
                 .toolbar {
+                    ToolbarItem {
+                        Button {
+                            router.presentNewSessionSheet()
+                        } label: {
+                            Label("新建 Agent 会话", systemImage: "square.and.pencil")
+                        }
+                        .help("新建 Agent 会话 (⌘N)")
+                    }
                     ToolbarItem {
                         Button {
                             router.isInspectorPresented.toggle()

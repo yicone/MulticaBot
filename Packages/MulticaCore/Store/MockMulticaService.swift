@@ -467,9 +467,31 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
     }
 
     public func fetchThreads() async throws -> [ChatThread] {
-        activeWorkspaceId == Self.sampleSelfHostedProfile.workspaceId
+        let workspaceId = activeWorkspaceId
+        let base = workspaceId == Self.sampleSelfHostedProfile.workspaceId
             ? Self.selfHostedThreads
             : Self.sampleThreads
+        let created = await simulationState.createdThreads(forWorkspaceId: workspaceId)
+        guard !created.isEmpty else { return base }
+        var seen = Set<String>()
+        return (created + base).filter { seen.insert($0.id).inserted }
+            .sorted { $0.lastActivityAt > $1.lastActivityAt }
+    }
+
+    public func createChatSession(agentId: String, title: String? = nil) async throws -> ChatThread {
+        let workspaceId = activeWorkspaceId
+        let agents = try await fetchAgents()
+        guard let agent = agents.first(where: { $0.id == agentId })
+            ?? (Self.sampleAgents + Self.selfHostedAgents).first(where: { $0.id == agentId }) else {
+            throw MulticaAPIError.notFound(message: "未找到指定的 Agent")
+        }
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = (cleanTitle?.isEmpty == false) ? cleanTitle! : agent.name
+        return await simulationState.createThread(
+            workspaceId: workspaceId,
+            agent: agent,
+            title: resolvedTitle
+        )
     }
 
     public func fetchMessages(for threadId: String) async throws -> [ChatMessageItem] {
@@ -487,11 +509,14 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         let trimmedPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachmentCount = attachments.count
         let delay = stepDelayNanoseconds
+        let createdThread = await simulationState.createdThread(withId: threadId)
         let allMockThreads = Self.sampleThreads + Self.selfHostedThreads
         let allMockAgents = Self.sampleAgents + Self.selfHostedAgents
-        let primaryAgent = allMockThreads
-            .first(where: { $0.id == threadId })?
-            .primaryAgent ?? allMockAgents[0]
+        let primaryAgent = createdThread?.primaryAgent
+            ?? allMockThreads
+                .first(where: { $0.id == threadId })?
+                .primaryAgent
+            ?? allMockAgents[0]
 
         let agentId = primaryAgent.id
         let agentName = primaryAgent.name
@@ -698,11 +723,14 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         let trimmedPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachmentCount = attachments.count
         let delay = stepDelayNanoseconds
+        let createdThread = await simulationState.createdThread(withId: threadId)
         let allMockThreads = Self.sampleThreads + Self.selfHostedThreads
         let allMockAgents = Self.sampleAgents + Self.selfHostedAgents
-        let primaryAgent = allMockThreads
-            .first(where: { $0.id == threadId })?
-            .primaryAgent ?? allMockAgents[0]
+        let primaryAgent = createdThread?.primaryAgent
+            ?? allMockThreads
+                .first(where: { $0.id == threadId })?
+                .primaryAgent
+            ?? allMockAgents[0]
 
         let agentId = primaryAgent.id
         let agentName = primaryAgent.name
@@ -893,14 +921,48 @@ private actor MockSimulationState {
 
     private let sessionTag: String
     private var nextRunSequence: Int = 0
+    private var nextSessionSequence: Int = 0
     private var nextIssueNumber: Int
     private var titles: [String: String] = [:]
     private var runsById: [String: ActiveRun] = [:]
     private var latestActiveRunIdByThread: [String: String] = [:]
+    private var createdThreadsByWorkspace: [String: [ChatThread]] = [:]
 
     init() {
         self.sessionTag = String(UUID().uuidString.prefix(6)).lowercased()
         self.nextIssueNumber = Int.random(in: 2000...8999)
+    }
+
+    func createThread(workspaceId: String, agent: AgentContact, title: String) -> ChatThread {
+        nextSessionSequence += 1
+        let sessionId = "mock-session-\(sessionTag)-\(nextSessionSequence)"
+        let thread = ChatThread(
+            id: ChatThread.directChatThreadId(sessionId: sessionId),
+            title: title,
+            isGroup: false,
+            kind: .directChat,
+            participants: [agent],
+            activeIssueId: nil,
+            issueIdentifier: nil,
+            unreadCount: 0,
+            lastActivityAt: Date(),
+            isPinned: false
+        )
+        createdThreadsByWorkspace[workspaceId, default: []].insert(thread, at: 0)
+        return thread
+    }
+
+    func createdThreads(forWorkspaceId workspaceId: String) -> [ChatThread] {
+        createdThreadsByWorkspace[workspaceId] ?? []
+    }
+
+    func createdThread(withId threadId: String) -> ChatThread? {
+        for list in createdThreadsByWorkspace.values {
+            if let match = list.first(where: { $0.id == threadId }) {
+                return match
+            }
+        }
+        return nil
     }
 
     func allocateRun(threadId: String, title: String, runMessageId: UUID) -> (runId: String, issueId: String) {

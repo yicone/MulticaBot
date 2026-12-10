@@ -1,6 +1,11 @@
 import SwiftUI
 import MulticaCore
 
+extension Notification.Name {
+    static let multicaNewAgentSession = Notification.Name("MulticaBot.newAgentSession")
+    static let multicaFindInConversation = Notification.Name("MulticaBot.findInConversation")
+}
+
 enum MainTab: Hashable {
     case chats
     case agents
@@ -40,8 +45,22 @@ final class MainShellRouter {
     /// Drives the iOS full-screen diff sheet.
     var diffSheetContext: ReviewDiffContext?
 
-    /// Thread whose composer should take focus (Request Changes).
+    /// Presents the 「新建 Agent 会话」 creation sheet on macOS and iOS.
+    var isShowingNewSessionSheet = false
+
+    /// Bumped when the user invokes in-conversation search (e.g. `⌘F` on macOS).
+    private(set) var conversationSearchRequestCount = 0
+
+    /// Thread whose composer should take focus (Request Changes / New Session).
     var composerFocusThreadId: String?
+
+    func presentNewSessionSheet() {
+        isShowingNewSessionSheet = true
+    }
+
+    func requestConversationSearch() {
+        conversationSearchRequestCount += 1
+    }
 
     func showPendingDecisions() {
         #if os(iOS)

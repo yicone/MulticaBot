@@ -56,9 +56,22 @@ public struct MainRootView: View {
             .environment(coordinator?.webhookStore ?? fallbackWebhookStore)
             #if os(macOS)
             .environment(\.agentHoverCardContext, hoverCardContext)
+            .onReceive(NotificationCenter.default.publisher(for: .multicaNewAgentSession)) { _ in
+                router.presentNewSessionSheet()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .multicaFindInConversation)) { _ in
+                router.requestConversationSearch()
+            }
             #endif
             .environment(\.multicaOpenAction, openInMulticaAction)
             .multicaAppLaunchAlerts(launcher: appLauncher)
+            .sheet(isPresented: $router.isShowingNewSessionSheet) {
+                NewAgentSessionSheet(
+                    chatStore: chatStore,
+                    agentStore: agentStore,
+                    router: router
+                )
+            }
             .onChange(of: workspace.activeProfileId) { oldId, newId in
                 guard oldId != newId else { return }
                 resetNavigationForWorkspaceSwitch()
