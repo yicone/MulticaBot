@@ -99,6 +99,12 @@ public struct MainRootView: View {
             .onChange(of: ShellDeepLinkCenter.shared.pending) {
                 consumeDeepLink()
             }
+            .environment(\.multicaImageRequestBuilder, {
+                guard let client = coordinator?.apiClient else { return nil }
+                return { urlString in
+                    await client.authenticatedImageRequest(for: urlString)
+                }
+            }())
             .onOpenURL { url in
                 if let link = ShellDeepLink(url: url) {
                     ShellDeepLinkCenter.shared.open(link)
@@ -130,6 +136,7 @@ public struct MainRootView: View {
         MessageRenderCache.shared.clearAll()
         InlineMarkdown.clearAll()
         AgentAvatarImageCache.shared.clearAll()
+        MarkdownImageCache.shared.clearAll()
     }
     #endif
 

@@ -466,15 +466,40 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
             : Self.sampleRuntimes
     }
 
+    public static let sampleProjects: [MulticaProject] = [
+        MulticaProject(id: "proj-agent-atlas", name: "Agent Atlas", icon: "🧭", status: "active"),
+        MulticaProject(id: "proj-product-watch", name: "独立产品观察", icon: "folder", status: "active"),
+        MulticaProject(id: "proj-9router", name: "9router", icon: "folder", status: "active"),
+        MulticaProject(id: "proj-multica-bot", name: "MulticaBot", icon: "sparkles", status: "active"),
+    ]
+
+    public func fetchProjects() async throws -> [MulticaProject] {
+        Self.sampleProjects
+    }
+
+    public func updateChatSessionProject(sessionId: String, projectId: String?) async throws {
+        await simulationState.setProjectId(projectId, forSessionId: sessionId)
+    }
+
     public func fetchThreads() async throws -> [ChatThread] {
         let workspaceId = activeWorkspaceId
         let base = workspaceId == Self.sampleSelfHostedProfile.workspaceId
             ? Self.selfHostedThreads
             : Self.sampleThreads
         let created = await simulationState.createdThreads(forWorkspaceId: workspaceId)
-        guard !created.isEmpty else { return base }
+        let projectOverrides = await simulationState.allProjectOverrides()
         var seen = Set<String>()
-        return (created + base).filter { seen.insert($0.id).inserted }
+        return (created + base)
+            .filter { seen.insert($0.id).inserted }
+            .map { thread in
+                let key = ChatThread.extractResourceId(from: thread.id)
+                if let override = projectOverrides[key] {
+                    var copy = thread
+                    copy.projectId = override
+                    return copy
+                }
+                return thread
+            }
             .sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
 
@@ -927,6 +952,7 @@ private actor MockSimulationState {
     private var runsById: [String: ActiveRun] = [:]
     private var latestActiveRunIdByThread: [String: String] = [:]
     private var createdThreadsByWorkspace: [String: [ChatThread]] = [:]
+    private var projectIdBySessionId: [String: String?] = [:]
 
     init() {
         self.sessionTag = String(UUID().uuidString.prefix(6)).lowercased()
@@ -954,6 +980,15 @@ private actor MockSimulationState {
 
     func createdThreads(forWorkspaceId workspaceId: String) -> [ChatThread] {
         createdThreadsByWorkspace[workspaceId] ?? []
+    }
+
+    func setProjectId(_ projectId: String?, forSessionId sessionId: String) {
+        let key = ChatThread.extractResourceId(from: sessionId)
+        projectIdBySessionId[key] = projectId
+    }
+
+    func allProjectOverrides() -> [String: String?] {
+        projectIdBySessionId
     }
 
     func createdThread(withId threadId: String) -> ChatThread? {

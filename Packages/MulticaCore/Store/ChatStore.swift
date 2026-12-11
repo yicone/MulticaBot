@@ -94,6 +94,10 @@ public final class ChatStore {
     public private(set) var quickActionsByMessageId: [UUID: [ChatQuickAction]] = [:]
     /// Direct Chat wakeup promises keyed by thread id (`GET /api/chat/sessions/{id}/wakeups`).
     public private(set) var wakeupsByThread: [String: [ChatWakeupItem]] = [:]
+    /// Workspace projects available for Direct Chat Project Context selection (`GET /api/projects`).
+    public private(set) var projects: [MulticaProject] = []
+    /// Thread IDs currently persisting a Project Context change (`PATCH /api/chat/sessions/{id}`).
+    public private(set) var updatingProjectThreadIds: Set<String> = []
     /// Wakeup IDs currently executing a cancel/retry mutation.
     public private(set) var mutatingWakeupIds: Set<String> = []
     /// Non-destructive "仅看需决策" filter for the sidebar / mobile thread list.
@@ -514,6 +518,51 @@ public final class ChatStore {
         composerDraftByThread[threadId] = text
     }
 
+    /// Loads workspace projects (`GET /api/projects`) for the Project Context picker.
+    public func loadProjects() async {
+        if let fetched = try? await service.fetchProjects() {
+            projects = fetched
+        }
+    }
+
+    /// Resolves the bound `MulticaProject` for `thread` if its `projectId` matches a loaded project.
+    public func project(for thread: ChatThread) -> MulticaProject? {
+        guard let projectId = thread.projectId, !projectId.isEmpty else { return nil }
+        return projects.first(where: { $0.id == projectId })
+    }
+
+    /// Optimistically binds or clears `projectId` on a Direct Chat thread and persists it via
+    /// `PATCH /api/chat/sessions/{id}`. Reverts and surfaces an error if the request fails.
+    @discardableResult
+    public func updateThreadProject(_ projectId: String?, for threadId: String) async -> Bool {
+        guard let index = threads.firstIndex(where: { $0.id == threadId }),
+              threads[index].kind != .issue else {
+            return false
+        }
+        let normalizedProjectId = projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetId = (normalizedProjectId?.isEmpty == false) ? normalizedProjectId : nil
+        let previousProjectId = threads[index].projectId
+        guard previousProjectId != targetId else { return true }
+
+        threads[index].projectId = targetId
+        updatingProjectThreadIds.insert(threadId)
+        defer { updatingProjectThreadIds.remove(threadId) }
+
+        do {
+            try await service.updateChatSessionProject(
+                sessionId: ChatThread.extractResourceId(from: threadId),
+                projectId: targetId
+            )
+            return true
+        } catch {
+            if let revertIndex = threads.firstIndex(where: { $0.id == threadId }) {
+                threads[revertIndex].projectId = previousProjectId
+            }
+            recordErrorIfNeeded(error)
+            return false
+        }
+    }
+
     public func selectThread(_ threadId: String) {
         let previousThreadId = selectedThreadId
         if let previousThreadId, previousThreadId != threadId {
@@ -641,6 +690,9 @@ public final class ChatStore {
             let fetchedThreads = try await service.fetchThreads()
             guard generation == loadGeneration else { return }
             threads = fetchedThreads
+            if let fetchedProjects = try? await service.fetchProjects(), generation == loadGeneration {
+                projects = fetchedProjects
+            }
 
             if selectedThreadId == nil || !fetchedThreads.contains(where: { $0.id == selectedThreadId }) {
                 selectedThreadId = fetchedThreads.first?.id

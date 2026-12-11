@@ -20,6 +20,8 @@ public struct ChatThread: Identifiable, Codable, Sendable, Hashable {
     public var lastActivityAt: Date
     /// Whether this thread is pinned in Multica (sorted first within Agent 会话).
     public var isPinned: Bool
+    /// Optional Multica Project Context ID (`project_id`) bound to a Direct Chat session.
+    public var projectId: String?
 
     public var primaryAgent: AgentContact? {
         participants.first
@@ -69,7 +71,8 @@ public struct ChatThread: Identifiable, Codable, Sendable, Hashable {
         issueIdentifier: String? = nil,
         unreadCount: Int = 0,
         lastActivityAt: Date = Date(),
-        isPinned: Bool = false
+        isPinned: Bool = false,
+        projectId: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -87,6 +90,7 @@ public struct ChatThread: Identifiable, Codable, Sendable, Hashable {
         self.unreadCount = unreadCount
         self.lastActivityAt = lastActivityAt
         self.isPinned = isPinned
+        self.projectId = projectId
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -100,6 +104,7 @@ public struct ChatThread: Identifiable, Codable, Sendable, Hashable {
         case unreadCount
         case lastActivityAt
         case isPinned
+        case projectId
     }
 
     public init(from decoder: any Decoder) throws {
@@ -117,6 +122,7 @@ public struct ChatThread: Identifiable, Codable, Sendable, Hashable {
         self.unreadCount = try container.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0
         self.lastActivityAt = try container.decodeIfPresent(Date.self, forKey: .lastActivityAt) ?? Date()
         self.isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        self.projectId = try container.decodeIfPresent(String.self, forKey: .projectId)
     }
 }
 

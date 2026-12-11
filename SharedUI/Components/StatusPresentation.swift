@@ -143,10 +143,27 @@ enum InlineMarkdown {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
+        var resolved: AttributedString
         if let parsed = try? AttributedString(markdown: source, options: options) {
-            return parsed
+            resolved = parsed
+        } else {
+            resolved = AttributedString(MessageTextSanitizer.normalizeRedundantMailtoLinks(source))
         }
-        return AttributedString(MessageTextSanitizer.normalizeRedundantMailtoLinks(source))
+        styleCustomLinks(in: &resolved, onAccentBackground: false)
+        return resolved
+    }
+
+    private static func styleCustomLinks(in attributed: inout AttributedString, onAccentBackground: Bool) {
+        for run in attributed.runs {
+            guard let link = run.link else { continue }
+            if link.scheme?.lowercased() == "mention" {
+                attributed[run.range].foregroundColor = onAccentBackground ? .white : .accentColor
+                attributed[run.range].inlinePresentationIntent = .stronglyEmphasized
+            } else if onAccentBackground {
+                attributed[run.range].foregroundColor = .white
+                attributed[run.range].underlineStyle = .single
+            }
+        }
     }
 
     /// Inline-only Markdown (bold, code, links) that keeps the author's line breaks.
@@ -163,7 +180,7 @@ enum InlineMarkdown {
     }
 
     /// Inline Markdown for the accent-colored user bubble, ensuring clickable links
-    /// (including `mailto:` addresses) render in high-contrast underlined white rather than blue-on-blue.
+    /// (including `mailto:` and `mention://` addresses) render in high-contrast white.
     static func attributedForUserBubble(_ source: String) -> AttributedString {
         guard !source.isEmpty else { return AttributedString() }
         let key = source as NSString
@@ -171,10 +188,7 @@ enum InlineMarkdown {
             return cached.value
         }
         var result = attributed(source)
-        for run in result.runs where run.link != nil {
-            result[run.range].foregroundColor = .white
-            result[run.range].underlineStyle = .single
-        }
+        styleCustomLinks(in: &result, onAccentBackground: true)
         userBubbleCache.setObject(AttributedBox(result), forKey: key, cost: max(1, source.utf8.count * 4))
         return result
     }
@@ -219,5 +233,18 @@ enum InlineMarkdown {
         }
 
         return (result, matchCount)
+    }
+}
+
+// MARK: - Authenticated Image Request Environment
+
+struct MulticaImageRequestBuilderKey: EnvironmentKey {
+    static let defaultValue: (@Sendable (String) async -> URLRequest?)? = nil
+}
+
+extension EnvironmentValues {
+    var multicaImageRequestBuilder: (@Sendable (String) async -> URLRequest?)? {
+        get { self[MulticaImageRequestBuilderKey.self] }
+        set { self[MulticaImageRequestBuilderKey.self] = newValue }
     }
 }

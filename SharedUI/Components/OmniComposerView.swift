@@ -2,6 +2,8 @@ import SwiftUI
 import MulticaCore
 #if os(macOS)
 import AppKit
+#elseif os(iOS)
+import UIKit
 #endif
 
 public enum ComposerAttachmentSource: String, Sendable, CaseIterable, Identifiable {
@@ -44,17 +46,24 @@ public struct OmniComposerView: View {
     private let agentName: String?
     private let mentionCandidates: [MentionSuggestion]
     @Binding private var focusRequested: Bool
+    private let showProjectContext: Bool
+    private let selectedProject: MulticaProject?
+    private let availableProjects: [MulticaProject]
+    private let isUpdatingProject: Bool
+    private let onSelectProject: ((String?) -> Void)?
     private let attachmentPicker: (@MainActor (ComposerAttachmentSource) async -> [URL])?
     private let onVoiceInput: (() -> Void)?
     private let onSend: ([URL]) -> Void
 
-    @FocusState private var isFocused: Bool
+    @State private var isComposerFocused = false
     @State private var attachments: [URL] = []
     @State private var highlightedIndex = 0
     @State private var dismissedToken: String?
     @State private var notice: String?
     @State private var isVoicePlaceholderActive = false
     @State private var moveCaretToEndToken = 0
+    @State private var focusCommandToken = 0
+    @State private var resignFocusCommandToken = 0
 
     public init(
         text: Binding<String>,
@@ -64,6 +73,11 @@ public struct OmniComposerView: View {
         agentName: String? = nil,
         mentionCandidates: [MentionSuggestion] = [],
         focusRequested: Binding<Bool> = .constant(false),
+        showProjectContext: Bool = false,
+        selectedProject: MulticaProject? = nil,
+        availableProjects: [MulticaProject] = [],
+        isUpdatingProject: Bool = false,
+        onSelectProject: ((String?) -> Void)? = nil,
         attachmentPicker: (@MainActor (ComposerAttachmentSource) async -> [URL])? = nil,
         onVoiceInput: (() -> Void)? = nil,
         onSend: @escaping ([URL]) -> Void
@@ -75,6 +89,11 @@ public struct OmniComposerView: View {
         self.agentName = agentName
         self.mentionCandidates = mentionCandidates
         self._focusRequested = focusRequested
+        self.showProjectContext = showProjectContext
+        self.selectedProject = selectedProject
+        self.availableProjects = availableProjects
+        self.isUpdatingProject = isUpdatingProject
+        self.onSelectProject = onSelectProject
         self.attachmentPicker = attachmentPicker
         self.onVoiceInput = onVoiceInput
         self.onSend = onSend
@@ -109,6 +128,15 @@ public struct OmniComposerView: View {
         let suggestions = visibleSuggestions
 
         VStack(alignment: .leading, spacing: 6) {
+            if showProjectContext, let onSelectProject {
+                ProjectContextPill(
+                    selectedProject: selectedProject,
+                    projects: availableProjects,
+                    isUpdating: isUpdatingProject,
+                    onSelectProject: onSelectProject
+                )
+            }
+
             if !attachments.isEmpty {
                 ComposerAttachmentStrip(attachments: attachments) { url in
                     attachments.removeAll { $0 == url }
@@ -123,19 +151,28 @@ public struct OmniComposerView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 ComposerAccessoryButtons(
                     isVoiceActive: isVoicePlaceholderActive,
-                    isKeyboardFocused: isFocused,
+                    isKeyboardFocused: isComposerFocused,
                     onPickAttachment: pickAttachment,
                     onVoice: toggleVoice,
-                    onDismissKeyboard: { isFocused = false }
+                    onDismissKeyboard: {
+                        resignFocusCommandToken += 1
+                    }
                 )
 
                 ComposerTextInput(
                     text: $text,
                     placeholder: placeholder,
                     isHighlighted: isAgentRunning || isChangeRequestMode,
-                    isFocused: $isFocused,
+                    isFocused: $isComposerFocused,
+                    focusCommandToken: focusCommandToken,
+                    resignFocusCommandToken: resignFocusCommandToken,
                     moveCaretToEndToken: moveCaretToEndToken,
-                    onKeyPress: handleKeyPress
+                    hasVisibleSuggestions: !suggestions.isEmpty,
+                    onSpecialKey: handleSpecialKey,
+                    onCommandReturn: send,
+                    onPasteImages: { urls in
+                        attachments.append(contentsOf: urls.filter { !attachments.contains($0) })
+                    }
                 )
 
                 ComposerSendButton(
@@ -147,7 +184,7 @@ public struct OmniComposerView: View {
             }
 
             #if os(macOS)
-            Text("⌘↩ 发送 · ↩ 换行 · @ 提及 Agent / Skill")
+            Text("⌘↩ 发送 · ↩ 换行 · ⌘V 粘贴图片 · @ 提及 Agent / Skill")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
             #endif
@@ -186,7 +223,7 @@ public struct OmniComposerView: View {
             // Lets a pending draft prefill and any navigation push land before focusing.
             try? await Task.sleep(for: Self.focusDelay)
             guard !Task.isCancelled else { return }
-            isFocused = true
+            focusCommandToken += 1
             moveCaretToEndToken += 1
             focusRequested = false
         }
@@ -216,30 +253,28 @@ public struct OmniComposerView: View {
 
     private func accept(_ suggestion: MentionSuggestion) {
         text = MentionQuery.completing(text, with: suggestion)
-        isFocused = true
+        focusCommandToken += 1
+        moveCaretToEndToken += 1
     }
 
-    private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
+    private func handleSpecialKey(_ key: ComposerSpecialKey) -> Bool {
         let suggestions = visibleSuggestions
-        guard !suggestions.isEmpty else { return .ignored }
+        guard !suggestions.isEmpty else { return false }
         let current = min(highlightedIndex, suggestions.count - 1)
 
-        switch press.key {
+        switch key {
         case .upArrow:
             highlightedIndex = (current - 1 + suggestions.count) % suggestions.count
-            return .handled
+            return true
         case .downArrow:
             highlightedIndex = (current + 1) % suggestions.count
-            return .handled
-        case .return, .tab:
-            guard !press.modifiers.contains(.command) else { return .ignored }
+            return true
+        case .returnKey, .tab:
             accept(suggestions[current])
-            return .handled
+            return true
         case .escape:
             dismissedToken = activeToken
-            return .handled
-        default:
-            return .ignored
+            return true
         }
     }
 
@@ -266,23 +301,259 @@ public struct OmniComposerView: View {
 
 // MARK: - Subviews
 
+private enum ComposerSpecialKey {
+    case upArrow
+    case downArrow
+    case returnKey
+    case tab
+    case escape
+}
+
+// MARK: - Project Context Pill & Searchable Selector
+
+private struct ProjectContextPill: View {
+    let selectedProject: MulticaProject?
+    let projects: [MulticaProject]
+    let isUpdating: Bool
+    let onSelectProject: (String?) -> Void
+
+    @State private var isPresentingPicker = false
+    @State private var searchText = ""
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button {
+                searchText = ""
+                isPresentingPicker = true
+            } label: {
+                HStack(spacing: 5) {
+                    projectIconView(for: selectedProject)
+                    Text(selectedProject?.name ?? "No project")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    if isUpdating {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                }
+                .foregroundStyle(selectedProject != nil ? .primary : .secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Change project context")
+            .accessibilityLabel(selectedProject.map { "项目上下文：\($0.name)" } ?? "选择项目上下文")
+
+            if selectedProject != nil {
+                Button {
+                    onSelectProject(nil)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(2)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("清除项目上下文")
+                .accessibilityLabel("清除项目上下文")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Color.secondary.opacity(0.12), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        #if os(macOS)
+        .popover(isPresented: $isPresentingPicker, arrowEdge: .top) {
+            ProjectContextPickerPopover(
+                selectedProjectId: selectedProject?.id,
+                projects: projects,
+                searchText: $searchText
+            ) { projectId in
+                isPresentingPicker = false
+                onSelectProject(projectId)
+            }
+            .frame(width: 240, height: 280)
+        }
+        #else
+        .sheet(isPresented: $isPresentingPicker) {
+            NavigationStack {
+                ProjectContextPickerPopover(
+                    selectedProjectId: selectedProject?.id,
+                    projects: projects,
+                    searchText: $searchText
+                ) { projectId in
+                    isPresentingPicker = false
+                    onSelectProject(projectId)
+                }
+                .navigationTitle("Project Context")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { isPresentingPicker = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private func projectIconView(for project: MulticaProject?) -> some View {
+        if let icon = project?.icon, !icon.isEmpty {
+            if icon.unicodeScalars.first?.properties.isEmojiPresentation == true || icon.count == 1 {
+                Text(icon)
+                    .font(.caption)
+            } else {
+                Image(systemName: icon)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            Image(systemName: project != nil ? "folder.fill" : "folder")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct ProjectContextPickerPopover: View {
+    let selectedProjectId: String?
+    let projects: [MulticaProject]
+    @Binding var searchText: String
+    let onSelect: (String?) -> Void
+
+    private var filteredProjects: [MulticaProject] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return projects }
+        return projects.filter { $0.name.localizedCaseInsensitiveContains(query) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Search projects...", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    projectRow(
+                        title: "No project",
+                        icon: nil,
+                        isSelected: selectedProjectId == nil
+                    ) {
+                        onSelect(nil)
+                    }
+
+                    ForEach(filteredProjects) { project in
+                        projectRow(
+                            title: project.name,
+                            icon: project.icon,
+                            isSelected: selectedProjectId == project.id
+                        ) {
+                            onSelect(project.id)
+                        }
+                    }
+
+                    if filteredProjects.isEmpty && !searchText.isEmpty {
+                        Text("无匹配项目")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                    }
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    private func projectRow(
+        title: String,
+        icon: String?,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if let icon, !icon.isEmpty {
+                    if icon.unicodeScalars.first?.properties.isEmojiPresentation == true || icon.count == 1 {
+                        Text(icon)
+                            .font(.callout)
+                            .frame(width: 18)
+                    } else {
+                        Image(systemName: icon)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18)
+                    }
+                } else {
+                    Image(systemName: title == "No project" ? "folder" : "folder.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18)
+                }
+
+                Text(title)
+                    .font(.callout)
+                    .lineLimit(1)
+                    .foregroundStyle(.primary)
+
+                Spacer(minLength: 4)
+
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - IME-Safe Composer Text Input (macOS NSTextView / iOS UITextView)
+
 private struct ComposerTextInput: View {
     @Binding var text: String
     let placeholder: String
     let isHighlighted: Bool
-    var isFocused: FocusState<Bool>.Binding
+    @Binding var isFocused: Bool
+    let focusCommandToken: Int
+    let resignFocusCommandToken: Int
     let moveCaretToEndToken: Int
-    let onKeyPress: (KeyPress) -> KeyPress.Result
+    let hasVisibleSuggestions: Bool
+    let onSpecialKey: (ComposerSpecialKey) -> Bool
+    let onCommandReturn: () -> Void
+    let onPasteImages: ([URL]) -> Void
 
-    /// Matches the text container insets `TextEditor` applies on each platform, so the
-    /// hidden sizing text and the placeholder line up with the editable text.
+    @State private var isComposingMarkedText = false
+
     #if os(iOS)
     private static let textInsets = EdgeInsets(top: 8, leading: 5, bottom: 8, trailing: 5)
     #else
-    private static let textInsets = EdgeInsets(top: 0, leading: 5, bottom: 0, trailing: 5)
+    private static let textInsets = EdgeInsets(top: 4, leading: 5, bottom: 4, trailing: 5)
     #endif
 
-    /// A trailing newline has no height of its own in `Text`, so pad it to reserve the line.
     private var sizingText: String {
         if text.isEmpty { return " " }
         return text.hasSuffix("\n") ? text + " " : text
@@ -290,10 +561,8 @@ private struct ComposerTextInput: View {
 
     private var borderColor: Color {
         if isHighlighted { return .orange.opacity(0.60) }
-        return isFocused.wrappedValue ? Color.accentColor.opacity(0.45) : .clear
+        return isFocused ? Color.accentColor.opacity(0.45) : .clear
     }
-
-    @State private var lastAppliedCaretToken = 0
 
     var body: some View {
         Text(sizingText)
@@ -303,27 +572,37 @@ private struct ComposerTextInput: View {
             .padding(Self.textInsets)
             .hidden()
             .overlay {
-                #if os(iOS)
-                if #available(iOS 18.0, *) {
-                    SelectableComposerTextEditor(
-                        text: $text,
-                        placeholder: placeholder,
-                        isFocused: isFocused,
-                        moveCaretToEndToken: moveCaretToEndToken,
-                        onKeyPress: onKeyPress
-                    )
-                } else {
-                    plainTextEditor
-                }
+                #if os(macOS)
+                MacComposerTextView(
+                    text: $text,
+                    isFocused: $isFocused,
+                    isComposingMarkedText: $isComposingMarkedText,
+                    focusCommandToken: focusCommandToken,
+                    resignFocusCommandToken: resignFocusCommandToken,
+                    moveCaretToEndToken: moveCaretToEndToken,
+                    hasVisibleSuggestions: hasVisibleSuggestions,
+                    onSpecialKey: onSpecialKey,
+                    onCommandReturn: onCommandReturn,
+                    onPasteImages: onPasteImages
+                )
+                .accessibilityLabel("消息输入框")
+                .accessibilityHint(placeholder)
                 #else
-                // On macOS, always use plain `TextEditor(text:)` without a `selection:` binding.
-                // Binding `TextSelection?` on macOS 15+ resets `NSTextView.selectedRange` to 0 on
-                // every `@Observable` text write, reversing typed characters and breaking IME.
-                plainTextEditor
+                IOSComposerTextView(
+                    text: $text,
+                    isFocused: $isFocused,
+                    isComposingMarkedText: $isComposingMarkedText,
+                    focusCommandToken: focusCommandToken,
+                    resignFocusCommandToken: resignFocusCommandToken,
+                    moveCaretToEndToken: moveCaretToEndToken,
+                    onPasteImages: onPasteImages
+                )
+                .accessibilityLabel("消息输入框")
+                .accessibilityHint(placeholder)
                 #endif
             }
             .overlay(alignment: .topLeading) {
-                if text.isEmpty {
+                if text.isEmpty && !isComposingMarkedText {
                     Text(placeholder)
                         .font(.body)
                         .foregroundStyle(.tertiary)
@@ -333,81 +612,412 @@ private struct ComposerTextInput: View {
                 }
             }
             .padding(.horizontal, 6)
-            .padding(.vertical, 6)
+            .padding(.vertical, 4)
             .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
                     .strokeBorder(borderColor, lineWidth: 1)
             )
     }
+}
 
-    private var plainTextEditor: some View {
-        TextEditor(text: $text)
-            .font(.body)
-            .scrollContentBackground(.hidden)
-            .scrollIndicators(.never)
-            .focused(isFocused)
-            .onKeyPress(
-                keys: [.upArrow, .downArrow, .return, .tab, .escape],
-                action: onKeyPress
-            )
-            .accessibilityLabel("消息输入框")
-            .accessibilityHint(placeholder)
-            #if os(macOS)
-            .onChange(of: moveCaretToEndToken) { _, newToken in
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(25))
-                    guard let textView = NSApp.keyWindow?.firstResponder as? NSTextView else {
-                        return
-                    }
-                    guard ComposerCaretPolicy.shouldApplyProgrammaticCaretMove(
-                        requestedToken: newToken,
-                        lastAppliedToken: lastAppliedCaretToken,
-                        hasMarkedText: textView.hasMarkedText()
-                    ) else {
-                        return
-                    }
-                    lastAppliedCaretToken = newToken
-                    let end = ComposerCaretPolicy.endCaretUTF16Location(for: textView.string)
-                    let range = NSRange(location: end, length: 0)
-                    textView.setSelectedRange(range)
-                    textView.scrollRangeToVisible(range)
+#if os(macOS)
+private final class MulticaComposerNSTextView: NSTextView {
+    var onSpecialKey: ((ComposerSpecialKey) -> Bool)?
+    var onCommandReturn: (() -> Void)?
+    var onPasteImages: (([URL]) -> Void)?
+    var onFocusChanged: ((Bool) -> Void)?
+    var onMarkedTextChanged: ((Bool) -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let result = super.becomeFirstResponder()
+        if result { onFocusChanged?(true) }
+        return result
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let result = super.resignFirstResponder()
+        if result { onFocusChanged?(false) }
+        return result
+    }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        onMarkedTextChanged?(hasMarkedText())
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        onMarkedTextChanged?(hasMarkedText())
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // Never intercept keys while CJK IME composition is active!
+        if !hasMarkedText() {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            // Cmd+Return sends the message.
+            if flags.contains(.command), event.keyCode == 36 || event.keyCode == 76 {
+                onCommandReturn?()
+                return
+            }
+            if flags.isEmpty {
+                switch event.keyCode {
+                case 126: // Up arrow
+                    if onSpecialKey?(.upArrow) == true { return }
+                case 125: // Down arrow
+                    if onSpecialKey?(.downArrow) == true { return }
+                case 36, 76: // Return / Enter
+                    if onSpecialKey?(.returnKey) == true { return }
+                case 48: // Tab
+                    if onSpecialKey?(.tab) == true { return }
+                case 53: // Escape
+                    if onSpecialKey?(.escape) == true { return }
+                default:
+                    break
                 }
             }
-            #endif
+        }
+        super.keyDown(with: event)
+    }
+
+    override func paste(_ sender: Any?) {
+        let pastedImageURLs = Self.extractImages(from: NSPasteboard.general)
+        if !pastedImageURLs.isEmpty {
+            onPasteImages?(pastedImageURLs)
+            return
+        }
+        super.paste(sender)
+    }
+
+    private static func extractImages(from pasteboard: NSPasteboard) -> [URL] {
+        // 1. Check copied image file URLs (e.g. Finder copy of .png/.jpg)
+        if let fileURLs = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] {
+            let imageFiles = fileURLs.filter { ComposerPasteboardImageHelper.isImageFileURL($0) }
+            if !imageFiles.isEmpty {
+                return imageFiles
+            }
+        }
+
+        // 2. Check raw PNG / TIFF / image data (e.g. macOS screenshot Cmd+Ctrl+Shift+4)
+        let preferredTypes: [(NSPasteboard.PasteboardType, String)] = [
+            (.png, "png"),
+            (NSPasteboard.PasteboardType("public.jpeg"), "jpg"),
+            (.tiff, "tiff"),
+        ]
+        for (type, ext) in preferredTypes {
+            if let data = pasteboard.data(forType: type), !data.isEmpty {
+                let outputData: Data
+                let outputExt: String
+                if ext == "tiff",
+                   let rep = NSBitmapImageRep(data: data),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    outputData = png
+                    outputExt = "png"
+                } else {
+                    outputData = data
+                    outputExt = ext
+                }
+                if let url = try? ComposerPasteboardImageHelper.writeTemporaryImageData(
+                    outputData,
+                    preferredExtension: outputExt
+                ) {
+                    return [url]
+                }
+            }
+        }
+
+        // 3. Fallback: NSImage on pasteboard
+        if let images = pasteboard.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+           let first = images.first,
+           let tiff = first.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]),
+           let url = try? ComposerPasteboardImageHelper.writeTemporaryImageData(png, preferredExtension: "png") {
+            return [url]
+        }
+
+        return []
     }
 }
 
-#if os(iOS)
-@available(iOS 18.0, *)
-private struct SelectableComposerTextEditor: View {
+private struct MacComposerTextView: NSViewRepresentable {
     @Binding var text: String
-    let placeholder: String
-    var isFocused: FocusState<Bool>.Binding
+    @Binding var isFocused: Bool
+    @Binding var isComposingMarkedText: Bool
+    let focusCommandToken: Int
+    let resignFocusCommandToken: Int
     let moveCaretToEndToken: Int
-    let onKeyPress: (KeyPress) -> KeyPress.Result
+    let hasVisibleSuggestions: Bool
+    let onSpecialKey: (ComposerSpecialKey) -> Bool
+    let onCommandReturn: () -> Void
+    let onPasteImages: ([URL]) -> Void
 
-    @State private var selection: TextSelection?
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
 
-    var body: some View {
-        TextEditor(text: $text, selection: $selection)
-            .font(.body)
-            .scrollContentBackground(.hidden)
-            .scrollIndicators(.never)
-            .focused(isFocused)
-            .onKeyPress(
-                keys: [.upArrow, .downArrow, .return, .tab, .escape],
-                action: onKeyPress
-            )
-            .accessibilityLabel("消息输入框")
-            .accessibilityHint(placeholder)
-            .onChange(of: moveCaretToEndToken) { _, _ in
-                selection = TextSelection(insertionPoint: text.endIndex)
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(25))
-                    selection = TextSelection(insertionPoint: text.endIndex)
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+
+        let textView = MulticaComposerNSTextView()
+        textView.delegate = context.coordinator
+        textView.font = NSFont.preferredFont(forTextStyle: .body)
+        textView.textColor = .labelColor
+        textView.insertionPointColor = .labelColor
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainerInset = NSSize(width: 0, height: 4)
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.lineFragmentPadding = 5
+        textView.string = text
+
+        context.coordinator.attachCallbacks(to: textView)
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scrollView.documentView as? MulticaComposerNSTextView else { return }
+        context.coordinator.attachCallbacks(to: textView)
+
+        let hasMarked = textView.hasMarkedText()
+        // CRITICAL IME GUARD: Never overwrite textView.string or selection while IME has marked text!
+        if ComposerCaretPolicy.shouldPushModelTextToNativeView(
+            nativeText: textView.string,
+            modelText: text,
+            hasMarkedText: hasMarked
+        ) {
+            context.coordinator.isProgrammaticUpdate = true
+            textView.string = text
+            let end = ComposerCaretPolicy.endCaretUTF16Location(for: text)
+            textView.setSelectedRange(NSRange(location: end, length: 0))
+            context.coordinator.isProgrammaticUpdate = false
+        }
+
+        if focusCommandToken > 0 && focusCommandToken != context.coordinator.lastFocusToken {
+            context.coordinator.lastFocusToken = focusCommandToken
+            textView.window?.makeFirstResponder(textView)
+        }
+
+        if resignFocusCommandToken > 0 && resignFocusCommandToken != context.coordinator.lastResignFocusToken {
+            context.coordinator.lastResignFocusToken = resignFocusCommandToken
+            if textView.window?.firstResponder === textView {
+                textView.window?.makeFirstResponder(nil)
+            }
+        }
+
+        if ComposerCaretPolicy.shouldApplyProgrammaticCaretMove(
+            requestedToken: moveCaretToEndToken,
+            lastAppliedToken: context.coordinator.lastAppliedCaretToken,
+            hasMarkedText: hasMarked
+        ) {
+            context.coordinator.lastAppliedCaretToken = moveCaretToEndToken
+            let end = ComposerCaretPolicy.endCaretUTF16Location(for: textView.string)
+            let range = NSRange(location: end, length: 0)
+            textView.setSelectedRange(range)
+            textView.scrollRangeToVisible(range)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: MacComposerTextView
+        var isProgrammaticUpdate = false
+        var lastAppliedCaretToken = 0
+        var lastFocusToken = 0
+        var lastResignFocusToken = 0
+
+        init(parent: MacComposerTextView) {
+            self.parent = parent
+        }
+
+        func attachCallbacks(to textView: MulticaComposerNSTextView) {
+            textView.onSpecialKey = { [weak self] key in
+                self?.parent.onSpecialKey(key) ?? false
+            }
+            textView.onCommandReturn = { [weak self] in
+                self?.parent.onCommandReturn()
+            }
+            textView.onPasteImages = { [weak self] urls in
+                self?.parent.onPasteImages(urls)
+            }
+            textView.onFocusChanged = { [weak self] focused in
+                Task { @MainActor [weak self] in
+                    self?.parent.isFocused = focused
                 }
             }
+            textView.onMarkedTextChanged = { [weak self] composing in
+                Task { @MainActor [weak self] in
+                    self?.parent.isComposingMarkedText = composing
+                }
+            }
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard !isProgrammaticUpdate,
+                  let textView = notification.object as? NSTextView else { return }
+            let hasMarked = textView.hasMarkedText()
+            if parent.isComposingMarkedText != hasMarked {
+                parent.isComposingMarkedText = hasMarked
+            }
+            // CRITICAL IME GUARD: Only sync committed text back to SwiftUI when !hasMarkedText().
+            guard ComposerCaretPolicy.shouldSyncNativeTextToModel(hasMarkedText: hasMarked) else {
+                return
+            }
+            let latest = textView.string
+            if parent.text != latest {
+                parent.text = latest
+            }
+        }
+    }
+}
+#else
+private final class MulticaComposerUITextView: UITextView {
+    var onPasteImages: (([URL]) -> Void)?
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)), UIPasteboard.general.hasImages {
+            return true
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        if UIPasteboard.general.hasImages, let image = UIPasteboard.general.image {
+            if let data = image.pngData() ?? image.jpegData(compressionQuality: 0.9),
+               let url = try? ComposerPasteboardImageHelper.writeTemporaryImageData(data, preferredExtension: "png") {
+                onPasteImages?([url])
+                return
+            }
+        }
+        super.paste(sender)
+    }
+}
+
+private struct IOSComposerTextView: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    @Binding var isComposingMarkedText: Bool
+    let focusCommandToken: Int
+    let resignFocusCommandToken: Int
+    let moveCaretToEndToken: Int
+    let onPasteImages: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> MulticaComposerUITextView {
+        let textView = MulticaComposerUITextView()
+        textView.delegate = context.coordinator
+        textView.font = UIFont.preferredFont(forTextStyle: .body)
+        textView.adjustsFontForContentSizeCategory = true
+        textView.backgroundColor = .clear
+        textView.textContainerInset = UIEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
+        textView.textContainer.lineFragmentPadding = 5
+        textView.showsVerticalScrollIndicator = false
+        textView.showsHorizontalScrollIndicator = false
+        textView.text = text
+        textView.onPasteImages = onPasteImages
+        return textView
+    }
+
+    func updateUIView(_ textView: MulticaComposerUITextView, context: Context) {
+        context.coordinator.parent = self
+        textView.onPasteImages = onPasteImages
+
+        let hasMarked = textView.markedTextRange != nil
+        // CRITICAL IME GUARD: Never overwrite textView.text or selection while IME has marked text!
+        if ComposerCaretPolicy.shouldPushModelTextToNativeView(
+            nativeText: textView.text ?? "",
+            modelText: text,
+            hasMarkedText: hasMarked
+        ) {
+            context.coordinator.isProgrammaticUpdate = true
+            textView.text = text
+            let end = ComposerCaretPolicy.endCaretUTF16Location(for: text)
+            textView.selectedRange = NSRange(location: end, length: 0)
+            context.coordinator.isProgrammaticUpdate = false
+        }
+
+        if focusCommandToken > 0 && focusCommandToken != context.coordinator.lastFocusToken {
+            context.coordinator.lastFocusToken = focusCommandToken
+            if !textView.isFirstResponder {
+                textView.becomeFirstResponder()
+            }
+        }
+
+        if resignFocusCommandToken > 0 && resignFocusCommandToken != context.coordinator.lastResignFocusToken {
+            context.coordinator.lastResignFocusToken = resignFocusCommandToken
+            if textView.isFirstResponder {
+                textView.resignFirstResponder()
+            }
+        }
+
+        if ComposerCaretPolicy.shouldApplyProgrammaticCaretMove(
+            requestedToken: moveCaretToEndToken,
+            lastAppliedToken: context.coordinator.lastAppliedCaretToken,
+            hasMarkedText: hasMarked
+        ) {
+            context.coordinator.lastAppliedCaretToken = moveCaretToEndToken
+            let end = ComposerCaretPolicy.endCaretUTF16Location(for: textView.text ?? "")
+            textView.selectedRange = NSRange(location: end, length: 0)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: IOSComposerTextView
+        var isProgrammaticUpdate = false
+        var lastAppliedCaretToken = 0
+        var lastFocusToken = 0
+        var lastResignFocusToken = 0
+
+        init(parent: IOSComposerTextView) {
+            self.parent = parent
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            Task { @MainActor [weak self] in
+                self?.parent.isFocused = true
+            }
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            Task { @MainActor [weak self] in
+                self?.parent.isFocused = false
+            }
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            guard !isProgrammaticUpdate else { return }
+            let hasMarked = textView.markedTextRange != nil
+            if parent.isComposingMarkedText != hasMarked {
+                parent.isComposingMarkedText = hasMarked
+            }
+            // CRITICAL IME GUARD: Only sync committed text back to SwiftUI when markedTextRange == nil.
+            guard ComposerCaretPolicy.shouldSyncNativeTextToModel(hasMarkedText: hasMarked) else {
+                return
+            }
+            let latest = textView.text ?? ""
+            if parent.text != latest {
+                parent.text = latest
+            }
+        }
     }
 }
 #endif
@@ -548,27 +1158,88 @@ private struct ComposerAttachmentStrip: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 ForEach(attachments, id: \.self) { url in
-                    HStack(spacing: 4) {
-                        Image(systemName: "paperclip")
-                        Text(url.lastPathComponent)
-                            .lineLimit(1)
-                        Button {
-                            onRemove(url)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
+                    if ComposerPasteboardImageHelper.isImageFileURL(url) {
+                        ComposerImageThumbnailChip(url: url, onRemove: { onRemove(url) })
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: "paperclip")
+                            Text(url.lastPathComponent)
+                                .lineLimit(1)
+                            Button {
+                                onRemove(url)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除附件")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("移除附件")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.secondary.opacity(0.12), in: Capsule())
                 }
             }
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+private struct ComposerImageThumbnailChip: View {
+    let url: URL
+    let onRemove: () -> Void
+
+    @State private var thumbnail: PlatformAvatarImage?
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Group {
+                if let thumbnail {
+                    #if os(macOS)
+                    Image(nsImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                    #else
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                    #endif
+                } else {
+                    ZStack {
+                        Color.secondary.opacity(0.14)
+                        Image(systemName: "photo")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(width: 56, height: 56)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+            )
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.white, Color.black.opacity(0.65))
+            }
+            .buttonStyle(.plain)
+            .offset(x: 4, y: -4)
+            .accessibilityLabel("移除图片")
+        }
+        .padding(.top, 4)
+        .padding(.trailing, 4)
+        .task(id: url) {
+            guard url.isFileURL, let data = try? Data(contentsOf: url) else { return }
+            #if os(macOS)
+            thumbnail = NSImage(data: data)
+            #else
+            thumbnail = UIImage(data: data)
+            #endif
         }
     }
 }

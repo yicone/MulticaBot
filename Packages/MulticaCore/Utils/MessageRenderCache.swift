@@ -20,6 +20,11 @@ public final class MessageRenderCache: @unchecked Sendable {
         init(_ segments: [CachedMarkdownSegment]) { self.segments = segments }
     }
 
+    private final class BlockBox {
+        let blocks: [MarkdownBlock]
+        init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
+    }
+
     private final class PreviewBox {
         let text: String
         init(_ text: String) { self.text = text }
@@ -42,6 +47,13 @@ public final class MessageRenderCache: @unchecked Sendable {
 
     private let segmentCache: NSCache<NSString, SegmentBox> = {
         let cache = NSCache<NSString, SegmentBox>()
+        cache.countLimit = 300
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+
+    private let blockCache: NSCache<NSString, BlockBox> = {
+        let cache = NSCache<NSString, BlockBox>()
         cache.countLimit = 300
         cache.totalCostLimit = 4 * 1024 * 1024
         return cache
@@ -84,10 +96,23 @@ public final class MessageRenderCache: @unchecked Sendable {
 
     public func clearAll() {
         segmentCache.removeAllObjects()
+        blockCache.removeAllObjects()
         previewCache.removeAllObjects()
         webhookCache.removeAllObjects()
         classificationCache.removeAllObjects()
         optionPromptCache.removeAllObjects()
+    }
+
+    // MARK: - Structured Markdown Blocks
+
+    public func markdownBlocks(for markdown: String) -> [MarkdownBlock] {
+        let key = markdown as NSString
+        if let cached = blockCache.object(forKey: key) {
+            return cached.blocks
+        }
+        let parsed = MarkdownDocumentParser.parse(markdown)
+        blockCache.setObject(BlockBox(parsed), forKey: key, cost: max(1, markdown.utf8.count * 2))
+        return parsed
     }
 
     // MARK: - Markdown Segments

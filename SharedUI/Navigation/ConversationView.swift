@@ -455,6 +455,15 @@ struct ConversationView: View {
                 agentName: thread.title,
                 mentionCandidates: mentionCandidates,
                 focusRequested: router.composerFocusBinding(for: thread.id),
+                showProjectContext: thread.kind != .issue,
+                selectedProject: chatStore.project(for: thread),
+                availableProjects: chatStore.projects,
+                isUpdatingProject: chatStore.updatingProjectThreadIds.contains(thread.id),
+                onSelectProject: { projectId in
+                    Task {
+                        await chatStore.updateThreadProject(projectId, for: thread.id)
+                    }
+                },
                 attachmentPicker: attachmentPicker
             ) { attachments in
                 let draft = chatStore.composerDraft(for: thread.id)
@@ -1257,7 +1266,8 @@ struct ChatMessageRow: View {
                     role: .user(text: text, attachmentCount: attachments.count),
                     createdAt: item.createdAt,
                     searchQuery: searchQuery,
-                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
+                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                    attachments: attachments
                 )
                 .equatable()
             }

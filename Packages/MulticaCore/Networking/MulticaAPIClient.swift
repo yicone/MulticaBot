@@ -144,12 +144,31 @@ public protocol MulticaServiceProtocol: Sendable {
     func retryChatWakeup(wakeupId: String, in threadId: String) async throws
     /// Creates a new 1:1 Direct Chat session with `agentId` (`POST /api/chat/sessions`).
     func createChatSession(agentId: String, title: String?) async throws -> ChatThread
+    /// Workspace projects available for Direct Chat `Project Context` (`GET /api/projects`).
+    func fetchProjects() async throws -> [MulticaProject]
+    /// Binds or clears the `project_id` on a Direct Chat session (`PATCH /api/chat/sessions/{id}`).
+    func updateChatSessionProject(sessionId: String, projectId: String?) async throws
+    /// Uploads a local image or file attachment (`POST /api/upload`), returning its remote URL if supported.
+    func uploadAttachment(_ fileURL: URL) async throws -> String?
 }
 
 public extension MulticaServiceProtocol {
     func createChatSession(agentId: String, title: String?) async throws -> ChatThread {
         _ = (agentId, title)
         throw MulticaAPIError.notImplemented
+    }
+
+    func fetchProjects() async throws -> [MulticaProject] {
+        []
+    }
+
+    func updateChatSessionProject(sessionId: String, projectId: String?) async throws {
+        _ = (sessionId, projectId)
+    }
+
+    func uploadAttachment(_ fileURL: URL) async throws -> String? {
+        _ = fileURL
+        return nil
     }
 
     func fetchDiff(forIssueId issueId: String, in threadId: String) async throws -> String {
@@ -787,12 +806,31 @@ struct WireChatSessionDTO: Decodable, Sendable {
     let agentId: String?
     let title: String?
     let status: String?
+    let projectId: String?
     let unreadCount: Int?
     let pinned: Bool?
     let createdAt: Date?
     let updatedAt: Date?
     let lastMessageAt: Date?
     let lastMessage: WireChatLastMessageDTO?
+}
+
+struct WireProjectDTO: Decodable, Sendable {
+    let id: String
+    let name: String
+    let icon: String?
+    let status: String?
+    let description: String?
+
+    func toDomain() -> MulticaProject {
+        MulticaProject(
+            id: id,
+            name: name,
+            icon: icon,
+            status: status,
+            description: description
+        )
+    }
 }
 
 struct WireChatQuickActionDTO: Decodable, Sendable {
@@ -1701,7 +1739,8 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                         issueIdentifier: nil,
                         unreadCount: session.unreadCount ?? 0,
                         lastActivityAt: lastActivity,
-                        isPinned: session.pinned ?? false
+                        isPinned: session.pinned ?? false,
+                        projectId: nonEmpty(session.projectId)
                     )
                 )
             }
@@ -2072,7 +2111,8 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         in threadId: String,
         steer: Bool = false
     ) async throws -> SendMessageResponse {
-        let content = formattedContentWithAttachments(text: text, attachments: attachments)
+        let resolvedAttachments = await resolveOutgoingAttachments(attachments)
+        let content = formattedContentWithAttachments(text: text, attachments: resolvedAttachments)
 
         if threadId.hasPrefix(ChatThread.issueIDPrefix) {
             let issueId = ChatThread.extractResourceId(from: threadId)
@@ -3085,15 +3125,180 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         return error.localizedDescription
     }
 
+    // MARK: - Projects & Session Project Context
+
+    /// Fetches workspace projects (`GET /api/projects`) for the composer's Project Context picker.
+    public func fetchProjects() async throws -> [MulticaProject] {
+        let request = try await buildRequest(method: "GET", relativePath: "projects")
+        let data = try await execute(request)
+        guard !data.isEmpty else { return [] }
+        let dtos: [WireProjectDTO] = try decodeCollection(from: data)
+        return dtos.map { $0.toDomain() }
+    }
+
+    /// Updates or clears `project_id` on a Direct Chat session (`PATCH /api/chat/sessions/{id}`).
+    public func updateChatSessionProject(sessionId: String, projectId: String?) async throws {
+        let resourceId = ChatThread.extractResourceId(from: sessionId)
+        let encodedId = encodePathSegment(resourceId)
+        let payloadObject: [String: Any] = ["project_id": projectId as Any? ?? NSNull()]
+        let bodyData = try JSONSerialization.data(withJSONObject: payloadObject, options: [])
+        let profile = try await resolveActiveProfile()
+        let request = try makeJSONRequest(
+            profile: profile,
+            method: "PATCH",
+            relativePath: "chat/sessions/\(encodedId)",
+            extraQueryItems: [],
+            bodyData: bodyData,
+            includeWorkspaceHeaders: true
+        )
+        _ = try await execute(request)
+    }
+
+    // MARK: - Authenticated Image Requests & Attachment Upload
+
+    /// Builds an authenticated `URLRequest` for loading inline Markdown images from the active
+    /// Multica server (resolving relative paths and attaching Bearer + workspace headers ONLY
+    /// for same-origin requests so credentials never leak to third-party hosts).
+    public func authenticatedImageRequest(for urlString: String) async -> URLRequest? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let profile = try? await resolveActiveProfile()
+        let resolvedURL: URL?
+        if let direct = URL(string: trimmed), direct.scheme != nil {
+            resolvedURL = direct
+        } else if let base = profile?.baseURL {
+            resolvedURL = URL(string: trimmed, relativeTo: base)?.absoluteURL
+        } else {
+            resolvedURL = nil
+        }
+
+        guard let finalURL = resolvedURL else { return nil }
+        var request = URLRequest(url: finalURL)
+        request.cachePolicy = .returnCacheDataElseLoad
+        request.timeoutInterval = 20
+
+        if let profile,
+           let baseHost = profile.baseURL.host?.lowercased(),
+           let targetHost = finalURL.host?.lowercased(),
+           baseHost == targetHost {
+            if !profile.apiToken.isEmpty {
+                request.setValue("Bearer \(profile.apiToken)", forHTTPHeaderField: "Authorization")
+            }
+            if !profile.workspaceId.isEmpty {
+                request.setValue(profile.workspaceId, forHTTPHeaderField: "X-Workspace-Id")
+            }
+            if let slug = profile.workspaceSlug, !slug.isEmpty {
+                request.setValue(slug, forHTTPHeaderField: "X-Workspace-Slug")
+            }
+        }
+        return request
+    }
+
+    /// Uploads a local file attachment via `POST /api/upload` (multipart/form-data) and returns
+    /// the resolved remote URL when supported by the backend.
+    public func uploadAttachment(_ fileURL: URL) async throws -> String? {
+        guard fileURL.isFileURL else { return fileURL.absoluteString }
+        let fileData = try Data(contentsOf: fileURL)
+        let profile = try await resolveActiveProfile()
+        let boundary = "Boundary-\(UUID().uuidString)"
+        let filename = fileURL.lastPathComponent.isEmpty ? "image.png" : fileURL.lastPathComponent
+        let mimeType = Self.mimeType(for: fileURL)
+
+        var body = Data()
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(fileData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        let trimmedPrefix = configuration.apiPathPrefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let combinedPath = trimmedPrefix.isEmpty ? "/upload" : "/\(trimmedPrefix)/upload"
+        let url = try buildURL(baseURL: profile.baseURL, fullPath: combinedPath, queryItems: [])
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !profile.apiToken.isEmpty {
+            request.setValue("Bearer \(profile.apiToken)", forHTTPHeaderField: "Authorization")
+        }
+        if !profile.workspaceId.isEmpty {
+            request.setValue(profile.workspaceId, forHTTPHeaderField: "X-Workspace-Id")
+        }
+        if let slug = profile.workspaceSlug, !slug.isEmpty {
+            request.setValue(slug, forHTTPHeaderField: "X-Workspace-Slug")
+        }
+
+        let responseData = try await execute(request)
+        guard let json = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+            return nil
+        }
+        let nested = (json["data"] as? [String: Any]) ?? (json["file"] as? [String: Any]) ?? json
+        let rawURL = (nested["url"] as? String)
+            ?? (nested["file_url"] as? String)
+            ?? (nested["path"] as? String)
+            ?? (json["url"] as? String)
+        guard let rawURL = nonEmpty(rawURL) else { return nil }
+        if let parsed = URL(string: rawURL), parsed.scheme != nil {
+            return parsed.absoluteString
+        }
+        return URL(string: rawURL, relativeTo: profile.baseURL)?.absoluteURL.absoluteString ?? rawURL
+    }
+
+    private func resolveOutgoingAttachments(_ attachments: [URL]) async -> [URL] {
+        guard !attachments.isEmpty else { return [] }
+        var resolved: [URL] = []
+        resolved.reserveCapacity(attachments.count)
+        for url in attachments {
+            if url.isFileURL, let uploaded = try? await uploadAttachment(url), let remote = URL(string: uploaded) {
+                resolved.append(remote)
+            } else {
+                resolved.append(url)
+            }
+        }
+        return resolved
+    }
+
+    private static func mimeType(for url: URL) -> String {
+        switch url.pathExtension.lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "heic", "heif": return "image/heic"
+        case "tiff", "tif": return "image/tiff"
+        case "pdf": return "application/pdf"
+        default: return "application/octet-stream"
+        }
+    }
+
     private func formattedContentWithAttachments(text: String, attachments: [URL]) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !attachments.isEmpty else { return trimmed }
-        let attachmentLines = attachments.map { "- \($0.lastPathComponent) (\($0.absoluteString))" }
-            .joined(separator: "\n")
-        if trimmed.isEmpty {
-            return "Attachments:\n\(attachmentLines)"
+
+        var imageMarkdownLines: [String] = []
+        var otherLines: [String] = []
+        for url in attachments {
+            let name = url.lastPathComponent.isEmpty ? "image.png" : url.lastPathComponent
+            if ComposerPasteboardImageHelper.isImageFileURL(url) {
+                imageMarkdownLines.append("![\(name)](\(url.absoluteString))")
+            } else {
+                otherLines.append("- \(name) (\(url.absoluteString))")
+            }
         }
-        return "\(trimmed)\n\nAttachments:\n\(attachmentLines)"
+
+        var sections: [String] = []
+        if !trimmed.isEmpty {
+            sections.append(trimmed)
+        }
+        if !imageMarkdownLines.isEmpty {
+            sections.append(imageMarkdownLines.joined(separator: "\n"))
+        }
+        if !otherLines.isEmpty {
+            sections.append("Attachments:\n" + otherLines.joined(separator: "\n"))
+        }
+        return sections.joined(separator: "\n\n")
     }
 
     private func nonEmpty(_ value: String?) -> String? {

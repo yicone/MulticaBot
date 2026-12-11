@@ -1,5 +1,10 @@
 import SwiftUI
 import MulticaCore
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 /// User prompt and agent reply bubbles (SPEC.md §2.2).
 public struct ChatBubbleView: View, Equatable {
@@ -18,6 +23,7 @@ public struct ChatBubbleView: View, Equatable {
     public let requiresDecision: Bool
     public let searchQuery: String
     public let activeSearchOccurrenceIndex: Int?
+    public let attachments: [URL]
 
     public init(
         role: Role,
@@ -29,7 +35,8 @@ public struct ChatBubbleView: View, Equatable {
         signalTags: [MessageSignalCategory] = [],
         requiresDecision: Bool = false,
         searchQuery: String = "",
-        activeSearchOccurrenceIndex: Int? = nil
+        activeSearchOccurrenceIndex: Int? = nil,
+        attachments: [URL] = []
     ) {
         self.role = role
         self.createdAt = createdAt
@@ -41,6 +48,7 @@ public struct ChatBubbleView: View, Equatable {
         self.requiresDecision = requiresDecision
         self.searchQuery = searchQuery
         self.activeSearchOccurrenceIndex = activeSearchOccurrenceIndex
+        self.attachments = attachments
     }
 
     public var body: some View {
@@ -49,6 +57,7 @@ public struct ChatBubbleView: View, Equatable {
             UserPromptBubble(
                 text: text,
                 attachmentCount: attachmentCount,
+                attachments: attachments,
                 createdAt: createdAt,
                 searchQuery: searchQuery,
                 activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
@@ -84,20 +93,20 @@ public struct ChatBubbleView: View, Equatable {
 private struct UserPromptBubble: View, Equatable {
     let text: String
     let attachmentCount: Int
+    let attachments: [URL]
     let createdAt: Date
     let searchQuery: String
     let activeSearchOccurrenceIndex: Int?
 
-    private var renderedText: AttributedString {
-        let base = InlineMarkdown.attributedForUserBubble(text)
-        guard !searchQuery.isEmpty else { return base }
-        return InlineMarkdown.applySearchHighlight(
-            to: base,
-            query: searchQuery,
-            activeOccurrenceIndex: activeSearchOccurrenceIndex,
-            occurrenceOffset: 0,
-            isUserBubble: true
-        ).attributed
+    private var imageAttachments: [URL] {
+        attachments.filter { ComposerPasteboardImageHelper.isImageFileURL($0) }
+    }
+
+    private var nonImageAttachmentCount: Int {
+        if !attachments.isEmpty {
+            return max(0, attachments.count - imageAttachments.count)
+        }
+        return attachmentCount
     }
 
     var body: some View {
@@ -107,14 +116,34 @@ private struct UserPromptBubble: View, Equatable {
             VStack(alignment: .trailing, spacing: 3) {
                 VStack(alignment: .leading, spacing: 6) {
                     if !text.isEmpty {
-                        Text(renderedText)
-                            .font(.body)
-                            .tint(.white)
-                            .textSelection(.enabled)
+                        MarkdownMessageBody(
+                            markdown: text,
+                            isStreaming: false,
+                            isAnimatingCaret: false,
+                            searchQuery: searchQuery,
+                            activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                            isUserBubble: true
+                        )
+                        .equatable()
+                        .tint(.white)
                     }
 
-                    if attachmentCount > 0 {
-                        Label("\(attachmentCount) 个附件", systemImage: "paperclip")
+                    if !imageAttachments.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(imageAttachments, id: \.self) { url in
+                                AuthenticatedMarkdownImageView(
+                                    node: MarkdownImageNode(
+                                        alt: url.lastPathComponent,
+                                        urlString: url.absoluteString
+                                    ),
+                                    isUserBubble: true
+                                )
+                            }
+                        }
+                    }
+
+                    if nonImageAttachmentCount > 0 {
+                        Label("\(nonImageAttachmentCount) 个附件", systemImage: "paperclip")
                             .font(.caption)
                             .opacity(0.85)
                     }
@@ -271,81 +300,505 @@ private struct StreamingBadge: View {
     }
 }
 
-/// Renders prose with inline Markdown and fenced code blocks as monospaced boxes.
+/// Renders full GitHub-Flavored Markdown blocks (headings, lists, tables, blockquotes,
+/// fenced code blocks, images, links, and inline styles).
 private struct MarkdownMessageBody: View, Equatable {
     let markdown: String
     let isStreaming: Bool
     let isAnimatingCaret: Bool
     let searchQuery: String
     let activeSearchOccurrenceIndex: Int?
+    var isUserBubble: Bool = false
 
     var body: some View {
-        let segments = isStreaming
-            ? MessageRenderCache.parseMarkdownSegments(markdown)
-            : MessageRenderCache.shared.markdownSegments(for: markdown)
-        let segmentOffsets = computeOccurrenceOffsets(for: segments)
+        let blocks = isStreaming
+            ? MarkdownDocumentParser.parse(markdown)
+            : MessageRenderCache.shared.markdownBlocks(for: markdown)
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
-                let isLast = index == segments.count - 1
-                let offset = segmentOffsets[index]
-                switch segment {
-                case .prose(let text):
-                    ProseText(
-                        source: text,
-                        showsCaret: isStreaming && isLast,
-                        isAnimatingCaret: isAnimatingCaret,
-                        searchQuery: searchQuery,
-                        activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
-                        occurrenceOffset: offset
-                    )
-                case .code(let code):
-                    CodeBlockText(
-                        code: code,
-                        searchQuery: searchQuery,
-                        activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
-                        occurrenceOffset: offset
-                    )
-                }
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                let isLast = index == blocks.count - 1
+                MarkdownBlockView(
+                    block: block,
+                    showsCaret: isStreaming && isLast,
+                    isAnimatingCaret: isAnimatingCaret,
+                    searchQuery: searchQuery,
+                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                    isUserBubble: isUserBubble
+                )
             }
 
-            if isStreaming, case .code = segments.last {
-                ProseText(
-                    source: "",
-                    showsCaret: true,
-                    isAnimatingCaret: isAnimatingCaret,
-                    searchQuery: "",
-                    activeSearchOccurrenceIndex: nil,
-                    occurrenceOffset: 0
-                )
+            if isStreaming, let last = blocks.last {
+                switch last {
+                case .codeBlock, .image, .table, .thematicBreak:
+                    ProseText(
+                        source: "",
+                        showsCaret: true,
+                        isAnimatingCaret: isAnimatingCaret,
+                        searchQuery: "",
+                        activeSearchOccurrenceIndex: nil,
+                        occurrenceOffset: 0,
+                        isUserBubble: isUserBubble
+                    )
+                default:
+                    EmptyView()
+                }
             }
         }
     }
+}
 
-    private func computeOccurrenceOffsets(for segments: [CachedMarkdownSegment]) -> [Int] {
-        guard !searchQuery.isEmpty else {
-            return Array(repeating: 0, count: segments.count)
+private struct MarkdownBlockView: View {
+    let block: MarkdownBlock
+    let showsCaret: Bool
+    let isAnimatingCaret: Bool
+    let searchQuery: String
+    let activeSearchOccurrenceIndex: Int?
+    let isUserBubble: Bool
+
+    var body: some View {
+        switch block {
+        case .heading(let level, let text):
+            ProseText(
+                source: text,
+                showsCaret: showsCaret,
+                isAnimatingCaret: isAnimatingCaret,
+                searchQuery: searchQuery,
+                activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                occurrenceOffset: 0,
+                isUserBubble: isUserBubble,
+                font: headingFont(for: level),
+                fontWeight: .semibold
+            )
+            .padding(.top, level <= 2 ? 4 : 2)
+
+        case .paragraph(let text):
+            ProseText(
+                source: text,
+                showsCaret: showsCaret,
+                isAnimatingCaret: isAnimatingCaret,
+                searchQuery: searchQuery,
+                activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                occurrenceOffset: 0,
+                isUserBubble: isUserBubble
+            )
+
+        case .unorderedList(let items):
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                    let isLastItem = showsCaret && idx == items.count - 1
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(item.indentLevel > 0 ? "◦" : "•")
+                                .font(.body)
+                                .foregroundStyle(isUserBubble ? Color.white.opacity(0.85) : Color.secondary)
+                            if !item.text.isEmpty || isLastItem {
+                                ProseText(
+                                    source: item.text,
+                                    showsCaret: isLastItem,
+                                    isAnimatingCaret: isAnimatingCaret,
+                                    searchQuery: searchQuery,
+                                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                                    occurrenceOffset: 0,
+                                    isUserBubble: isUserBubble
+                                )
+                            }
+                        }
+                        ForEach(item.images) { img in
+                            AuthenticatedMarkdownImageView(node: img, isUserBubble: isUserBubble)
+                                .padding(.leading, 14)
+                        }
+                    }
+                    .padding(.leading, CGFloat(item.indentLevel) * 14)
+                }
+            }
+
+        case .orderedList(let items):
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                    let isLastItem = showsCaret && idx == items.count - 1
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(item.marker)
+                                .font(.body.monospacedDigit())
+                                .foregroundStyle(isUserBubble ? Color.white.opacity(0.85) : Color.secondary)
+                            if !item.text.isEmpty || isLastItem {
+                                ProseText(
+                                    source: item.text,
+                                    showsCaret: isLastItem,
+                                    isAnimatingCaret: isAnimatingCaret,
+                                    searchQuery: searchQuery,
+                                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                                    occurrenceOffset: 0,
+                                    isUserBubble: isUserBubble
+                                )
+                            }
+                        }
+                        ForEach(item.images) { img in
+                            AuthenticatedMarkdownImageView(node: img, isUserBubble: isUserBubble)
+                                .padding(.leading, 18)
+                        }
+                    }
+                    .padding(.leading, CGFloat(item.indentLevel) * 14)
+                }
+            }
+
+        case .blockquote(let innerBlocks):
+            HStack(alignment: .top, spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(isUserBubble ? Color.white.opacity(0.55) : Color.accentColor.opacity(0.55))
+                    .frame(width: 3)
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(innerBlocks.enumerated()), id: \.offset) { idx, inner in
+                        MarkdownBlockView(
+                            block: inner,
+                            showsCaret: showsCaret && idx == innerBlocks.count - 1,
+                            isAnimatingCaret: isAnimatingCaret,
+                            searchQuery: searchQuery,
+                            activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                            isUserBubble: isUserBubble
+                        )
+                    }
+                }
+                .opacity(0.92)
+            }
+            .padding(.vertical, 2)
+
+        case .codeBlock(let language, let code):
+            CodeBlockText(
+                language: language,
+                code: code,
+                searchQuery: searchQuery,
+                activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                occurrenceOffset: 0,
+                isUserBubble: isUserBubble
+            )
+
+        case .table(let headers, let alignments, let rows):
+            MarkdownTableView(
+                headers: headers,
+                alignments: alignments,
+                rows: rows,
+                isUserBubble: isUserBubble
+            )
+
+        case .image(let node):
+            AuthenticatedMarkdownImageView(node: node, isUserBubble: isUserBubble)
+
+        case .thematicBreak:
+            Divider()
+                .overlay(isUserBubble ? Color.white.opacity(0.35) : Color.secondary.opacity(0.25))
+                .padding(.vertical, 2)
         }
-        var offsets: [Int] = []
-        offsets.reserveCapacity(segments.count)
-        var running = 0
-        for segment in segments {
-            offsets.append(running)
-            switch segment {
-            case .prose(let prose):
-                let base = isStreaming
-                    ? InlineMarkdown.attributedUncached(prose)
-                    : InlineMarkdown.attributed(prose)
-                running += InlineMarkdown.applySearchHighlight(
-                    to: base,
-                    query: searchQuery,
-                    activeOccurrenceIndex: nil,
-                    occurrenceOffset: running
-                ).matchCount
-            case .code(let code):
-                running += ConversationSearchEngine.matchRanges(of: searchQuery, in: code).count
+    }
+
+    private func headingFont(for level: Int) -> Font {
+        switch level {
+        case 1: return .title3
+        case 2: return .headline
+        case 3: return .subheadline
+        default: return .callout
+        }
+    }
+}
+
+private struct MarkdownTableView: View {
+    let headers: [String]
+    let alignments: [MarkdownTableAlignment]
+    let rows: [[String]]
+    let isUserBubble: Bool
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    ForEach(Array(headers.enumerated()), id: \.offset) { col, header in
+                        Text(isUserBubble ? InlineMarkdown.attributedForUserBubble(header) : InlineMarkdown.attributed(header))
+                            .font(.caption.weight(.semibold))
+                            .multilineTextAlignment(textAlignment(for: col))
+                            .frame(maxWidth: .infinity, alignment: frameAlignment(for: col))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(isUserBubble ? Color.white.opacity(0.14) : Color.primary.opacity(0.06))
+                    }
+                }
+
+                ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                    Divider()
+                    GridRow {
+                        ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
+                            Text(isUserBubble ? InlineMarkdown.attributedForUserBubble(cell) : InlineMarkdown.attributed(cell))
+                                .font(.caption)
+                                .multilineTextAlignment(textAlignment(for: col))
+                                .frame(maxWidth: .infinity, alignment: frameAlignment(for: col))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(
+                                    rowIdx.isMultiple(of: 2)
+                                        ? Color.clear
+                                        : (isUserBubble ? Color.white.opacity(0.05) : Color.primary.opacity(0.025))
+                                )
+                        }
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(
+                        isUserBubble ? Color.white.opacity(0.25) : Color.primary.opacity(0.12),
+                        lineWidth: 1
+                    )
+            )
+        }
+    }
+
+    private func textAlignment(for col: Int) -> TextAlignment {
+        guard col < alignments.count else { return .leading }
+        switch alignments[col] {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
+    private func frameAlignment(for col: Int) -> Alignment {
+        guard col < alignments.count else { return .leading }
+        switch alignments[col] {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+}
+
+// MARK: - Authenticated Inline Markdown Image & Lightbox
+
+@MainActor
+final class MarkdownImageCache {
+    static let shared = MarkdownImageCache()
+
+    private let cache: NSCache<NSString, PlatformAvatarImage> = {
+        let store = NSCache<NSString, PlatformAvatarImage>()
+        #if os(iOS)
+        store.countLimit = 40
+        store.totalCostLimit = 20 * 1024 * 1024
+        #else
+        store.countLimit = 80
+        store.totalCostLimit = 48 * 1024 * 1024
+        #endif
+        return store
+    }()
+
+    func clearAll() {
+        cache.removeAllObjects()
+    }
+
+    func image(for key: String) -> PlatformAvatarImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: PlatformAvatarImage, for key: String) {
+        #if os(iOS)
+        let cost = max(1, Int(image.size.width * image.scale) * Int(image.size.height * image.scale) * 4)
+        #else
+        let cost = max(1, Int(image.size.width) * Int(image.size.height) * 4)
+        #endif
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+}
+
+private struct AuthenticatedMarkdownImageView: View {
+    let node: MarkdownImageNode
+    let isUserBubble: Bool
+
+    @Environment(\.multicaImageRequestBuilder) private var imageRequestBuilder
+    @State private var loadedImage: PlatformAvatarImage?
+    @State private var isLoading = false
+    @State private var didFail = false
+    @State private var isShowingPreview = false
+
+    var body: some View {
+        Group {
+            if let image = loadedImage {
+                Button {
+                    isShowingPreview = true
+                } label: {
+                    platformSwiftUIImage(image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: 320, maxHeight: 240)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(
+                                    isUserBubble ? Color.white.opacity(0.25) : Color.primary.opacity(0.10),
+                                    lineWidth: 1
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(node.alt.isEmpty ? "点击查看大图" : "\(node.alt)（点击查看大图）")
+                .sheet(isPresented: $isShowingPreview) {
+                    MarkdownImageLightboxSheet(image: image, title: node.alt.isEmpty ? "图片预览" : node.alt)
+                }
+            } else if isLoading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(node.alt.isEmpty ? "正在加载图片…" : node.alt)
+                        .font(.caption)
+                        .foregroundStyle(isUserBubble ? Color.white.opacity(0.85) : Color.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    isUserBubble ? Color.white.opacity(0.14) : Color.primary.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+            } else if didFail {
+                HStack(spacing: 6) {
+                    Image(systemName: "photo")
+                        .font(.caption)
+                    Text(node.alt.isEmpty ? "图片加载失败" : node.alt)
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(isUserBubble ? Color.white.opacity(0.85) : Color.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    isUserBubble ? Color.white.opacity(0.14) : Color.primary.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+            } else {
+                Color.clear
+                    .frame(width: 120, height: 80)
             }
         }
-        return offsets
+        .task(id: node.urlString) {
+            await loadImage()
+        }
+    }
+
+    private func platformSwiftUIImage(_ image: PlatformAvatarImage) -> Image {
+        #if os(macOS)
+        Image(nsImage: image)
+        #else
+        Image(uiImage: image)
+        #endif
+    }
+
+    private func loadImage() async {
+        let key = node.urlString
+        if let cached = MarkdownImageCache.shared.image(for: key) {
+            loadedImage = cached
+            didFail = false
+            return
+        }
+
+        isLoading = true
+        didFail = false
+        defer { isLoading = false }
+
+        // 1. Local file:// attachment
+        if let url = URL(string: key), url.isFileURL {
+            if let data = try? Data(contentsOf: url), let img = Self.decodeImage(from: data) {
+                MarkdownImageCache.shared.store(img, for: key)
+                loadedImage = img
+                return
+            }
+            didFail = true
+            return
+        }
+
+        // 2. Inline data:image/... URI
+        if key.lowercased().hasPrefix("data:image/"),
+           let range = key.range(of: ";base64,", options: [.caseInsensitive]),
+           let data = Data(base64Encoded: String(key[range.upperBound...]), options: .ignoreUnknownCharacters),
+           let img = Self.decodeImage(from: data) {
+            MarkdownImageCache.shared.store(img, for: key)
+            loadedImage = img
+            return
+        }
+
+        // 3. Remote / relative URL (with Multica auth headers when same-origin)
+        let request: URLRequest?
+        if let imageRequestBuilder {
+            request = await imageRequestBuilder(key)
+        } else if let direct = URL(string: key),
+                  let scheme = direct.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" {
+            request = URLRequest(url: direct)
+        } else {
+            request = nil
+        }
+
+        guard let request else {
+            didFail = true
+            return
+        }
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                didFail = true
+                return
+            }
+            guard let img = Self.decodeImage(from: data) else {
+                didFail = true
+                return
+            }
+            MarkdownImageCache.shared.store(img, for: key)
+            loadedImage = img
+        } catch {
+            didFail = true
+        }
+    }
+
+    private nonisolated static func decodeImage(from data: Data) -> PlatformAvatarImage? {
+        #if os(iOS)
+        guard let image = UIImage(data: data) else { return nil }
+        return image.preparingForDisplay() ?? image
+        #else
+        return NSImage(data: data)
+        #endif
+    }
+}
+
+private struct MarkdownImageLightboxSheet: View {
+    let image: PlatformAvatarImage
+    let title: String
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView([.horizontal, .vertical]) {
+                Group {
+                    #if os(macOS)
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                    #else
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                    #endif
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .navigationTitle(title)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 540, minHeight: 420)
+        #endif
     }
 }
 
@@ -356,30 +809,38 @@ private struct ProseText: View, Equatable {
     let searchQuery: String
     let activeSearchOccurrenceIndex: Int?
     let occurrenceOffset: Int
+    var isUserBubble: Bool = false
+    var font: Font = .body
+    var fontWeight: Font.Weight? = nil
 
     var body: some View {
         if showsCaret {
             TimelineView(.animation(minimumInterval: 0.5, paused: !isAnimatingCaret)) { context in
                 let isVisible = !isAnimatingCaret || Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
                 Text(attributed(caretVisible: isVisible))
-                    .font(.body)
+                    .font(font)
+                    .fontWeight(fontWeight)
                     .textSelection(.enabled)
             }
         } else {
             Text(renderedAttributed)
-                .font(.body)
+                .font(font)
+                .fontWeight(fontWeight)
                 .textSelection(.enabled)
         }
     }
 
     private var renderedAttributed: AttributedString {
-        let base = InlineMarkdown.attributed(source)
+        let base = isUserBubble
+            ? InlineMarkdown.attributedForUserBubble(source)
+            : InlineMarkdown.attributed(source)
         guard !searchQuery.isEmpty else { return base }
         return InlineMarkdown.applySearchHighlight(
             to: base,
             query: searchQuery,
             activeOccurrenceIndex: activeSearchOccurrenceIndex,
-            occurrenceOffset: occurrenceOffset
+            occurrenceOffset: occurrenceOffset,
+            isUserBubble: isUserBubble
         ).attributed
     }
 
@@ -390,7 +851,8 @@ private struct ProseText: View, Equatable {
                 to: result,
                 query: searchQuery,
                 activeOccurrenceIndex: activeSearchOccurrenceIndex,
-                occurrenceOffset: occurrenceOffset
+                occurrenceOffset: occurrenceOffset,
+                isUserBubble: isUserBubble
             ).attributed
         }
         var caret = AttributedString(" ▍")
@@ -401,10 +863,12 @@ private struct ProseText: View, Equatable {
 }
 
 private struct CodeBlockText: View, Equatable {
+    var language: String? = nil
     let code: String
     let searchQuery: String
     let activeSearchOccurrenceIndex: Int?
     let occurrenceOffset: Int
+    var isUserBubble: Bool = false
 
     private var renderedCode: AttributedString {
         let base = AttributedString(code)
@@ -413,18 +877,31 @@ private struct CodeBlockText: View, Equatable {
             to: base,
             query: searchQuery,
             activeOccurrenceIndex: activeSearchOccurrenceIndex,
-            occurrenceOffset: occurrenceOffset
+            occurrenceOffset: occurrenceOffset,
+            isUserBubble: isUserBubble
         ).attributed
     }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            Text(renderedCode)
-                .font(.system(.callout, design: .monospaced))
-                .textSelection(.enabled)
-                .padding(8)
+        VStack(alignment: .leading, spacing: 0) {
+            if let language, !language.isEmpty {
+                Text(language)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(isUserBubble ? Color.white.opacity(0.75) : Color.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.top, 5)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(renderedCode)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(8)
+            }
         }
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        .background(
+            isUserBubble ? Color.black.opacity(0.18) : Color.primary.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
     }
 }
 
