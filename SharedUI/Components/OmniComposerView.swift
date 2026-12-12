@@ -171,7 +171,16 @@ public struct OmniComposerView: View {
                     onSpecialKey: handleSpecialKey,
                     onCommandReturn: send,
                     onPasteImages: { urls in
-                        attachments.append(contentsOf: urls.filter { !attachments.contains($0) })
+                        let newlyAdded = urls.filter { !attachments.contains($0) }
+                        if !newlyAdded.isEmpty {
+                            attachments.append(contentsOf: newlyAdded)
+                            notice = newlyAdded.count == 1
+                                ? "已粘贴 1 张图片"
+                                : "已粘贴 \(newlyAdded.count) 张图片"
+                        }
+                    },
+                    onPasteFailure: { errorMessage in
+                        notice = errorMessage
                     }
                 )
 
@@ -545,6 +554,7 @@ private struct ComposerTextInput: View {
     let onSpecialKey: (ComposerSpecialKey) -> Bool
     let onCommandReturn: () -> Void
     let onPasteImages: ([URL]) -> Void
+    let onPasteFailure: (String) -> Void
 
     @State private var isComposingMarkedText = false
 
@@ -583,7 +593,8 @@ private struct ComposerTextInput: View {
                     hasVisibleSuggestions: hasVisibleSuggestions,
                     onSpecialKey: onSpecialKey,
                     onCommandReturn: onCommandReturn,
-                    onPasteImages: onPasteImages
+                    onPasteImages: onPasteImages,
+                    onPasteFailure: onPasteFailure
                 )
                 .accessibilityLabel("消息输入框")
                 .accessibilityHint(placeholder)
@@ -595,7 +606,8 @@ private struct ComposerTextInput: View {
                     focusCommandToken: focusCommandToken,
                     resignFocusCommandToken: resignFocusCommandToken,
                     moveCaretToEndToken: moveCaretToEndToken,
-                    onPasteImages: onPasteImages
+                    onPasteImages: onPasteImages,
+                    onPasteFailure: onPasteFailure
                 )
                 .accessibilityLabel("消息输入框")
                 .accessibilityHint(placeholder)
@@ -622,12 +634,57 @@ private struct ComposerTextInput: View {
 }
 
 #if os(macOS)
+private enum PasteboardImageOutcome {
+    case pasted([URL])
+    case failed(String)
+    case notImage
+}
+
 private final class MulticaComposerNSTextView: NSTextView {
     var onSpecialKey: ((ComposerSpecialKey) -> Bool)?
     var onCommandReturn: (() -> Void)?
     var onPasteImages: (([URL]) -> Void)?
+    var onPasteFailure: ((String) -> Void)?
     var onFocusChanged: ((Bool) -> Void)?
     var onMarkedTextChanged: ((Bool) -> Void)?
+
+    private static let imagePasteboardTypes: [NSPasteboard.PasteboardType] = [
+        .png,
+        NSPasteboard.PasteboardType("public.jpeg"),
+        .tiff,
+        NSPasteboard.PasteboardType("public.heic"),
+        NSPasteboard.PasteboardType("public.webp"),
+        NSPasteboard.PasteboardType("com.compuserve.gif"),
+        .fileURL,
+    ]
+
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        var types = super.readablePasteboardTypes
+        for type in Self.imagePasteboardTypes where !types.contains(type) {
+            types.append(type)
+        }
+        return types
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)), Self.pasteboardHasImageContent(NSPasteboard.general) {
+            return true
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self {
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "v" {
+                if Self.pasteboardHasImageContent(NSPasteboard.general) {
+                    paste(nil)
+                    return true
+                }
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     override func becomeFirstResponder() -> Bool {
         let result = super.becomeFirstResponder()
@@ -681,15 +738,46 @@ private final class MulticaComposerNSTextView: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        let pastedImageURLs = Self.extractImages(from: NSPasteboard.general)
-        if !pastedImageURLs.isEmpty {
-            onPasteImages?(pastedImageURLs)
+        switch Self.extractImages(from: NSPasteboard.general) {
+        case .pasted(let urls):
+            onPasteImages?(urls)
             return
+        case .failed(let message):
+            onPasteFailure?(message)
+            return
+        case .notImage:
+            super.paste(sender)
         }
-        super.paste(sender)
     }
 
-    private static func extractImages(from pasteboard: NSPasteboard) -> [URL] {
+    private static func pasteboardHasImageContent(_ pasteboard: NSPasteboard) -> Bool {
+        if let fileURLs = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], fileURLs.contains(where: { ComposerPasteboardImageHelper.isImageFileURL($0) }) {
+            return true
+        }
+        if let types = pasteboard.types {
+            for type in Self.imagePasteboardTypes where type != .fileURL {
+                if types.contains(type) { return true }
+            }
+        }
+        if let items = pasteboard.pasteboardItems {
+            for item in items {
+                for type in Self.imagePasteboardTypes where type != .fileURL {
+                    if item.types.contains(type) { return true }
+                }
+                if let urlStr = item.string(forType: .fileURL),
+                   let url = URL(string: urlStr),
+                   ComposerPasteboardImageHelper.isImageFileURL(url) {
+                    return true
+                }
+            }
+        }
+        return pasteboard.canReadObject(forClasses: [NSImage.self], options: nil)
+    }
+
+    private static func extractImages(from pasteboard: NSPasteboard) -> PasteboardImageOutcome {
         // 1. Check copied image file URLs (e.g. Finder copy of .png/.jpg)
         if let fileURLs = pasteboard.readObjects(
             forClasses: [NSURL.self],
@@ -697,49 +785,94 @@ private final class MulticaComposerNSTextView: NSTextView {
         ) as? [URL] {
             let imageFiles = fileURLs.filter { ComposerPasteboardImageHelper.isImageFileURL($0) }
             if !imageFiles.isEmpty {
-                return imageFiles
+                return .pasted(imageFiles)
             }
         }
 
-        // 2. Check raw PNG / TIFF / image data (e.g. macOS screenshot Cmd+Ctrl+Shift+4)
-        let preferredTypes: [(NSPasteboard.PasteboardType, String)] = [
+        // 2. Inspect pasteboard items directly for fileURLs or raw image UTIs
+        let preferredDataTypes: [(NSPasteboard.PasteboardType, String)] = [
             (.png, "png"),
             (NSPasteboard.PasteboardType("public.jpeg"), "jpg"),
+            (NSPasteboard.PasteboardType("public.webp"), "webp"),
+            (NSPasteboard.PasteboardType("com.compuserve.gif"), "gif"),
+            (NSPasteboard.PasteboardType("public.heic"), "heic"),
             (.tiff, "tiff"),
         ]
-        for (type, ext) in preferredTypes {
-            if let data = pasteboard.data(forType: type), !data.isEmpty {
-                let outputData: Data
-                let outputExt: String
-                if ext == "tiff",
-                   let rep = NSBitmapImageRep(data: data),
-                   let png = rep.representation(using: .png, properties: [:]) {
-                    outputData = png
-                    outputExt = "png"
-                } else {
-                    outputData = data
-                    outputExt = ext
+
+        var sawImageType = false
+        var extractedURLs: [URL] = []
+
+        if let items = pasteboard.pasteboardItems {
+            for item in items {
+                if let urlStr = item.string(forType: .fileURL),
+                   let url = URL(string: urlStr),
+                   ComposerPasteboardImageHelper.isImageFileURL(url) {
+                    extractedURLs.append(url)
+                    continue
                 }
-                if let url = try? ComposerPasteboardImageHelper.writeTemporaryImageData(
-                    outputData,
-                    preferredExtension: outputExt
-                ) {
-                    return [url]
+                for (type, ext) in preferredDataTypes {
+                    guard item.types.contains(type) else { continue }
+                    sawImageType = true
+                    if let data = item.data(forType: type), !data.isEmpty,
+                       let url = persistImageData(data, sourceExtension: ext) {
+                        extractedURLs.append(url)
+                        break
+                    }
+                }
+            }
+        }
+        if !extractedURLs.isEmpty {
+            return .pasted(extractedURLs)
+        }
+
+        // 3. Direct pasteboard-level raw data fallback
+        for (type, ext) in preferredDataTypes {
+            if let data = pasteboard.data(forType: type), !data.isEmpty {
+                sawImageType = true
+                if let url = persistImageData(data, sourceExtension: ext) {
+                    return .pasted([url])
                 }
             }
         }
 
-        // 3. Fallback: NSImage on pasteboard
+        // 4. NSImage fallback (macOS screenshot / preview / browser copy)
         if let images = pasteboard.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
-           let first = images.first,
-           let tiff = first.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]),
-           let url = try? ComposerPasteboardImageHelper.writeTemporaryImageData(png, preferredExtension: "png") {
-            return [url]
+           !images.isEmpty {
+            sawImageType = true
+            var urls: [URL] = []
+            for image in images {
+                if let tiff = image.tiffRepresentation,
+                   let url = persistImageData(tiff, sourceExtension: "tiff") {
+                    urls.append(url)
+                }
+            }
+            if !urls.isEmpty {
+                return .pasted(urls)
+            }
         }
 
-        return []
+        if sawImageType {
+            return .failed("剪贴板图片读取失败，请重试或通过附件按钮添加")
+        }
+        return .notImage
+    }
+
+    private static func persistImageData(_ data: Data, sourceExtension: String) -> URL? {
+        let outputData: Data
+        let outputExt: String
+        if sourceExtension == "tiff",
+           let rep = NSBitmapImageRep(data: data),
+           let png = rep.representation(using: .png, properties: [:]) {
+            outputData = png
+            outputExt = "png"
+        } else {
+            outputData = data
+            outputExt = sourceExtension
+        }
+        return try? ComposerPasteboardImageHelper.writeTemporaryImageData(
+            outputData,
+            preferredExtension: outputExt
+        )
     }
 }
 
@@ -754,6 +887,7 @@ private struct MacComposerTextView: NSViewRepresentable {
     let onSpecialKey: (ComposerSpecialKey) -> Bool
     let onCommandReturn: () -> Void
     let onPasteImages: ([URL]) -> Void
+    let onPasteFailure: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -855,6 +989,9 @@ private struct MacComposerTextView: NSViewRepresentable {
             textView.onPasteImages = { [weak self] urls in
                 self?.parent.onPasteImages(urls)
             }
+            textView.onPasteFailure = { [weak self] message in
+                self?.parent.onPasteFailure(message)
+            }
             textView.onFocusChanged = { [weak self] focused in
                 Task { @MainActor [weak self] in
                     self?.parent.isFocused = focused
@@ -888,23 +1025,65 @@ private struct MacComposerTextView: NSViewRepresentable {
 #else
 private final class MulticaComposerUITextView: UITextView {
     var onPasteImages: (([URL]) -> Void)?
+    var onPasteFailure: ((String) -> Void)?
+
+    private static let imagePasteboardTypeIdentifiers: [(String, String)] = [
+        ("public.png", "png"),
+        ("public.jpeg", "jpg"),
+        ("public.heic", "heic"),
+        ("com.compuserve.gif", "gif"),
+        ("public.webp", "webp"),
+        ("public.tiff", "tiff"),
+        ("public.image", "png"),
+    ]
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)), UIPasteboard.general.hasImages {
+        if action == #selector(paste(_:)), Self.pasteboardHasImageContent(UIPasteboard.general) {
             return true
         }
         return super.canPerformAction(action, withSender: sender)
     }
 
     override func paste(_ sender: Any?) {
-        if UIPasteboard.general.hasImages, let image = UIPasteboard.general.image {
-            if let data = image.pngData() ?? image.jpegData(compressionQuality: 0.9),
-               let url = try? ComposerPasteboardImageHelper.writeTemporaryImageData(data, preferredExtension: "png") {
-                onPasteImages?([url])
-                return
+        let pasteboard = UIPasteboard.general
+        if Self.pasteboardHasImageContent(pasteboard) {
+            let urls = Self.extractImages(from: pasteboard)
+            if !urls.isEmpty {
+                onPasteImages?(urls)
+            } else {
+                onPasteFailure?("剪贴板图片读取失败，请重试或通过附件按钮添加")
             }
+            return
         }
         super.paste(sender)
+    }
+
+    private static func pasteboardHasImageContent(_ pasteboard: UIPasteboard) -> Bool {
+        if pasteboard.hasImages { return true }
+        for (uti, _) in imagePasteboardTypeIdentifiers {
+            if pasteboard.contains(pasteboardTypes: [uti]) { return true }
+        }
+        return false
+    }
+
+    private static func extractImages(from pasteboard: UIPasteboard) -> [URL] {
+        var urls: [URL] = []
+        if let images = pasteboard.images, !images.isEmpty {
+            for image in images {
+                if let data = image.pngData() ?? image.jpegData(compressionQuality: 0.9),
+                   let url = try? ComposerPasteboardImageHelper.writeTemporaryImageData(data, preferredExtension: "png") {
+                    urls.append(url)
+                }
+            }
+            if !urls.isEmpty { return urls }
+        }
+        for (uti, ext) in imagePasteboardTypeIdentifiers {
+            if let data = pasteboard.data(forPasteboardType: uti), !data.isEmpty,
+               let url = try? ComposerPasteboardImageHelper.writeTemporaryImageData(data, preferredExtension: ext) {
+                return [url]
+            }
+        }
+        return []
     }
 }
 
@@ -916,6 +1095,7 @@ private struct IOSComposerTextView: UIViewRepresentable {
     let resignFocusCommandToken: Int
     let moveCaretToEndToken: Int
     let onPasteImages: ([URL]) -> Void
+    let onPasteFailure: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -933,12 +1113,14 @@ private struct IOSComposerTextView: UIViewRepresentable {
         textView.showsHorizontalScrollIndicator = false
         textView.text = text
         textView.onPasteImages = onPasteImages
+        textView.onPasteFailure = onPasteFailure
         return textView
     }
 
     func updateUIView(_ textView: MulticaComposerUITextView, context: Context) {
         context.coordinator.parent = self
         textView.onPasteImages = onPasteImages
+        textView.onPasteFailure = onPasteFailure
 
         let hasMarked = textView.markedTextRange != nil
         // CRITICAL IME GUARD: Never overwrite textView.text or selection while IME has marked text!

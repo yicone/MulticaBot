@@ -1037,6 +1037,7 @@ final class DerivedIssueFlowTests: XCTestCase {
         )
         let store = ChatStore(service: service, mode: .live)
         await store.loadInitialData()
+        await store.waitForBackgroundHydration()
 
         // 1. Anchoring via `sourceMessageId` and fallback `sourceTaskId`.
         XCTAssertEqual(store.wakeups(anchoredTo: msgA, in: chatThreadId).map(\.id), ["wk-1"])

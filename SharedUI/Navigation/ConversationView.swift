@@ -40,6 +40,10 @@ struct ConversationView: View {
     @State private var suppressOutlineScrollSyncUntil: Date = .distantPast
     #if os(macOS)
     @State private var isOutlineOverlayExpanded = false
+    @State private var isOutlinePinnedOpen = false
+    @State private var isHoveringOutlineMinimap = false
+    @State private var isHoveringOutlineCard = false
+    @State private var outlineHoverTask: Task<Void, Never>?
     #else
     @State private var isOutlineSheetPresented = false
     #endif
@@ -159,22 +163,35 @@ struct ConversationView: View {
 
                 #if os(macOS)
                 if !outline.isEmpty {
+                    // Positioned clear of the native macOS vertical scrollbar (~16pt) with compact
+                    // hit-testing so the scrollbar is always fully draggable.
                     ConversationOutlineMinimapBar(
                         outline: outline,
                         activeNodeId: activeOutlineNodeId,
                         isOverlayExpanded: isOutlineOverlayExpanded,
                         onToggleOverlay: {
+                            outlineHoverTask?.cancel()
                             withAnimation(.snappy(duration: 0.2)) {
-                                isOutlineOverlayExpanded.toggle()
+                                if isOutlineOverlayExpanded && isOutlinePinnedOpen {
+                                    isOutlinePinnedOpen = false
+                                    isOutlineOverlayExpanded = false
+                                } else {
+                                    isOutlinePinnedOpen = true
+                                    isOutlineOverlayExpanded = true
+                                }
                             }
+                        },
+                        onHoverChanged: { hovering in
+                            isHoveringOutlineMinimap = hovering
+                            updateOutlineHoverState()
                         },
                         onSelectNode: { messageId in
                             jumpToOutlineNode(messageId)
                         }
                     )
-                    .frame(maxHeight: .infinity, alignment: .center)
-                    .padding(.trailing, 4)
+                    .padding(.trailing, ConversationOutlineHoverPolicy.minimapTrailingPadding)
                     .padding(.vertical, 12)
+                    .frame(maxHeight: .infinity, alignment: .center)
                     .zIndex(20)
 
                     if isOutlineOverlayExpanded {
@@ -183,15 +200,26 @@ struct ConversationView: View {
                             activeNodeId: activeOutlineNodeId,
                             onSelectNode: { messageId in
                                 jumpToOutlineNode(messageId)
+                                outlineHoverTask?.cancel()
+                                withAnimation(.snappy(duration: 0.18)) {
+                                    isOutlinePinnedOpen = false
+                                    isOutlineOverlayExpanded = false
+                                }
                             },
                             onCollapse: {
+                                outlineHoverTask?.cancel()
                                 withAnimation(.snappy(duration: 0.2)) {
+                                    isOutlinePinnedOpen = false
                                     isOutlineOverlayExpanded = false
                                 }
                             }
                         )
+                        .onHover { hovering in
+                            isHoveringOutlineCard = hovering
+                            updateOutlineHoverState()
+                        }
                         .padding(.top, 10)
-                        .padding(.trailing, 32)
+                        .padding(.trailing, ConversationOutlineHoverPolicy.floatingCardTrailingPadding)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                         .zIndex(30)
                     }
@@ -342,6 +370,48 @@ struct ConversationView: View {
             }
         }
     }
+
+    #if os(macOS)
+    private func updateOutlineHoverState() {
+        outlineHoverTask?.cancel()
+        let shouldStayOpen = ConversationOutlineHoverPolicy.shouldRemainExpanded(
+            isHoveringMinimap: isHoveringOutlineMinimap,
+            isHoveringCard: isHoveringOutlineCard,
+            isPinnedOpen: isOutlinePinnedOpen
+        )
+        if shouldStayOpen {
+            guard !isOutlineOverlayExpanded else { return }
+            outlineHoverTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(ConversationOutlineHoverPolicy.openDelayMilliseconds))
+                guard !Task.isCancelled else { return }
+                if ConversationOutlineHoverPolicy.shouldRemainExpanded(
+                    isHoveringMinimap: isHoveringOutlineMinimap,
+                    isHoveringCard: isHoveringOutlineCard,
+                    isPinnedOpen: isOutlinePinnedOpen
+                ) {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        isOutlineOverlayExpanded = true
+                    }
+                }
+            }
+        } else {
+            guard isOutlineOverlayExpanded else { return }
+            outlineHoverTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(ConversationOutlineHoverPolicy.closeGraceMilliseconds))
+                guard !Task.isCancelled else { return }
+                if !ConversationOutlineHoverPolicy.shouldRemainExpanded(
+                    isHoveringMinimap: isHoveringOutlineMinimap,
+                    isHoveringCard: isHoveringOutlineCard,
+                    isPinnedOpen: isOutlinePinnedOpen
+                ) {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        isOutlineOverlayExpanded = false
+                    }
+                }
+            }
+        }
+    }
+    #endif
 
     private func computeOutlineSyncToken(messages: [ChatMessageItem]) -> Int {
         var hasher = Hasher()
@@ -3363,6 +3433,7 @@ private struct ConversationOutlineMinimapBar: View {
     let activeNodeId: UUID?
     let isOverlayExpanded: Bool
     let onToggleOverlay: () -> Void
+    let onHoverChanged: (Bool) -> Void
     let onSelectNode: (UUID) -> Void
 
     @State private var isHovered = false
@@ -3453,6 +3524,7 @@ private struct ConversationOutlineMinimapBar: View {
             withAnimation(.easeOut(duration: 0.14)) {
                 isHovered = hovering
             }
+            onHoverChanged(hovering)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("会话目录刻度条")

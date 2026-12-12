@@ -101,21 +101,35 @@ extension MainShellRouter {
             return true
 
         case .review(let issueId, let threadId):
-            let threadIds = threadId.map { [$0] } ?? chatStore.threads.map(\.id)
-            for candidate in threadIds {
-                let gate = chatStore.messages(for: candidate).last { item in
+            #if os(iOS)
+            let isMobile = true
+            #else
+            let isMobile = false
+            #endif
+            guard let target = IssueNotificationNavigationPolicy.resolveReviewTarget(
+                issueId: issueId,
+                preferredThreadId: threadId,
+                threads: chatStore.threads,
+                messagesByThread: chatStore.messagesByThread,
+                isMobilePlatform: isMobile
+            ) else {
+                return false
+            }
+
+            openThread(target.threadId, in: chatStore)
+
+            if target.shouldAutoPresentDiff {
+                let gate = chatStore.messages(for: target.threadId).last { item in
                     if case .reviewGate(let existingIssueId, _, _, _, _, _, _) = item.content {
                         return existingIssueId == issueId
                     }
                     return false
                 }
-                if let gate, let context = ReviewDiffContext(item: gate, threadId: candidate) {
-                    openThread(candidate, in: chatStore)
+                if let gate, let context = ReviewDiffContext(item: gate, threadId: target.threadId) {
                     presentDiff(context)
-                    return true
                 }
             }
-            return false
+            return true
 
         case .run(let runId, let threadId):
             guard chatStore.threads.contains(where: { $0.id == threadId }) else { return false }

@@ -58,6 +58,7 @@ public final class MulticaSyncCoordinator {
 
     @ObservationIgnored
     private var streamTask: Task<Void, Never>?
+    private var auxiliaryLoadTask: Task<Void, Never>?
     @ObservationIgnored
     private var catchUpTask: Task<Void, Never>?
     @ObservationIgnored
@@ -211,10 +212,20 @@ public final class MulticaSyncCoordinator {
     }
 
     public func loadAll() async {
-        async let agentsTask: Void = agentStore.loadAgents()
-        async let runtimesTask: Void = runtimeStore.loadRuntimes()
-        _ = await (agentsTask, runtimesTask)
+        // Kick off secondary stores (agents + runtimes) concurrently without blocking the
+        // primary thread/issue list & active conversation from becoming interactive immediately.
+        auxiliaryLoadTask?.cancel()
+        let auxTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            async let agentsTask: Void = self.agentStore.loadAgents()
+            async let runtimesTask: Void = self.runtimeStore.loadRuntimes()
+            _ = await (agentsTask, runtimesTask)
+        }
+        auxiliaryLoadTask = auxTask
         await chatStore.loadInitialData()
+        if mode == .mock {
+            await auxTask.value
+        }
     }
 
     /// Tests connectivity to a candidate Multica server URL and PAT token.
@@ -266,7 +277,9 @@ public final class MulticaSyncCoordinator {
         }
 
         if newMode == .live && autoConnectStream {
-            await startEventStream()
+            Task { @MainActor [weak self] in
+                await self?.startEventStream()
+            }
         }
     }
 

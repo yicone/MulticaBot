@@ -159,6 +159,8 @@ public final class ChatStore {
     @ObservationIgnored
     private var service: any MulticaServiceProtocol
     @ObservationIgnored
+    private var backgroundHydrationTask: Task<Void, Never>?
+    @ObservationIgnored
     internal let derivedIssueLinkStore: any DerivedIssueLinkStoring
     @ObservationIgnored
     private var activeStreamCountByThread: [String: Int] = [:]
@@ -250,7 +252,10 @@ public final class ChatStore {
             sessionCreationError = nil
             if clearCachedData {
                 loadGeneration += 1
+                backgroundHydrationTask?.cancel()
+                backgroundHydrationTask = nil
                 threads = []
+                projects = []
                 messagesByThread = [:]
                 selectedThreadId = nil
                 loadingMessageThreadIds = []
@@ -673,9 +678,17 @@ public final class ChatStore {
         }
     }
 
+    /// Awaits any in-flight background hydration started by `loadInitialData()` (useful in tests
+    /// that assert secondary threads' messages right after initial load).
+    public func waitForBackgroundHydration() async {
+        await backgroundHydrationTask?.value
+    }
+
     public func loadInitialData() async {
         loadGeneration += 1
         let generation = loadGeneration
+        backgroundHydrationTask?.cancel()
+        backgroundHydrationTask = nil
         isLoading = true
         isLoadingThreads = true
         lastErrorMessage = nil
@@ -690,9 +703,6 @@ public final class ChatStore {
             let fetchedThreads = try await service.fetchThreads()
             guard generation == loadGeneration else { return }
             threads = fetchedThreads
-            if let fetchedProjects = try? await service.fetchProjects(), generation == loadGeneration {
-                projects = fetchedProjects
-            }
 
             if selectedThreadId == nil || !fetchedThreads.contains(where: { $0.id == selectedThreadId }) {
                 selectedThreadId = fetchedThreads.first?.id
@@ -701,91 +711,6 @@ public final class ChatStore {
                let idx = threads.firstIndex(where: { $0.id == currentSelectedId }),
                threads[idx].unreadCount != 0 {
                 threads[idx].unreadCount = 0
-            }
-            isLoadingThreads = false
-
-            let targetSelectedId = selectedThreadId
-            var orderedIds: [String] = []
-            if let targetSelectedId, fetchedThreads.contains(where: { $0.id == targetSelectedId }) {
-                orderedIds.append(targetSelectedId)
-            }
-            for thread in fetchedThreads where thread.id != targetSelectedId {
-                orderedIds.append(thread.id)
-            }
-
-            for id in orderedIds {
-                loadingMessageThreadIds.insert(id)
-            }
-            defer {
-                if generation == loadGeneration {
-                    for id in orderedIds {
-                        loadingMessageThreadIds.remove(id)
-                    }
-                }
-            }
-
-            if let firstId = orderedIds.first {
-                do {
-                    let raw = try await service.fetchMessages(for: firstId)
-                    guard generation == loadGeneration else { return }
-                    applyRestMessages(raw, for: firstId)
-                } catch {
-                    if generation == loadGeneration {
-                        recordErrorIfNeeded(error)
-                    }
-                }
-                if generation == loadGeneration, !isIssueThread(firstId) {
-                    await loadWakeups(for: firstId)
-                }
-                if generation == loadGeneration {
-                    loadingMessageThreadIds.remove(firstId)
-                }
-            }
-
-            let remainingIds = Array(orderedIds.dropFirst())
-            let batchSize = 6
-            var index = 0
-            while index < remainingIds.count {
-                guard generation == loadGeneration else { return }
-                let end = min(index + batchSize, remainingIds.count)
-                let batch = Array(remainingIds[index..<end])
-                let currentService = self.service
-                let results: [(String, Result<[ChatMessageItem], Error>, [ChatWakeupItem]?)] = await withTaskGroup(
-                    of: (String, Result<[ChatMessageItem], Error>, [ChatWakeupItem]?).self
-                ) { group in
-                    for tid in batch {
-                        let shouldLoadWakeups = !tid.hasPrefix(ChatThread.issueIDPrefix)
-                        group.addTask {
-                            let msgResult: Result<[ChatMessageItem], Error>
-                            do {
-                                let msgs = try await currentService.fetchMessages(for: tid)
-                                msgResult = .success(msgs)
-                            } catch {
-                                msgResult = .failure(error)
-                            }
-                            let wakeups: [ChatWakeupItem]? = shouldLoadWakeups
-                                ? (try? await currentService.fetchChatWakeups(for: tid))
-                                : nil
-                            return (tid, msgResult, wakeups)
-                        }
-                    }
-                    var collected: [(String, Result<[ChatMessageItem], Error>, [ChatWakeupItem]?)] = []
-                    for await result in group {
-                        collected.append(result)
-                    }
-                    return collected
-                }
-                guard generation == loadGeneration else { return }
-                for (tid, result, wakeups) in results {
-                    if case .success(let msgs) = result {
-                        applyRestMessages(msgs, for: tid)
-                    }
-                    if let wakeups, !isIssueThread(tid) {
-                        wakeupsByThread[tid] = wakeups.sorted { $0.createdAt < $1.createdAt }
-                    }
-                    loadingMessageThreadIds.remove(tid)
-                }
-                index = end
             }
 
             let validThreadIds = Set(fetchedThreads.map(\.id))
@@ -798,6 +723,121 @@ public final class ChatStore {
                 optimisticUserMessageIdsByThread.removeValue(forKey: staleId)
                 activeStreamingThreadIds.remove(staleId)
                 pendingChangeRequestByThread.removeValue(forKey: staleId)
+            }
+
+            // Unblock the primary workspace UI immediately once the thread & issue list is ready.
+            isLoadingThreads = false
+            isLoading = false
+
+            let targetSelectedId = selectedThreadId
+            var orderedIds: [String] = []
+            if let targetSelectedId, fetchedThreads.contains(where: { $0.id == targetSelectedId }) {
+                orderedIds.append(targetSelectedId)
+            }
+            for thread in fetchedThreads where thread.id != targetSelectedId {
+                orderedIds.append(thread.id)
+            }
+
+            // Fetch ONLY the active selected thread's messages (+ wakeups concurrently, 0 extra RTT)
+            // immediately so the open conversation renders right away, while projects and all other
+            // threads hydrate asynchronously.
+            if let firstId = orderedIds.first {
+                loadingMessageThreadIds.insert(firstId)
+                defer {
+                    if generation == loadGeneration {
+                        loadingMessageThreadIds.remove(firstId)
+                    }
+                }
+                let shouldLoadFirstWakeups = !isIssueThread(firstId)
+                let currentService = self.service
+                async let messagesResult: Result<[ChatMessageItem], Error> = {
+                    do {
+                        return .success(try await currentService.fetchMessages(for: firstId))
+                    } catch {
+                        return .failure(error)
+                    }
+                }()
+                async let firstWakeupsResult: [ChatWakeupItem]? = {
+                    guard shouldLoadFirstWakeups else { return nil }
+                    return try? await currentService.fetchChatWakeups(for: firstId)
+                }()
+                let (msgResult, firstWakeups) = await (messagesResult, firstWakeupsResult)
+                guard generation == loadGeneration else { return }
+                switch msgResult {
+                case .success(let raw):
+                    applyRestMessages(raw, for: firstId)
+                case .failure(let error):
+                    recordErrorIfNeeded(error)
+                }
+                if let firstWakeups {
+                    wakeupsByThread[firstId] = firstWakeups.sorted { $0.createdAt < $1.createdAt }
+                }
+            }
+
+            // Kick off projects and remaining thread hydration.
+            // In `.live` mode this runs asynchronously so Workspace launch & switching NEVER wait
+            // for dozens of secondary HTTP calls; in `.mock` mode (in-memory, ~0ms) we await it so
+            // deterministic mock snapshots and tests see the full dataset immediately.
+            let remainingIds = Array(orderedIds.dropFirst())
+            let currentService = self.service
+            let hydrationTask = Task { @MainActor [weak self] in
+                guard let self, self.loadGeneration == generation, !Task.isCancelled else { return }
+
+                if let fetchedProjects = try? await currentService.fetchProjects(),
+                   self.loadGeneration == generation,
+                   !Task.isCancelled {
+                    self.projects = fetchedProjects
+                }
+
+                let batchSize = 6
+                var index = 0
+                while index < remainingIds.count {
+                    guard self.loadGeneration == generation, !Task.isCancelled else { return }
+                    let end = min(index + batchSize, remainingIds.count)
+                    let batch = Array(remainingIds[index..<end])
+                    let results: [(String, Result<[ChatMessageItem], Error>, [ChatWakeupItem]?)] = await withTaskGroup(
+                        of: (String, Result<[ChatMessageItem], Error>, [ChatWakeupItem]?).self
+                    ) { group in
+                        for tid in batch {
+                            let shouldLoadWakeups = !tid.hasPrefix(ChatThread.issueIDPrefix)
+                            group.addTask {
+                                let msgResult: Result<[ChatMessageItem], Error>
+                                do {
+                                    let msgs = try await currentService.fetchMessages(for: tid)
+                                    msgResult = .success(msgs)
+                                } catch {
+                                    msgResult = .failure(error)
+                                }
+                                let wakeups: [ChatWakeupItem]? = shouldLoadWakeups
+                                    ? (try? await currentService.fetchChatWakeups(for: tid))
+                                    : nil
+                                return (tid, msgResult, wakeups)
+                            }
+                        }
+                        var collected: [(String, Result<[ChatMessageItem], Error>, [ChatWakeupItem]?)] = []
+                        for await result in group {
+                            collected.append(result)
+                        }
+                        return collected
+                    }
+                    guard self.loadGeneration == generation, !Task.isCancelled else { return }
+                    for (tid, result, wakeups) in results {
+                        if case .success(let msgs) = result {
+                            self.applyRestMessages(msgs, for: tid)
+                        }
+                        if let wakeups, !self.isIssueThread(tid) {
+                            self.wakeupsByThread[tid] = wakeups.sorted { $0.createdAt < $1.createdAt }
+                        }
+                    }
+                    index = end
+                }
+                if self.loadGeneration == generation, !Task.isCancelled {
+                    self.syncAllDerivedIssues()
+                }
+            }
+            backgroundHydrationTask = hydrationTask
+            if mode == .mock {
+                await hydrationTask.value
             }
             syncAllDerivedIssues()
         } catch {

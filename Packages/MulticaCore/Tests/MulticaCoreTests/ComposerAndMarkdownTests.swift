@@ -248,4 +248,95 @@ struct ComposerAndMarkdownTests {
         #expect(store.threads.first?.projectId == "proj-original")
         #expect(store.lastErrorMessage != nil)
     }
+
+    // MARK: - 5. Workspace Switch Non-Blocking Load, iOS Notification Routing & Outline Hover Policy
+
+    @Test("ChatStore.loadInitialData unblocks immediately without waiting for slow secondary threads or projects")
+    @MainActor
+    func loadInitialDataDoesNotBlockOnSecondaryThreadsOrProjects() async {
+        struct SlowSecondaryService: MulticaServiceProtocol {
+            func fetchAgents() async throws -> [AgentContact] { [] }
+            func fetchRuntimes() async throws -> [RuntimeNode] { [] }
+            func fetchThreads() async throws -> [ChatThread] {
+                [
+                    ChatThread(id: "chat-1", title: "Primary", isGroup: false, kind: .directChat, participants: []),
+                    ChatThread(id: "chat-2", title: "Secondary", isGroup: false, kind: .directChat, participants: []),
+                ]
+            }
+            func fetchProjects() async throws -> [MulticaProject] {
+                try? await Task.sleep(for: .seconds(5))
+                return [MulticaProject(id: "p1", name: "Slow Project")]
+            }
+            func fetchMessages(for threadId: String) async throws -> [ChatMessageItem] {
+                if threadId == "chat-2" {
+                    try? await Task.sleep(for: .seconds(5))
+                }
+                return []
+            }
+            func sendMessage(text: String, attachments: [URL], in threadId: String) async throws -> AsyncStream<ChatStreamUpdate> {
+                AsyncStream { $0.finish() }
+            }
+            func steerActiveRun(message: String, in threadId: String, runId: String?) async throws -> AsyncStream<ChatStreamUpdate> {
+                AsyncStream { $0.finish() }
+            }
+            func submitReviewDecision(_ decision: ReviewDecision, for issueId: String, in threadId: String, comment: String?) async throws {}
+            func submitReviewDecision(_ decision: ReviewDecision, for issueId: String, in threadId: String, comment: String?, attachments: [URL]) async throws {}
+            func answerBlocker(option: String, for issueId: String, in threadId: String) async throws {}
+        }
+
+        let store = ChatStore(service: SlowSecondaryService(), mode: .live)
+        let start = Date()
+        await store.loadInitialData()
+        let elapsed = Date().timeIntervalSince(start)
+
+        // Must complete well under 1s instead of blocking for the 5s secondary fetches.
+        #expect(elapsed < 1.0)
+        #expect(store.threads.count == 2)
+        #expect(store.isLoading == false)
+        #expect(store.isLoadingThreads == false)
+    }
+
+    @Test("IssueNotificationNavigationPolicy opens Issue detail directly on iOS without pushing Diff first")
+    func issueNotificationOpensIssueDetailDirectlyOnIOS() {
+        let issueThread = ChatThread(
+            id: "issue-uuid-42",
+            title: "Fix Auth Timeout",
+            isGroup: false,
+            kind: .issue,
+            participants: [],
+            activeIssueId: "uuid-42",
+            issueIdentifier: "MUL-42"
+        )
+
+        let iosTarget = IssueNotificationNavigationPolicy.resolveReviewTarget(
+            issueId: "MUL-42",
+            preferredThreadId: nil,
+            threads: [issueThread],
+            messagesByThread: [:],
+            isMobilePlatform: true
+        )
+        #expect(iosTarget?.threadId == "issue-uuid-42")
+        #expect(iosTarget?.shouldAutoPresentDiff == false)
+
+        let macTarget = IssueNotificationNavigationPolicy.resolveReviewTarget(
+            issueId: "MUL-42",
+            preferredThreadId: nil,
+            threads: [issueThread],
+            messagesByThread: [:],
+            isMobilePlatform: false
+        )
+        #expect(macTarget?.threadId == "issue-uuid-42")
+        #expect(macTarget?.shouldAutoPresentDiff == true)
+    }
+
+    @Test("ConversationOutlineHoverPolicy clears macOS scrollbar and keeps overlay open across minimap/card hover")
+    func outlineHoverPolicyClearsScrollbarAndHandlesHoverState() {
+        #expect(ConversationOutlineHoverPolicy.minimapTrailingPadding >= 20)
+        #expect(ConversationOutlineHoverPolicy.floatingCardTrailingPadding > ConversationOutlineHoverPolicy.minimapTrailingPadding)
+
+        #expect(ConversationOutlineHoverPolicy.shouldRemainExpanded(isHoveringMinimap: true, isHoveringCard: false, isPinnedOpen: false) == true)
+        #expect(ConversationOutlineHoverPolicy.shouldRemainExpanded(isHoveringMinimap: false, isHoveringCard: true, isPinnedOpen: false) == true)
+        #expect(ConversationOutlineHoverPolicy.shouldRemainExpanded(isHoveringMinimap: false, isHoveringCard: false, isPinnedOpen: true) == true)
+        #expect(ConversationOutlineHoverPolicy.shouldRemainExpanded(isHoveringMinimap: false, isHoveringCard: false, isPinnedOpen: false) == false)
+    }
 }
