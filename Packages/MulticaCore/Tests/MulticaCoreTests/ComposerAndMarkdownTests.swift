@@ -339,4 +339,47 @@ struct ComposerAndMarkdownTests {
         #expect(ConversationOutlineHoverPolicy.shouldRemainExpanded(isHoveringMinimap: false, isHoveringCard: false, isPinnedOpen: true) == true)
         #expect(ConversationOutlineHoverPolicy.shouldRemainExpanded(isHoveringMinimap: false, isHoveringCard: false, isPinnedOpen: false) == false)
     }
+
+    // MARK: - 6. Wakeup Post-Trigger Live Feedback
+
+    @Test("ChatStore shows live wakeup feedback after wakeupDivider and clears once agent replies")
+    @MainActor
+    func wakeupDividerTriggersLiveThinkingStateAndClearsOnAgentReply() async {
+        let mock = MockMulticaService()
+        let store = ChatStore(service: mock, mode: .mock)
+        await store.loadInitialData()
+
+        guard let directThread = store.threads.first(where: { $0.kind == .directChat }) else {
+            Issue.record("Expected directChat thread in MockMulticaService")
+            return
+        }
+
+        // 1. Receiving a wakeup divider via WS immediately surfaces live feedback ("回调唤醒执行中"),
+        // even when older agentText / reviewGate messages existed earlier in the thread.
+        let wakeupMessage = ChatMessageItem.wakeupDivider(
+            createdAt: Date(),
+            wakeupId: "wk-live-1",
+            title: "等待 Reviewer · Hermes 完成 ACM-1134"
+        )
+        store.applySSEEvent(.messageUpserted(threadId: directThread.id, message: wakeupMessage))
+
+        let thinking = store.pendingThinkingState(for: directThread.id)
+        #expect(thinking != nil)
+        #expect(thinking?.label == "回调唤醒执行中")
+
+        // 2. Once the agent starts emitting non-empty reply tokens after the wakeup, the thinking
+        // placeholder yields smoothly to the real reply.
+        let replyId = UUID()
+        store.applySSEEvent(
+            .agentTextDelta(
+                threadId: directThread.id,
+                messageId: replyId,
+                senderAgentId: directThread.primaryAgent?.id,
+                senderName: directThread.primaryAgent?.name,
+                delta: "ACM-1134 复验已完成。",
+                isStreaming: true
+            )
+        )
+        #expect(store.pendingThinkingState(for: directThread.id) == nil)
+    }
 }

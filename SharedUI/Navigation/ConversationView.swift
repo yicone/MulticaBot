@@ -1095,7 +1095,12 @@ private struct MessageListView: View {
                         }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                #if os(macOS)
+                .padding(.leading, ChatLayoutMetrics.horizontalPadding)
+                .padding(.trailing, outline.isEmpty ? ChatLayoutMetrics.horizontalPadding + 14 : 54)
+                #else
                 .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+                #endif
                 .padding(.top, 12)
                 .padding(.bottom, 16)
                 .onGeometryChange(for: UUID?.self) { content in
@@ -2331,9 +2336,23 @@ private struct LinkedDerivedIssuesBar: View {
                     .help(link.issueTitle)
                 }
             }
-            .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+            .padding(.leading, 4)
+            .padding(.trailing, 20)
             .padding(.vertical, 6)
         }
+        .mask(
+            HStack(spacing: 0) {
+                Color.black
+                LinearGradient(
+                    colors: [.black, .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 22)
+            }
+        )
+        .padding(.leading, 12)
+        .padding(.trailing, 14)
         .background(Color.primary.opacity(0.025))
     }
 }
@@ -3077,23 +3096,30 @@ private struct WakeupDividerRow: View {
         return "回调唤醒已触发"
     }
 
+    private var fullHelpText: String {
+        "\(labelText)（\(MessageTimestampFormatter.string(for: createdAt))）"
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Rectangle()
                 .fill(Color.primary.opacity(0.08))
-                .frame(height: 1)
+                .frame(minWidth: 16, maxWidth: .infinity, maxHeight: 1)
 
             HStack(spacing: 6) {
                 Image(systemName: "bell.badge")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .fixedSize()
                 Text(labelText)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 Text(createdAt, style: .time)
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                    .fixedSize()
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
@@ -3102,10 +3128,12 @@ private struct WakeupDividerRow: View {
                 Capsule()
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
             )
+            .layoutPriority(1)
+            .help(fullHelpText)
 
             Rectangle()
                 .fill(Color.primary.opacity(0.08))
-                .frame(height: 1)
+                .frame(minWidth: 16, maxWidth: .infinity, maxHeight: 1)
         }
         .padding(.vertical, 4)
     }

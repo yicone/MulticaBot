@@ -464,31 +464,40 @@ public final class ChatStore {
         return nil
     }
 
-    /// Returns lightweight "thinking" feedback immediately after sending a prompt (or when a thread
-    /// is running with no visible progress pill or streamed tokens yet). Yields smoothly to
-    /// `liveRunStatus` or the first non-empty streaming `agentText` token.
+    /// Returns lightweight "thinking" feedback immediately after sending a prompt, triggering a
+    /// callback wakeup, or when a thread is running with no visible progress pill or streamed tokens
+    /// yet. Yields smoothly to `liveRunStatus` or the first non-empty streaming `agentText` token.
     public func pendingThinkingState(for threadId: String) -> PendingThinkingState? {
         if activeRunId(for: threadId) != nil {
             return nil
         }
 
         let messages = messagesByThread[threadId] ?? []
-        let lastUserPromptIndex = messages.lastIndex { item in
-            if case .userPrompt = item.content { return true }
-            return false
+        let lastTurnStartIndex = messages.lastIndex { item in
+            switch item.content {
+            case .userPrompt, .wakeupDivider:
+                return true
+            default:
+                return false
+            }
         }
+        let isWakeupTurn: Bool = {
+            guard let idx = lastTurnStartIndex else { return false }
+            if case .wakeupDivider = messages[idx].content { return true }
+            return false
+        }()
         let trailingSlice: ArraySlice<ChatMessageItem>
-        if let lastUserPromptIndex {
-            trailingSlice = messages[messages.index(after: lastUserPromptIndex)...]
+        if let lastTurnStartIndex {
+            trailingSlice = messages[messages.index(after: lastTurnStartIndex)...]
         } else {
             trailingSlice = messages[...]
         }
 
-        // Once streaming text has emitted its first non-whitespace token (or a review/blocker card
-        // appeared after the latest prompt), that message takes over visually.
+        // Once streaming text has emitted its first non-whitespace token (or a completed agent reply
+        // or review/blocker card appeared after the latest prompt/wakeup), that message takes over visually.
         for item in trailingSlice {
             switch item.content {
-            case .agentText(let markdown, true):
+            case .agentText(let markdown, _):
                 if !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return nil
                 }
@@ -499,8 +508,26 @@ public final class ChatStore {
             }
         }
 
+        let thinkingLabel = isWakeupTurn ? "回调唤醒执行中" : "正在思考"
+
         if let startedAt = pendingReplyStartedAtByThread[threadId] {
-            return PendingThinkingState(startedAt: startedAt, label: "正在思考")
+            return PendingThinkingState(startedAt: startedAt, label: thinkingLabel)
+        }
+
+        if let last = messages.last, case .wakeupDivider(let wakeupId, _) = last.content {
+            let matchingWakeup = wakeupId.flatMap { wakeup(withId: $0, in: threadId) }
+            let taskStatus = matchingWakeup?.lastTaskStatus?.lowercased()
+            let taskIsActive = taskStatus == nil
+                || taskStatus == "queued"
+                || taskStatus == "dispatched"
+                || taskStatus == "running"
+                || taskStatus == "waiting_local_directory"
+            let wakeupIsInFlight = (matchingWakeup?.status == .fired && taskIsActive)
+                || matchingWakeup?.status == .active
+                || (matchingWakeup == nil && Date().timeIntervalSince(last.createdAt) < 1800)
+            if isThreadRunning(threadId) || wakeupIsInFlight {
+                return PendingThinkingState(startedAt: last.createdAt, label: "回调唤醒执行中")
+            }
         }
 
         if isThreadRunning(threadId) {
@@ -508,7 +535,7 @@ public final class ChatStore {
                 return PendingThinkingState(startedAt: last.createdAt, label: "正在思考")
             }
             if activeStreamingThreadIds.contains(threadId) {
-                return PendingThinkingState(startedAt: messages.last?.createdAt ?? Date(), label: "正在思考")
+                return PendingThinkingState(startedAt: messages.last?.createdAt ?? Date(), label: thinkingLabel)
             }
         }
 
@@ -1388,10 +1415,19 @@ public final class ChatStore {
                 quickActionsByThread[threadId] = actions
             }
 
-        case .chatWakeupChanged(let threadId, _, _, _):
+        case .chatWakeupChanged(let threadId, _, let status, let taskId):
             guard !isIssueThread(threadId) else { break }
+            let isTriggered = status == .fired || (taskId != nil && status != .cancelled && status != .failed)
+            if isTriggered {
+                if pendingReplyStartedAtByThread[threadId] == nil {
+                    pendingReplyStartedAtByThread[threadId] = Date()
+                }
+            }
             Task { [weak self] in
                 await self?.loadWakeups(for: threadId)
+                if isTriggered {
+                    await self?.loadMessages(for: threadId, force: true)
+                }
             }
 
         case .pullRequestUpdated(let issueId, let pullRequest):
@@ -1483,10 +1519,14 @@ public final class ChatStore {
 
             case .wakeupDivider(let wakeupId, _):
                 quickActionsByThread[threadId] = []
+                pendingReplyStartedAtByThread[threadId] = message.createdAt
                 applyStreamUpdate(.upsertMessage(message), in: threadId)
-                if let wakeupId, wakeup(withId: wakeupId, in: threadId) == nil, !isIssueThread(threadId) {
+                if !isIssueThread(threadId) {
                     Task { [weak self] in
-                        await self?.loadWakeups(for: threadId)
+                        if let wakeupId, self?.wakeup(withId: wakeupId, in: threadId) == nil {
+                            await self?.loadWakeups(for: threadId)
+                        }
+                        await self?.loadMessages(for: threadId, force: true)
                     }
                 }
             }
