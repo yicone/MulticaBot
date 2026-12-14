@@ -61,7 +61,11 @@ public final class ChatStore {
     }
 
     public private(set) var threads: [ChatThread] {
-        didSet { invalidateLeadDispatchCache() }
+        didSet {
+            if !suppressNextLeadDispatchCacheInvalidation {
+                invalidateLeadDispatchCache()
+            }
+        }
     }
     public var selectedThreadId: String?
     public private(set) var messagesByThread: [String: [ChatMessageItem]] {
@@ -82,6 +86,13 @@ public final class ChatStore {
     public private(set) var isLoading: Bool = false
     public private(set) var isLoadingThreads: Bool = false
     public private(set) var isSwitchingWorkspace: Bool = false
+    /// True while `loadInitialData()`'s background thread hydration task is still populating
+    /// secondary threads. Observers (notifications, Live Activities) wait for this to clear
+    /// before capturing a workspace baseline.
+    public private(set) var isHydratingBackgroundThreads: Bool = false
+    /// Monotonically incremented whenever workspace data is reset or cold-loaded, so
+    /// observers cannot miss a synchronous `isSwitchingWorkspace` toggle.
+    public private(set) var workspaceDataEpoch: UInt64 = 0
     public private(set) var loadingMessageThreadIds: Set<String> = []
     public internal(set) var lastErrorMessage: String?
     /// Parsed review diffs keyed by issue id, loaded on demand by `loadDiff`.
@@ -147,6 +158,24 @@ public final class ChatStore {
     internal var leadDispatchSynthesisCount: Int = 0
     @ObservationIgnored
     private var suppressNextLeadDispatchCacheInvalidation: Bool = false
+
+    private struct BufferedStreamingTextDelta {
+        let threadId: String
+        let messageId: UUID
+        var senderAgentId: String?
+        var senderName: String?
+        var delta: String
+        var isFromSSE: Bool
+    }
+
+    @ObservationIgnored
+    public var streamingCoalesceInterval: Duration = .milliseconds(50)
+    @ObservationIgnored
+    private var bufferedStreamingDeltas: [String: BufferedStreamingTextDelta] = [:]
+    @ObservationIgnored
+    private var streamingFlushTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored
+    private var lastStreamingFlushAt: [String: ContinuousClock.Instant] = [:]
 
     internal func invalidateLeadDispatchCache() {
         leadDispatchDataRevision &+= 1
@@ -252,8 +281,11 @@ public final class ChatStore {
             sessionCreationError = nil
             if clearCachedData {
                 loadGeneration += 1
+                workspaceDataEpoch &+= 1
                 backgroundHydrationTask?.cancel()
                 backgroundHydrationTask = nil
+                isHydratingBackgroundThreads = false
+                cancelAllBufferedStreamingDeltas()
                 threads = []
                 projects = []
                 messagesByThread = [:]
@@ -714,8 +746,13 @@ public final class ChatStore {
     public func loadInitialData() async {
         loadGeneration += 1
         let generation = loadGeneration
+        if threads.isEmpty {
+            workspaceDataEpoch &+= 1
+        }
         backgroundHydrationTask?.cancel()
         backgroundHydrationTask = nil
+        isHydratingBackgroundThreads = false
+        cancelAllBufferedStreamingDeltas()
         isLoading = true
         isLoadingThreads = true
         lastErrorMessage = nil
@@ -807,7 +844,15 @@ public final class ChatStore {
             // deterministic mock snapshots and tests see the full dataset immediately.
             let remainingIds = Array(orderedIds.dropFirst())
             let currentService = self.service
+            if !remainingIds.isEmpty {
+                isHydratingBackgroundThreads = true
+            }
             let hydrationTask = Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.loadGeneration == generation {
+                        self.isHydratingBackgroundThreads = false
+                    }
+                }
                 guard let self, self.loadGeneration == generation, !Task.isCancelled else { return }
 
                 if let fetchedProjects = try? await currentService.fetchProjects(),
@@ -1464,6 +1509,7 @@ public final class ChatStore {
                 }
 
             case .agentText(_, false):
+                cancelBufferedStreamingDelta(for: threadId)
                 let replacedEphemeral = upsertCanonicalAgentMessage(message, in: threadId)
                 if wasNew && !replacedEphemeral {
                     quickActionsByThread[threadId] = []
@@ -1562,50 +1608,40 @@ public final class ChatStore {
                 in: threadId
             )
 
-            var list = messagesByThread[threadId] ?? []
-            var isPureStreamingContinuation = false
-            if let index = list.firstIndex(where: { $0.id == messageId }),
-               case .agentText(let existingMarkdown, let wasStreaming) = list[index].content {
-                isPureStreamingContinuation = wasStreaming && isStreaming
-                list[index].content = .agentText(
-                    markdown: existingMarkdown + delta,
-                    isStreaming: isStreaming
-                )
-                if let effectiveAgentId, AgentContact.normalizedAgentId(list[index].senderAgentId) == nil {
-                    list[index].senderAgentId = effectiveAgentId
+            let list = messagesByThread[threadId] ?? []
+            let isPureStreamingContinuation: Bool = {
+                guard isStreaming,
+                      let index = list.firstIndex(where: { $0.id == messageId }),
+                      case .agentText(_, let wasStreaming) = list[index].content else {
+                    return false
                 }
-                if let resolvedName, AgentContact.isGenericDisplayName(list[index].senderName) {
-                    list[index].senderName = resolvedName
-                }
-            } else {
-                quickActionsByThread[threadId] = []
-                list.append(
-                    ChatMessageItem.agentText(
-                        id: messageId,
-                        senderAgentId: effectiveAgentId,
-                        senderName: resolvedName,
-                        markdown: delta,
-                        isStreaming: isStreaming
-                    )
+                return wasStreaming
+            }()
+
+            if isPureStreamingContinuation,
+               shouldCoalesceStreamingDelta(threadId: threadId, messageId: messageId) {
+                enqueueBufferedStreamingDelta(
+                    threadId: threadId,
+                    messageId: messageId,
+                    senderAgentId: effectiveAgentId,
+                    senderName: resolvedName,
+                    delta: delta,
+                    isFromSSE: true
                 )
-                incrementUnreadIfUnselected(threadId)
+                return
             }
-            if isPureStreamingContinuation {
-                suppressNextLeadDispatchCacheInvalidation = true
-                messagesByThread[threadId] = list
-                suppressNextLeadDispatchCacheInvalidation = false
-            } else {
-                messagesByThread[threadId] = list
-            }
-            trackEphemeralStreamMessageId(messageId, in: threadId)
-            if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isStreaming {
-                pendingReplyStartedAtByThread.removeValue(forKey: threadId)
-            }
-            updateSSEStreamingFlag(threadId: threadId, messageId: messageId, isStreaming: isStreaming)
-            touchThreadActivity(threadId, throttleInterval: isPureStreamingContinuation ? 1.5 : 0)
-            if !isStreaming && isDirectChatThread(threadId) {
-                scanAndBindReferencedIssues(in: threadId)
-            }
+
+            let pendingPrefix = takeBufferedStreamingDelta(for: threadId, matching: messageId)
+            let combinedDelta = pendingPrefix + delta
+            applyAgentTextDeltaNow(
+                threadId: threadId,
+                messageId: messageId,
+                effectiveAgentId: effectiveAgentId,
+                resolvedName: resolvedName,
+                delta: combinedDelta,
+                isStreaming: isStreaming,
+                isFromSSE: true
+            )
 
         case .runStatusUpdated(
             let threadId,
@@ -1925,27 +1961,40 @@ public final class ChatStore {
             touchThreadActivity(threadId)
 
         case .appendAgentTextDelta(let messageId, let delta, let isStreaming):
-            var list = messagesByThread[threadId] ?? []
-            if let index = list.firstIndex(where: { $0.id == messageId }),
-               case .agentText(let existingMarkdown, _) = list[index].content {
-                list[index].content = .agentText(
-                    markdown: existingMarkdown + delta,
-                    isStreaming: isStreaming
+            let list = messagesByThread[threadId] ?? []
+            let isPureStreamingContinuation: Bool = {
+                guard isStreaming,
+                      let index = list.firstIndex(where: { $0.id == messageId }),
+                      case .agentText(_, let wasStreaming) = list[index].content else {
+                    return false
+                }
+                return wasStreaming
+            }()
+
+            if isPureStreamingContinuation,
+               shouldCoalesceStreamingDelta(threadId: threadId, messageId: messageId) {
+                enqueueBufferedStreamingDelta(
+                    threadId: threadId,
+                    messageId: messageId,
+                    senderAgentId: nil,
+                    senderName: nil,
+                    delta: delta,
+                    isFromSSE: false
                 )
-            } else {
-                list.append(
-                    ChatMessageItem.agentText(
-                        id: messageId,
-                        markdown: delta,
-                        isStreaming: isStreaming
-                    )
-                )
+                return
             }
-            messagesByThread[threadId] = list
-            if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isStreaming {
-                pendingReplyStartedAtByThread.removeValue(forKey: threadId)
-            }
-            touchThreadActivity(threadId)
+
+            let pendingPrefix = takeBufferedStreamingDelta(for: threadId, matching: messageId)
+            let combinedDelta = pendingPrefix + delta
+            applyAgentTextDeltaNow(
+                threadId: threadId,
+                messageId: messageId,
+                effectiveAgentId: nil,
+                resolvedName: nil,
+                delta: combinedDelta,
+                isStreaming: isStreaming,
+                isFromSSE: false
+            )
 
         case .updateRunStatus(
             let messageId,
@@ -2105,6 +2154,7 @@ public final class ChatStore {
     /// Replaces a thread's timeline from REST while ensuring historical messages never show
     /// a stuck streaming cursor, carry deduplicated canonical IDs, and resolve real agent names.
     private func applyRestMessages(_ rawMessages: [ChatMessageItem], for threadId: String) {
+        cancelBufferedStreamingDelta(for: threadId)
         var sanitized: [ChatMessageItem] = []
         var indexById: [UUID: Int] = [:]
         var hasActiveRun = false
@@ -2162,6 +2212,7 @@ public final class ChatStore {
         completingRunId: String? = nil,
         matchingMessageIds: Set<UUID>? = nil
     ) {
+        flushBufferedStreamingDelta(for: threadId)
         pendingReplyStartedAtByThread.removeValue(forKey: threadId)
         if var list = messagesByThread[threadId] {
             var changed = false
@@ -2383,13 +2434,201 @@ public final class ChatStore {
         list = kept
     }
 
-    private func touchThreadActivity(_ threadId: String, throttleInterval: TimeInterval = 0) {
+    private func touchThreadActivity(
+        _ threadId: String,
+        throttleInterval: TimeInterval = 0,
+        suppressCacheInvalidation: Bool = false
+    ) {
         guard let index = threads.firstIndex(where: { $0.id == threadId }) else { return }
         let now = Date()
         if throttleInterval > 0, now.timeIntervalSince(threads[index].lastActivityAt) < throttleInterval {
             return
         }
-        threads[index].lastActivityAt = now
+        if suppressCacheInvalidation {
+            suppressNextLeadDispatchCacheInvalidation = true
+            threads[index].lastActivityAt = now
+            suppressNextLeadDispatchCacheInvalidation = false
+        } else {
+            threads[index].lastActivityAt = now
+        }
+    }
+
+    // MARK: - Streaming Delta Coalescing
+
+    private func shouldCoalesceStreamingDelta(threadId: String, messageId: UUID) -> Bool {
+        guard streamingCoalesceInterval > .zero else { return false }
+        if let existing = bufferedStreamingDeltas[threadId], existing.messageId == messageId {
+            return true
+        }
+        if let lastFlush = lastStreamingFlushAt[threadId],
+           lastFlush.duration(to: .now) < streamingCoalesceInterval {
+            return true
+        }
+        return false
+    }
+
+    private func enqueueBufferedStreamingDelta(
+        threadId: String,
+        messageId: UUID,
+        senderAgentId: String?,
+        senderName: String?,
+        delta: String,
+        isFromSSE: Bool
+    ) {
+        if var existing = bufferedStreamingDeltas[threadId] {
+            if existing.messageId == messageId {
+                existing.delta.append(delta)
+                if existing.senderAgentId == nil { existing.senderAgentId = senderAgentId }
+                if existing.senderName == nil { existing.senderName = senderName }
+                bufferedStreamingDeltas[threadId] = existing
+                return
+            } else {
+                flushBufferedStreamingDelta(for: threadId)
+            }
+        }
+
+        bufferedStreamingDeltas[threadId] = BufferedStreamingTextDelta(
+            threadId: threadId,
+            messageId: messageId,
+            senderAgentId: senderAgentId,
+            senderName: senderName,
+            delta: delta,
+            isFromSSE: isFromSSE
+        )
+
+        if streamingFlushTasks[threadId] == nil {
+            let interval = streamingCoalesceInterval
+            streamingFlushTasks[threadId] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: interval)
+                guard let self, !Task.isCancelled else { return }
+                self.streamingFlushTasks.removeValue(forKey: threadId)
+                self.flushBufferedStreamingDelta(for: threadId)
+            }
+        }
+    }
+
+    private func takeBufferedStreamingDelta(for threadId: String, matching messageId: UUID) -> String {
+        guard let buffered = bufferedStreamingDeltas[threadId] else { return "" }
+        if buffered.messageId == messageId {
+            bufferedStreamingDeltas.removeValue(forKey: threadId)
+            streamingFlushTasks[threadId]?.cancel()
+            streamingFlushTasks.removeValue(forKey: threadId)
+            return buffered.delta
+        } else {
+            flushBufferedStreamingDelta(for: threadId)
+            return ""
+        }
+    }
+
+    /// Flushes any coalesced streaming text delta for `threadId` immediately.
+    public func flushBufferedStreamingDelta(for threadId: String) {
+        streamingFlushTasks[threadId]?.cancel()
+        streamingFlushTasks.removeValue(forKey: threadId)
+        guard let buffered = bufferedStreamingDeltas.removeValue(forKey: threadId) else { return }
+        if buffered.isFromSSE,
+           supersededStreamMessageIdsByThread[threadId]?.contains(buffered.messageId) == true {
+            return
+        }
+        applyAgentTextDeltaNow(
+            threadId: buffered.threadId,
+            messageId: buffered.messageId,
+            effectiveAgentId: buffered.senderAgentId,
+            resolvedName: buffered.senderName,
+            delta: buffered.delta,
+            isStreaming: true,
+            isFromSSE: buffered.isFromSSE
+        )
+    }
+
+    private func cancelBufferedStreamingDelta(for threadId: String) {
+        streamingFlushTasks[threadId]?.cancel()
+        streamingFlushTasks.removeValue(forKey: threadId)
+        bufferedStreamingDeltas.removeValue(forKey: threadId)
+        lastStreamingFlushAt.removeValue(forKey: threadId)
+    }
+
+    private func cancelAllBufferedStreamingDeltas() {
+        for task in streamingFlushTasks.values {
+            task.cancel()
+        }
+        streamingFlushTasks.removeAll()
+        bufferedStreamingDeltas.removeAll()
+        lastStreamingFlushAt.removeAll()
+    }
+
+    private func applyAgentTextDeltaNow(
+        threadId: String,
+        messageId: UUID,
+        effectiveAgentId: String?,
+        resolvedName: String?,
+        delta: String,
+        isStreaming: Bool,
+        isFromSSE: Bool
+    ) {
+        var list = messagesByThread[threadId] ?? []
+        var isPureStreamingContinuation = false
+        if let index = list.firstIndex(where: { $0.id == messageId }),
+           case .agentText(let existingMarkdown, let wasStreaming) = list[index].content {
+            isPureStreamingContinuation = wasStreaming && isStreaming
+            list[index].content = .agentText(
+                markdown: existingMarkdown + delta,
+                isStreaming: isStreaming
+            )
+            if let effectiveAgentId, AgentContact.normalizedAgentId(list[index].senderAgentId) == nil {
+                list[index].senderAgentId = effectiveAgentId
+            }
+            if let resolvedName, AgentContact.isGenericDisplayName(list[index].senderName) {
+                list[index].senderName = resolvedName
+            }
+        } else {
+            if isFromSSE {
+                quickActionsByThread[threadId] = []
+            }
+            list.append(
+                ChatMessageItem.agentText(
+                    id: messageId,
+                    senderAgentId: effectiveAgentId,
+                    senderName: resolvedName,
+                    markdown: delta,
+                    isStreaming: isStreaming
+                )
+            )
+            if isFromSSE {
+                incrementUnreadIfUnselected(threadId)
+            }
+        }
+
+        if isPureStreamingContinuation {
+            suppressNextLeadDispatchCacheInvalidation = true
+            messagesByThread[threadId] = list
+            suppressNextLeadDispatchCacheInvalidation = false
+        } else {
+            messagesByThread[threadId] = list
+        }
+
+        if isStreaming {
+            lastStreamingFlushAt[threadId] = .now
+        } else {
+            lastStreamingFlushAt.removeValue(forKey: threadId)
+        }
+
+        if isFromSSE {
+            trackEphemeralStreamMessageId(messageId, in: threadId)
+        }
+        if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isStreaming {
+            pendingReplyStartedAtByThread.removeValue(forKey: threadId)
+        }
+        if isFromSSE {
+            updateSSEStreamingFlag(threadId: threadId, messageId: messageId, isStreaming: isStreaming)
+        }
+        touchThreadActivity(
+            threadId,
+            throttleInterval: isPureStreamingContinuation ? 1.5 : 0,
+            suppressCacheInvalidation: isPureStreamingContinuation
+        )
+        if isFromSSE && !isStreaming && isDirectChatThread(threadId) {
+            scanAndBindReferencedIssues(in: threadId)
+        }
     }
 
     private func incrementUnreadIfUnselected(_ threadId: String) {

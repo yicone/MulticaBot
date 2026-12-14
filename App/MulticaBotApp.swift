@@ -41,7 +41,12 @@ struct MulticaBotApp: App {
         }
         _platform = State(initialValue: macPlatform)
         #elseif os(iOS)
-        _platform = State(initialValue: IOSPlatformServices(chatStore: coordinator.chatStore))
+        _platform = State(
+            initialValue: IOSPlatformServices(
+                chatStore: coordinator.chatStore,
+                ensureBootstrapped: { await coordinator.bootstrap() }
+            )
+        )
         #endif
     }
 

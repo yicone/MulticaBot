@@ -1,4 +1,5 @@
 import SwiftUI
+import ImageIO
 import MulticaCore
 #if os(macOS)
 import AppKit
@@ -1027,6 +1028,9 @@ private final class MulticaComposerUITextView: UITextView {
     var onPasteImages: (([URL]) -> Void)?
     var onPasteFailure: ((String) -> Void)?
 
+    private var pasteboardImageCacheDirty = true
+    private var cachedHasPasteboardImage = false
+
     private static let imagePasteboardTypeIdentifiers: [(String, String)] = [
         ("public.png", "png"),
         ("public.jpeg", "jpg"),
@@ -1036,12 +1040,55 @@ private final class MulticaComposerUITextView: UITextView {
         ("public.tiff", "tiff"),
         ("public.image", "png"),
     ]
+    private static let imagePasteboardUTIs: [String] = imagePasteboardTypeIdentifiers.map(\.0)
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        registerPasteboardInvalidationObservers()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        registerPasteboardInvalidationObservers()
+    }
+
+    private func registerPasteboardInvalidationObservers() {
+        let center = NotificationCenter.default
+        center.addObserver(
+            self,
+            selector: #selector(invalidatePasteboardImageCache),
+            name: UIPasteboard.changedNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(invalidatePasteboardImageCache),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func invalidatePasteboardImageCache() {
+        pasteboardImageCacheDirty = true
+    }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)), Self.pasteboardHasImageContent(UIPasteboard.general) {
+        if super.canPerformAction(action, withSender: sender) {
             return true
         }
-        return super.canPerformAction(action, withSender: sender)
+        if action == #selector(paste(_:)) {
+            return cachedPasteboardHasImage()
+        }
+        return false
+    }
+
+    private func cachedPasteboardHasImage() -> Bool {
+        if pasteboardImageCacheDirty {
+            let pasteboard = UIPasteboard.general
+            cachedHasPasteboardImage = Self.pasteboardHasImageContent(pasteboard)
+            pasteboardImageCacheDirty = false
+        }
+        return cachedHasPasteboardImage
     }
 
     override func paste(_ sender: Any?) {
@@ -1060,10 +1107,7 @@ private final class MulticaComposerUITextView: UITextView {
 
     private static func pasteboardHasImageContent(_ pasteboard: UIPasteboard) -> Bool {
         if pasteboard.hasImages { return true }
-        for (uti, _) in imagePasteboardTypeIdentifiers {
-            if pasteboard.contains(pasteboardTypes: [uti]) { return true }
-        }
-        return false
+        return pasteboard.contains(pasteboardTypes: imagePasteboardUTIs)
     }
 
     private static func extractImages(from pasteboard: UIPasteboard) -> [URL] {
@@ -1416,12 +1460,31 @@ private struct ComposerImageThumbnailChip: View {
         .padding(.top, 4)
         .padding(.trailing, 4)
         .task(id: url) {
-            guard url.isFileURL, let data = try? Data(contentsOf: url) else { return }
-            #if os(macOS)
-            thumbnail = NSImage(data: data)
-            #else
-            thumbnail = UIImage(data: data)
-            #endif
+            guard url.isFileURL else { return }
+            let targetURL = url
+            let decoded: PlatformAvatarImage? = await Task.detached(priority: .utility) {
+                guard let data = try? Data(contentsOf: targetURL) else { return nil }
+                #if os(macOS)
+                return NSImage(data: data)
+                #else
+                let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) {
+                    let thumbOptions: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceShouldCacheImmediately: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 168
+                    ]
+                    if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                        return UIImage(cgImage: cgImage)
+                    }
+                }
+                return UIImage(data: data)
+                #endif
+            }.value
+            if !Task.isCancelled {
+                thumbnail = decoded
+            }
         }
     }
 }

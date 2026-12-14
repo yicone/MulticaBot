@@ -16,8 +16,12 @@ public struct MessageWindow: Sendable, Equatable {
     /// The fewest messages shown when the thread has at least that many.
     public private(set) var minimumCount: Int
 
-    public init(minimumCount: Int = MessageWindow.pageSize) {
+    /// How many additional messages each `showEarlier()` reveals.
+    public let stepSize: Int
+
+    public init(minimumCount: Int = MessageWindow.pageSize, stepSize: Int = MessageWindow.pageSize) {
         self.minimumCount = max(1, minimumCount)
+        self.stepSize = max(1, stepSize)
     }
 
     /// The indices shown out of `total` messages: always through the latest one.
@@ -34,12 +38,12 @@ public struct MessageWindow: Sendable, Equatable {
 
     /// How many more messages the next `showEarlier()` reveals.
     public func nextPageCount(of total: Int) -> Int {
-        min(hiddenCount(of: total), Self.pageSize)
+        min(hiddenCount(of: total), stepSize)
     }
 
     /// Reveals one more page of earlier messages.
     public mutating func showEarlier() {
-        minimumCount += Self.pageSize
+        minimumCount += stepSize
     }
 
     /// Expands the window just enough so `index` (in `0..<total`) is included in

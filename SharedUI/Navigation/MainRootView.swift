@@ -96,15 +96,22 @@ public struct MainRootView: View {
                 }
                 consumeDeepLink()
             }
-            .onChange(of: ShellDeepLinkCenter.shared.pending) {
+            .onChange(of: ShellDeepLinkCenter.shared.pendingRequest) {
                 consumeDeepLink()
             }
-            .environment(\.multicaImageRequestBuilder, {
-                guard let client = coordinator?.apiClient else { return nil }
-                return { urlString in
-                    await client.authenticatedImageRequest(for: urlString)
-                }
-            }())
+            .onChange(of: chatStore.threads.count) {
+                consumeDeepLink()
+            }
+            .onChange(of: chatStore.summaryRevision) {
+                consumeDeepLink()
+            }
+            .onChange(of: chatStore.isHydratingBackgroundThreads) {
+                consumeDeepLink()
+            }
+            .onChange(of: chatStore.isSwitchingWorkspace) {
+                consumeDeepLink()
+            }
+            .environment(\.multicaImageRequestBuilder, imageRequestBuilder)
             .onOpenURL { url in
                 if let link = ShellDeepLink(url: url) {
                     ShellDeepLinkCenter.shared.open(link)
@@ -149,10 +156,22 @@ public struct MainRootView: View {
         }
     }
 
-    /// A link that arrives before the first load stays pending until the load finishes.
+    /// A link that arrives before the first load or before background hydration finishes
+    /// stays pending until `router.open` actually resolves and opens it.
     private func consumeDeepLink() {
-        guard !chatStore.threads.isEmpty, let link = ShellDeepLinkCenter.shared.take() else { return }
-        router.open(link, chatStore: chatStore)
+        guard !chatStore.isSwitchingWorkspace,
+              !chatStore.threads.isEmpty,
+              let request = ShellDeepLinkCenter.shared.peek() else { return }
+        if router.open(request.link, chatStore: chatStore) {
+            ShellDeepLinkCenter.shared.markConsumed(id: request.id)
+        }
+    }
+
+    private var imageRequestBuilder: (@Sendable (String) async -> URLRequest?)? {
+        guard let client = coordinator?.apiClient else { return nil }
+        return { urlString in
+            await client.authenticatedImageRequest(for: urlString)
+        }
     }
 
     private var openInMulticaAction: MulticaOpenAction {

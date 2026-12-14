@@ -62,6 +62,9 @@ public final class MulticaSyncCoordinator {
     @ObservationIgnored
     private var catchUpTask: Task<Void, Never>?
     @ObservationIgnored
+    private var bootstrapTask: Task<Void, Never>?
+    public private(set) var hasBootstrapped: Bool = false
+    @ObservationIgnored
     private var shouldResumeStreamOnForeground = false
 
     public init(
@@ -108,13 +111,34 @@ public final class MulticaSyncCoordinator {
 
     /// Loads initial data, restoring persisted `.live` mode only when a valid active profile
     /// and Multica PAT token exist in Keychain; otherwise safely boots into `.mock`.
+    ///
+    /// Idempotent and coalesced: concurrent callers (e.g. `MainRootView.task` and a background
+    /// lock-screen notification action or App Intent) share the same in-flight bootstrap task.
     public func bootstrap() async {
+        if hasBootstrapped {
+            return
+        }
+        if let existing = bootstrapTask {
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performBootstrap()
+        }
+        bootstrapTask = task
+        await task.value
+        bootstrapTask = nil
+    }
+
+    private func performBootstrap() async {
         await refreshAvailableWorkspaces()
         if let store = modePreferenceStore, store.loadPreferredMode() == .live {
             if let profile = try? await authManager.activeProfileWithToken(),
                !profile.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 await switchMode(to: .live, reload: true, autoConnectStream: true)
                 await discoverRemoteWorkspacesIfNeeded()
+                hasBootstrapped = true
                 return
             }
             // Fall back safely to Mock if saved preference was Live but credentials are absent.
@@ -128,6 +152,7 @@ public final class MulticaSyncCoordinator {
             await startEventStream()
             await discoverRemoteWorkspacesIfNeeded()
         }
+        hasBootstrapped = true
     }
 
     /// Synchronizes `availableWorkspaces` and `activeWorkspaceProfile` from `authManager`

@@ -12,10 +12,19 @@ final class IOSPlatformServices {
 
     /// Everything here also has to work when the system launches the app in the background
     /// for an intent or a notification action, before any scene exists.
-    init(chatStore: ChatStore) {
+    init(
+        chatStore: ChatStore,
+        ensureBootstrapped: (@MainActor () async -> Void)? = nil
+    ) {
         liveActivities = RunLiveActivityController(chatStore: chatStore)
-        notifications = ReviewGateNotificationManager(chatStore: chatStore)
-        taskDispatcher = MulticaTaskDispatcher(chatStore: chatStore)
+        notifications = ReviewGateNotificationManager(
+            chatStore: chatStore,
+            ensureBootstrapped: ensureBootstrapped
+        )
+        taskDispatcher = MulticaTaskDispatcher(
+            chatStore: chatStore,
+            ensureBootstrapped: ensureBootstrapped
+        )
 
         notifications.activate()
         notifications.startObservingReviews()

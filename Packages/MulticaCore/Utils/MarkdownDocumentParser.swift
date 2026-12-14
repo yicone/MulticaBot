@@ -427,4 +427,67 @@ public enum MarkdownDocumentParser {
         }
         return alignments
     }
+
+    /// Splits a streaming Markdown buffer into a finalized `stablePrefix` (whose blocks can be
+    /// fetched from `MessageRenderCache` without re-parsing) and a growing `activeTail` that
+    /// should be parsed freshly.
+    ///
+    /// Splitting only occurs on blank-line boundaries (`\n\n`) that lie outside open fenced
+    /// code blocks (` ``` ` or `~~~`), so unclosed code fences are never torn in half.
+    public static func splitStreamingPrefixAndTail(_ markdown: String) -> (stablePrefix: String, activeTail: String) {
+        guard markdown.contains("\n\n") else {
+            return ("", markdown)
+        }
+
+        let normalized = markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+
+        var inCodeFence = false
+        var fenceChar: Character = "`"
+        var fenceLength = 0
+        var lastSafeBlankLineIndex: Int? = nil
+
+        for (index, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !inCodeFence {
+                if let (char, length) = openingFence(in: trimmed) {
+                    inCodeFence = true
+                    fenceChar = char
+                    fenceLength = length
+                } else if trimmed.isEmpty && index > 0 && index < lines.count - 1 {
+                    lastSafeBlankLineIndex = index
+                }
+            } else if isClosingFence(trimmed, char: fenceChar, minLength: fenceLength) {
+                inCodeFence = false
+            }
+        }
+
+        guard let splitIndex = lastSafeBlankLineIndex else {
+            return ("", normalized)
+        }
+
+        let prefix = lines[..<splitIndex].joined(separator: "\n")
+        let tail = lines[(splitIndex + 1)...].joined(separator: "\n")
+        if prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return ("", normalized)
+        }
+        return (prefix, tail)
+    }
+
+    private static func openingFence(in trimmedLine: String) -> (Character, Int)? {
+        guard let first = trimmedLine.first, first == "`" || first == "~" else { return nil }
+        var count = 0
+        for ch in trimmedLine {
+            if ch == first { count += 1 } else { break }
+        }
+        guard count >= 3 else { return nil }
+        return (first, count)
+    }
+
+    private static func isClosingFence(_ trimmedLine: String, char: Character, minLength: Int) -> Bool {
+        guard trimmedLine.count >= minLength else { return false }
+        return trimmedLine.allSatisfy { $0 == char }
+    }
 }

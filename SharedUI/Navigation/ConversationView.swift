@@ -955,8 +955,9 @@ private struct MessageListView: View {
     /// Whether the reader is at the end of the thread, and the viewport's last height.
     /// Only read from the callbacks below, so writing it never invalidates the body.
     @State private var follow = BottomFollowState()
+    @State private var scrollThrottle = StreamScrollThrottleState()
     #if os(iOS)
-    @State private var window = MessageWindow(minimumCount: 60)
+    @State private var window = MessageWindow(minimumCount: 30, stepSize: 40)
     #else
     @State private var window = MessageWindow()
     @State private var hoveredOptionMessageId: UUID?
@@ -995,13 +996,45 @@ private struct MessageListView: View {
     }
 
     /// Changes when a message, derived progress card, or thinking indicator is appended/mutated.
+    /// Uses lightweight metadata instead of hashing the full Markdown/log payload of `messages.last`.
     private var scrollToken: Int {
         var hasher = Hasher()
         hasher.combine(messages.count)
-        hasher.combine(messages.last)
+        if let last = messages.last {
+            hasher.combine(last.id)
+            switch last.content {
+            case .userPrompt(let text, let attachments):
+                hasher.combine(0)
+                hasher.combine(text.utf8.count)
+                hasher.combine(attachments.count)
+            case .agentText(let markdown, let isStreaming):
+                hasher.combine(1)
+                hasher.combine(markdown.utf8.count)
+                hasher.combine(isStreaming)
+            case .liveRunStatus(let runId, let step, let elapsed, let logs, let completed):
+                hasher.combine(2)
+                hasher.combine(runId)
+                hasher.combine(step)
+                hasher.combine(elapsed)
+                hasher.combine(logs.count)
+                hasher.combine(completed)
+            case .reviewGate(let issueId, _, _, _, _, _, let status):
+                hasher.combine(3)
+                hasher.combine(issueId)
+                hasher.combine(status)
+            case .blockerQuestion(let issueId, _, _, let selected):
+                hasher.combine(4)
+                hasher.combine(issueId)
+                hasher.combine(selected)
+            case .wakeupDivider(let wakeupId, let title):
+                hasher.combine(5)
+                hasher.combine(wakeupId)
+                hasher.combine(title)
+            }
+        }
         hasher.combine(derivedCards.count)
-        hasher.combine(derivedCards.last)
-        hasher.combine(thinkingState)
+        hasher.combine(derivedCards.last?.id)
+        hasher.combine(thinkingState?.startedAt)
         return hasher.finalize()
     }
 
@@ -1046,6 +1079,7 @@ private struct MessageListView: View {
                                     }
                                 }
                             )
+                            .equatable()
                             .id(entry.id)
                             .zIndex(hoveredOptionMessageId == item.id ? 100 : 0)
                             #else
@@ -1058,6 +1092,7 @@ private struct MessageListView: View {
                                 searchQuery: rowSearchQuery,
                                 activeSearchOccurrenceIndex: rowActiveOccurrence
                             )
+                            .equatable()
                             .id(entry.id)
                             #endif
 
@@ -1098,9 +1133,6 @@ private struct MessageListView: View {
                 #if os(macOS)
                 .padding(.leading, ChatLayoutMetrics.horizontalPadding)
                 .padding(.trailing, outline.isEmpty ? ChatLayoutMetrics.horizontalPadding + 14 : 54)
-                #else
-                .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
-                #endif
                 .padding(.top, 12)
                 .padding(.bottom, 16)
                 .onGeometryChange(for: UUID?.self) { content in
@@ -1122,6 +1154,11 @@ private struct MessageListView: View {
                 } action: { newNodeId in
                     onActiveOutlineNodeChanged(newNodeId)
                 }
+                #else
+                .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
+                .padding(.top, 12)
+                .padding(.bottom, 16)
+                #endif
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
@@ -1130,7 +1167,7 @@ private struct MessageListView: View {
             #endif
             .onChange(of: scrollToken) {
                 if follow.shouldFollowContentChange(lastMessageIsOwnPrompt: lastMessageIsOwnPrompt) {
-                    scrollToBottom(with: proxy)
+                    scrollToBottom(with: proxy, immediate: lastMessageIsOwnPrompt)
                 }
             }
             .onChange(of: scrollRequest) { _, request in
@@ -1151,7 +1188,24 @@ private struct MessageListView: View {
 
     /// One scroll, without animation: every row is measured, so the end is where the
     /// scroll view says it is and there is nothing to correct afterwards.
-    private func scrollToBottom(with proxy: ScrollViewProxy) {
+    /// During high-frequency streaming, throttled to ~80ms with a trailing flush so layout
+    /// is not thrashing on every token batch.
+    private func scrollToBottom(with proxy: ScrollViewProxy, immediate: Bool = true) {
+        if immediate {
+            scrollThrottle.cancelPending()
+            scrollThrottle.lastScrollAt = .now
+            proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+            return
+        }
+        let interval: Duration = .milliseconds(80)
+        if let last = scrollThrottle.lastScrollAt, last.duration(to: .now) < interval {
+            scrollThrottle.scheduleTrailing(after: interval) {
+                proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+            }
+            return
+        }
+        scrollThrottle.cancelPending()
+        scrollThrottle.lastScrollAt = .now
         proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
     }
 
@@ -1290,40 +1344,191 @@ private struct ThinkingPulseDots: View {
     }
 }
 
+/// Non-observable throttle state for streaming bottom-follow scrolls so writing timestamps
+/// never invalidates `MessageListView.body`.
+@MainActor
+private final class StreamScrollThrottleState {
+    var lastScrollAt: ContinuousClock.Instant?
+    private var trailingTask: Task<Void, Never>?
+
+    func cancelPending() {
+        trailingTask?.cancel()
+        trailingTask = nil
+    }
+
+    func scheduleTrailing(after interval: Duration, action: @escaping @MainActor () -> Void) {
+        guard trailingTask == nil else { return }
+        trailingTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: interval)
+            guard let self, !Task.isCancelled else { return }
+            self.trailingTask = nil
+            self.lastScrollAt = .now
+            action()
+        }
+    }
+}
+
+/// Pure value snapshot used by `ChatMessageRow`'s `Equatable` conformance so unchanged rows
+/// skip SwiftUI body diffing when sibling messages or unrelated store fields update.
+private struct ChatMessageRowSnapshot: Equatable {
+    let item: ChatMessageItem
+    let threadId: String
+    let threadKind: ChatThreadKind
+    let resolvedAgentId: String?
+    let resolvedAgentName: String?
+    let resolvedSenderName: String?
+    let avatarSymbol: String
+    let avatarUrl: String?
+    let avatarEmoji: String?
+    let classification: MessageSignalClassification?
+    let optionPrompt: AgentOptionPrompt?
+    let selectedOptionChoice: AgentOptionChoice?
+    let anchoredWakeups: [ChatWakeupItem]
+    let mutatingWakeupIds: Set<String>
+    let resolvedWakeupTitle: String?
+    let searchQuery: String
+    let activeSearchOccurrenceIndex: Int?
+}
+
 /// Maps one polymorphic `ChatMessageItem` to its component and wires store actions.
-struct ChatMessageRow: View {
+struct ChatMessageRow: View, Equatable {
     let item: ChatMessageItem
     let thread: ChatThread
     let chatStore: ChatStore
     let agentStore: AgentStore
     let router: MainShellRouter
-    var searchQuery: String = ""
-    var activeSearchOccurrenceIndex: Int? = nil
-    var onOptionPreviewVisibilityChanged: (Bool) -> Void = { _ in }
+    let searchQuery: String
+    let activeSearchOccurrenceIndex: Int?
+    let onOptionPreviewVisibilityChanged: (Bool) -> Void
 
-    private var resolvedAgent: AgentContact? {
-        AgentContact.resolveAgent(
-            senderAgentId: item.senderAgentId,
-            in: thread,
-            lookup: { agentStore.agent(withId: $0) }
+    private let resolvedAgent: AgentContact?
+    private let snapshot: ChatMessageRowSnapshot
+
+    init(
+        item: ChatMessageItem,
+        thread: ChatThread,
+        chatStore: ChatStore,
+        agentStore: AgentStore,
+        router: MainShellRouter,
+        searchQuery: String = "",
+        activeSearchOccurrenceIndex: Int? = nil,
+        onOptionPreviewVisibilityChanged: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.item = item
+        self.thread = thread
+        self.chatStore = chatStore
+        self.agentStore = agentStore
+        self.router = router
+        self.searchQuery = searchQuery
+        self.activeSearchOccurrenceIndex = activeSearchOccurrenceIndex
+        self.onOptionPreviewVisibilityChanged = onOptionPreviewVisibilityChanged
+
+        let agent: AgentContact?
+        let senderName: String?
+        let classification: MessageSignalClassification?
+        let optionPrompt: AgentOptionPrompt?
+        let selectedChoice: AgentOptionChoice?
+        let wakeups: [ChatWakeupItem]
+        let mutatingIds: Set<String>
+        let wakeupTitle: String?
+
+        switch item.content {
+        case .userPrompt:
+            agent = nil
+            senderName = nil
+            classification = nil
+            optionPrompt = nil
+            selectedChoice = nil
+            wakeups = []
+            mutatingIds = []
+            wakeupTitle = nil
+
+        case .agentText(_, let isStreaming):
+            agent = AgentContact.resolveAgent(
+                senderAgentId: item.senderAgentId,
+                in: thread,
+                lookup: { agentStore.agent(withId: $0) }
+            )
+            senderName = AgentContact.resolveDisplayName(
+                senderAgentId: item.senderAgentId,
+                explicitSenderName: item.senderName,
+                in: thread,
+                lookup: { agentStore.agent(withId: $0) }
+            )
+            classification = chatStore.classifyMessage(item, in: thread.id)
+            if !isStreaming {
+                optionPrompt = chatStore.agentOptionPrompt(for: item, in: thread.id)
+                selectedChoice = optionPrompt != nil ? chatStore.selectedOptionChoice(for: item.id) : nil
+                if thread.kind != .issue {
+                    wakeups = chatStore.wakeups(anchoredTo: item, in: thread.id)
+                    mutatingIds = Set(wakeups.map(\.id).filter { chatStore.isMutatingWakeup($0) })
+                } else {
+                    wakeups = []
+                    mutatingIds = []
+                }
+            } else {
+                optionPrompt = nil
+                selectedChoice = nil
+                wakeups = []
+                mutatingIds = []
+            }
+            wakeupTitle = nil
+
+        case .liveRunStatus:
+            agent = nil
+            senderName = nil
+            classification = chatStore.classifyMessage(item, in: thread.id)
+            optionPrompt = nil
+            selectedChoice = nil
+            wakeups = []
+            mutatingIds = []
+            wakeupTitle = nil
+
+        case .reviewGate, .blockerQuestion:
+            agent = nil
+            senderName = nil
+            classification = nil
+            optionPrompt = nil
+            selectedChoice = nil
+            wakeups = []
+            mutatingIds = []
+            wakeupTitle = nil
+
+        case .wakeupDivider(let wakeupId, let fallbackTitle):
+            agent = nil
+            senderName = nil
+            classification = nil
+            optionPrompt = nil
+            selectedChoice = nil
+            wakeups = []
+            mutatingIds = []
+            wakeupTitle = wakeupId.flatMap { chatStore.wakeup(withId: $0, in: thread.id)?.title } ?? fallbackTitle
+        }
+
+        self.resolvedAgent = agent
+        self.snapshot = ChatMessageRowSnapshot(
+            item: item,
+            threadId: thread.id,
+            threadKind: thread.kind,
+            resolvedAgentId: agent?.id,
+            resolvedAgentName: agent?.name,
+            resolvedSenderName: senderName,
+            avatarSymbol: agent?.avatarSymbol ?? "sparkles",
+            avatarUrl: agent?.avatarUrl,
+            avatarEmoji: agent?.avatarEmoji,
+            classification: classification,
+            optionPrompt: optionPrompt,
+            selectedOptionChoice: selectedChoice,
+            anchoredWakeups: wakeups,
+            mutatingWakeupIds: mutatingIds,
+            resolvedWakeupTitle: wakeupTitle,
+            searchQuery: searchQuery,
+            activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
         )
     }
 
-    private var resolvedSenderName: String? {
-        AgentContact.resolveDisplayName(
-            senderAgentId: item.senderAgentId,
-            explicitSenderName: item.senderName,
-            in: thread,
-            lookup: { agentStore.agent(withId: $0) }
-        )
-    }
-
-    private var avatarSymbol: String {
-        resolvedAgent?.avatarSymbol ?? "sparkles"
-    }
-
-    private var classification: MessageSignalClassification {
-        chatStore.classifyMessage(item, in: thread.id)
+    nonisolated static func == (lhs: ChatMessageRow, rhs: ChatMessageRow) -> Bool {
+        lhs.snapshot == rhs.snapshot
     }
 
     var body: some View {
@@ -1350,24 +1555,23 @@ struct ChatMessageRow: View {
         case .agentText(let markdown, let isStreaming):
             VStack(alignment: .leading, spacing: 6) {
                 ChatBubbleView(
-                    role: .agent(senderName: resolvedSenderName, markdown: markdown, isStreaming: isStreaming),
+                    role: .agent(senderName: snapshot.resolvedSenderName, markdown: markdown, isStreaming: isStreaming),
                     createdAt: item.createdAt,
-                    avatarSymbol: avatarSymbol,
-                    avatarUrl: resolvedAgent?.avatarUrl,
-                    avatarEmoji: resolvedAgent?.avatarEmoji,
+                    avatarSymbol: snapshot.avatarSymbol,
+                    avatarUrl: snapshot.avatarUrl,
+                    avatarEmoji: snapshot.avatarEmoji,
                     agent: resolvedAgent,
-                    signalTags: classification.tags,
-                    requiresDecision: classification.requiresDecision,
+                    signalTags: snapshot.classification?.tags ?? [],
+                    requiresDecision: snapshot.classification?.requiresDecision ?? false,
                     searchQuery: searchQuery,
                     activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
                 )
                 .equatable()
 
-                if !isStreaming,
-                   let optionPrompt = chatStore.agentOptionPrompt(for: item, in: thread.id) {
+                if let optionPrompt = snapshot.optionPrompt {
                     AgentOptionPromptCard(
                         prompt: optionPrompt,
-                        selectedChoice: chatStore.selectedOptionChoice(for: item.id),
+                        selectedChoice: snapshot.selectedOptionChoice,
                         onSelect: { choice in
                             Task {
                                 await chatStore.selectAgentOptionChoice(
@@ -1401,35 +1605,34 @@ struct ChatMessageRow: View {
                     .zIndex(10)
                 }
 
-                if !isStreaming, thread.kind != .issue {
-                    let anchoredWakeups = chatStore.wakeups(anchoredTo: item, in: thread.id)
-                    if !anchoredWakeups.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(anchoredWakeups) { wakeup in
-                                ChatWakeupStatusStrip(
-                                    wakeup: wakeup,
-                                    isMutating: chatStore.isMutatingWakeup(wakeup.id),
-                                    onCancel: {
-                                        Task {
-                                            await chatStore.cancelChatWakeup(wakeup.id, in: thread.id)
-                                        }
-                                    },
-                                    onRetry: {
-                                        Task {
-                                            await chatStore.retryChatWakeup(wakeup.id, in: thread.id)
-                                        }
+                if !snapshot.anchoredWakeups.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(snapshot.anchoredWakeups) { wakeup in
+                            ChatWakeupStatusStrip(
+                                wakeup: wakeup,
+                                isMutating: snapshot.mutatingWakeupIds.contains(wakeup.id),
+                                onCancel: {
+                                    Task {
+                                        await chatStore.cancelChatWakeup(wakeup.id, in: thread.id)
                                     }
-                                )
-                            }
+                                },
+                                onRetry: {
+                                    Task {
+                                        await chatStore.retryChatWakeup(wakeup.id, in: thread.id)
+                                    }
+                                }
+                            )
                         }
-                        .padding(.leading, 34)
                     }
+                    .padding(.leading, 34)
                 }
             }
 
         case .liveRunStatus(let runId, let currentStep, let elapsedSeconds, let logs, let isCompleted):
+            let classification = snapshot.classification
             VStack(alignment: .leading, spacing: 4) {
-                if classification.primaryCategory == .failure
+                if let classification,
+                   classification.primaryCategory == .failure
                     || classification.primaryCategory == .blocked
                     || classification.primaryCategory == .verification {
                     HStack(spacing: 6) {
@@ -1488,11 +1691,9 @@ struct ChatMessageRow: View {
             )
             .overlay(searchCardHighlightOverlay(cornerRadius: 12))
 
-        case .wakeupDivider(let wakeupId, let fallbackTitle):
-            let resolvedTitle = wakeupId.flatMap { chatStore.wakeup(withId: $0, in: thread.id)?.title }
-                ?? fallbackTitle
+        case .wakeupDivider:
             WakeupDividerRow(
-                title: resolvedTitle,
+                title: snapshot.resolvedWakeupTitle ?? "",
                 createdAt: item.createdAt
             )
             .overlay(searchCardHighlightOverlay(cornerRadius: 10))

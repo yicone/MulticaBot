@@ -33,11 +33,17 @@ final class MulticaTaskDispatcher {
 
     /// Brings Live Activities in line with the store before returning.
     var syncLiveActivities: (@MainActor () async -> Void)?
+    /// Ensures Live credentials & service are bootstrapped when launched in the background.
+    var ensureBootstrapped: (@MainActor () async -> Void)?
 
     private let chatStore: ChatStore
 
-    init(chatStore: ChatStore) {
+    init(
+        chatStore: ChatStore,
+        ensureBootstrapped: (@MainActor () async -> Void)? = nil
+    ) {
         self.chatStore = chatStore
+        self.ensureBootstrapped = ensureBootstrapped
     }
 
     /// Sends `prompt` to the default Lead Agent thread and returns once it is on its way.
@@ -47,6 +53,9 @@ final class MulticaTaskDispatcher {
             throw DispatchError.emptyPrompt
         }
 
+        if let ensureBootstrapped {
+            await ensureBootstrapped()
+        }
         if chatStore.threads.isEmpty {
             await chatStore.loadInitialData()
         }

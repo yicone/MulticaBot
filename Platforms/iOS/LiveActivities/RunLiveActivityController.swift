@@ -61,6 +61,7 @@ final class RunLiveActivityController {
     /// Runs that already existed when observation began. Only runs launched afterwards
     /// start an activity, so history does not flood the Lock Screen.
     private var baselineRunIds: Set<String>?
+    private var lastObservedEpoch: UInt64
     private var isStarted = false
     private var needsSync = false
     private var syncTask: Task<Void, Never>?
@@ -68,6 +69,7 @@ final class RunLiveActivityController {
 
     init(chatStore: ChatStore) {
         self.chatStore = chatStore
+        self.lastObservedEpoch = chatStore.workspaceDataEpoch
     }
 
     var activeActivityCount: Int {
@@ -98,11 +100,13 @@ final class RunLiveActivityController {
 
     private func observe() {
         withObservationTracking {
-            // Observe coarse `summaryRevision` instead of recomputing `runActivitySnapshots`
-            // on every streaming text chunk.
+            // Observe coarse `summaryRevision` and hydration/epoch state instead of recomputing
+            // `runActivitySnapshots` on every streaming text chunk.
             _ = chatStore.summaryRevision
             _ = chatStore.isLoading
             _ = chatStore.isSwitchingWorkspace
+            _ = chatStore.isHydratingBackgroundThreads
+            _ = chatStore.workspaceDataEpoch
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.scheduleSync()
@@ -157,13 +161,19 @@ final class RunLiveActivityController {
     // MARK: - Sync
 
     private func sync() async {
+        if chatStore.workspaceDataEpoch != lastObservedEpoch {
+            lastObservedEpoch = chatStore.workspaceDataEpoch
+            baselineRunIds = nil
+        }
         if chatStore.isSwitchingWorkspace {
             baselineRunIds = nil
             return
         }
-        // Threads arrive before their messages during the first load; a baseline taken in
-        // between would make every existing run look new.
-        guard !chatStore.isLoading, !chatStore.threads.isEmpty else { return }
+        // Threads arrive before their messages during the first load and secondary threads
+        // hydrate asynchronously; wait until hydration finishes before establishing baseline.
+        guard !chatStore.isLoading, !chatStore.isHydratingBackgroundThreads, !chatStore.threads.isEmpty else {
+            return
+        }
         let snapshots = chatStore.runActivitySnapshots
 
         let snapshotsByKey = Dictionary(snapshots.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -200,6 +210,10 @@ final class RunLiveActivityController {
     }
 
     private func startActivity(for snapshot: RunActivitySnapshot, relevanceScore: Double) {
+        // Avoid synchronous ActivityKit XPC on the main thread when suspended/backgrounded
+        // (prevents FrontBoard 0x8BADF00D scene-update watchdog kills; iOS rejects background
+        // starts outside an active LiveActivityIntent anyway).
+        guard UIApplication.shared.applicationState != .background else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
         let attributes = MulticaRunAttributes(

@@ -49,14 +49,22 @@ struct ReviewGateNotificationPayload: Sendable, Equatable {
 public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCenterDelegate {
     private let chatStore: ChatStore
     private let center: UNUserNotificationCenter
+    private let ensureBootstrapped: (@MainActor () async -> Void)?
 
-    /// Gates that were already pending when observation began; they are not announced again.
-    private var announcedIssueKeys: Set<String>?
+    /// Tracks workspace epoch & hydration gating so historical gates are never announced as new
+    /// and valid notifications are never prematurely withdrawn while background threads hydrate.
+    private var baselineTracker: ReviewGateNotificationBaselineTracker
     private var isObserving = false
 
-    public init(chatStore: ChatStore, center: UNUserNotificationCenter = .current()) {
+    public init(
+        chatStore: ChatStore,
+        center: UNUserNotificationCenter = .current(),
+        ensureBootstrapped: (@MainActor () async -> Void)? = nil
+    ) {
         self.chatStore = chatStore
         self.center = center
+        self.ensureBootstrapped = ensureBootstrapped
+        self.baselineTracker = ReviewGateNotificationBaselineTracker(initialEpoch: chatStore.workspaceDataEpoch)
     }
 
     // MARK: - Setup
@@ -109,11 +117,13 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
 
     private func observe() {
         withObservationTracking {
-            // Observe coarse `summaryRevision` instead of rescanning all messages on
-            // every streaming token delta.
+            // Observe coarse `summaryRevision` and hydration/epoch state instead of rescanning
+            // all messages on every streaming token delta.
             _ = chatStore.summaryRevision
             _ = chatStore.isLoading
             _ = chatStore.isSwitchingWorkspace
+            _ = chatStore.isHydratingBackgroundThreads
+            _ = chatStore.workspaceDataEpoch
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.syncPendingReviews()
@@ -123,34 +133,41 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
     }
 
     private func syncPendingReviews() {
-        // Switching workspace swaps the entire thread list; reset baseline so existing
-        // historical gates in the destination workspace are not announced as brand-new.
-        if chatStore.isSwitchingWorkspace {
-            announcedIssueKeys = nil
-            return
-        }
-        // Threads arrive before their messages during the first load; a baseline taken in
-        // between would announce every gate that was already pending.
-        guard !chatStore.isLoading, !chatStore.threads.isEmpty else { return }
         let pending = chatStore.pendingReviews
-        let pendingKeys = Set(pending.map { Self.requestIdentifier(issueId: $0.issueId) })
+        let pendingByKey = Dictionary(
+            pending.map { (Self.requestIdentifier(issueId: $0.issueId), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let pendingKeys = Set(pendingByKey.keys)
 
-        guard let announced = announcedIssueKeys else {
-            announcedIssueKeys = pendingKeys
-            withdrawStaleNotifications(keeping: pendingKeys)
+        let action = baselineTracker.evaluate(
+            epoch: chatStore.workspaceDataEpoch,
+            isLoading: chatStore.isLoading,
+            isSwitchingWorkspace: chatStore.isSwitchingWorkspace,
+            isHydratingBackgroundThreads: chatStore.isHydratingBackgroundThreads,
+            hasThreads: !chatStore.threads.isEmpty,
+            pendingKeys: pendingKeys
+        )
+
+        switch action {
+        case .deferSync:
             return
-        }
 
-        for review in pending where !announced.contains(Self.requestIdentifier(issueId: review.issueId)) {
-            post(review)
-        }
+        case .establishBaseline(let keeping):
+            withdrawStaleNotifications(keeping: keeping)
 
-        let resolved = announced.subtracting(pendingKeys)
-        if !resolved.isEmpty {
-            center.removeDeliveredNotifications(withIdentifiers: Array(resolved))
-            center.removePendingNotificationRequests(withIdentifiers: Array(resolved))
+        case .diff(let toAnnounce, let toWithdraw):
+            for key in toAnnounce {
+                if let review = pendingByKey[key] {
+                    post(review)
+                }
+            }
+            if !toWithdraw.isEmpty {
+                let ids = Array(toWithdraw)
+                center.removeDeliveredNotifications(withIdentifiers: ids)
+                center.removePendingNotificationRequests(withIdentifiers: ids)
+            }
         }
-        announcedIssueKeys = pendingKeys
     }
 
     /// Notifications outlive the process. One left by an earlier launch for a gate that is
@@ -220,9 +237,18 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
     }
 
     private func decide(_ decision: ReviewDecision, payload: ReviewGateNotificationPayload) async -> Bool {
-        // The action may have launched the app in the background with nothing loaded yet.
+        // A lock-screen action may launch the app in the background before any SwiftUI scene
+        // runs `coordinator.bootstrap()`. Bootstrap first so Live credentials/service are active.
+        if let ensureBootstrapped {
+            await ensureBootstrapped()
+        }
         if chatStore.threads.isEmpty {
             await chatStore.loadInitialData()
+        }
+        if let threadId = payload.threadId, chatStore.messages(for: threadId).isEmpty {
+            await chatStore.loadMessages(for: threadId)
+        } else if chatStore.isHydratingBackgroundThreads {
+            await chatStore.waitForBackgroundHydration()
         }
 
         let accepted = await chatStore.resolveReview(

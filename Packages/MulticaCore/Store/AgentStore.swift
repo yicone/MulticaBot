@@ -4,13 +4,17 @@ import Observation
 @MainActor
 @Observable
 public final class AgentStore {
-    public private(set) var agents: [AgentContact]
+    public private(set) var agents: [AgentContact] {
+        didSet { rebuildAgentsIndex() }
+    }
     public private(set) var mode: MulticaDataSourceMode
     public private(set) var isLoading: Bool = false
     public private(set) var lastErrorMessage: String?
 
     @ObservationIgnored
     private var service: any MulticaServiceProtocol
+    @ObservationIgnored
+    private var agentsById: [String: AgentContact] = [:]
 
     public init(
         service: any MulticaServiceProtocol = MockMulticaService(),
@@ -20,6 +24,16 @@ public final class AgentStore {
         self.service = service
         self.mode = mode ?? (service is MockMulticaService ? .mock : .live)
         self.agents = initialAgents
+        self.agentsById = Dictionary(initialAgents.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func rebuildAgentsIndex() {
+        var index: [String: AgentContact] = [:]
+        index.reserveCapacity(agents.count)
+        for agent in agents where index[agent.id] == nil {
+            index[agent.id] = agent
+        }
+        agentsById = index
     }
 
     public var runningCount: Int {
@@ -58,7 +72,7 @@ public final class AgentStore {
     }
 
     public func agent(withId id: String) -> AgentContact? {
-        agents.first { $0.id == id }
+        agentsById[id]
     }
 
     public func updateStatus(_ status: AgentStatus, for agentId: String) {

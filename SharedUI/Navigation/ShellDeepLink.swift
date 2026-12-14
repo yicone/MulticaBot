@@ -68,21 +68,34 @@ enum ShellDeepLink: Equatable, Sendable {
 }
 
 /// Hands deep links from app-level code (notification delegate, menu bar) to the shell.
-/// The link stays pending until a `MainRootView` with loaded data takes it.
+/// The link stays pending until a `MainRootView` with loaded data successfully opens it
+/// and calls `markConsumed(id:)`.
 @MainActor
 @Observable
 final class ShellDeepLinkCenter {
     static let shared = ShellDeepLinkCenter()
 
-    private(set) var pending: ShellDeepLink?
+    private var buffer = PendingDeepLinkBuffer<ShellDeepLink>()
 
-    func open(_ link: ShellDeepLink) {
-        pending = link
+    var pendingRequest: PendingDeepLinkRequest<ShellDeepLink>? {
+        buffer.current
     }
 
-    func take() -> ShellDeepLink? {
-        defer { pending = nil }
-        return pending
+    var pending: ShellDeepLink? {
+        buffer.current?.link
+    }
+
+    func open(_ link: ShellDeepLink) {
+        buffer.enqueue(link)
+    }
+
+    func peek(now: Date = Date()) -> PendingDeepLinkRequest<ShellDeepLink>? {
+        buffer.peek(now: now)
+    }
+
+    @discardableResult
+    func markConsumed(id: UUID) -> Bool {
+        buffer.markConsumed(id: id)
     }
 }
 

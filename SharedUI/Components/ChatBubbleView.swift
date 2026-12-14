@@ -1,4 +1,5 @@
 import SwiftUI
+import ImageIO
 import MulticaCore
 #if os(macOS)
 import AppKit
@@ -49,6 +50,21 @@ public struct ChatBubbleView: View, Equatable {
         self.searchQuery = searchQuery
         self.activeSearchOccurrenceIndex = activeSearchOccurrenceIndex
         self.attachments = attachments
+    }
+
+    public nonisolated static func == (lhs: ChatBubbleView, rhs: ChatBubbleView) -> Bool {
+        lhs.role == rhs.role
+            && lhs.createdAt == rhs.createdAt
+            && lhs.avatarSymbol == rhs.avatarSymbol
+            && lhs.avatarUrl == rhs.avatarUrl
+            && lhs.avatarEmoji == rhs.avatarEmoji
+            && lhs.agent?.id == rhs.agent?.id
+            && lhs.agent?.name == rhs.agent?.name
+            && lhs.signalTags == rhs.signalTags
+            && lhs.requiresDecision == rhs.requiresDecision
+            && lhs.searchQuery == rhs.searchQuery
+            && lhs.activeSearchOccurrenceIndex == rhs.activeSearchOccurrenceIndex
+            && lhs.attachments == rhs.attachments
     }
 
     public var body: some View {
@@ -311,9 +327,18 @@ private struct MarkdownMessageBody: View, Equatable {
     var isUserBubble: Bool = false
 
     var body: some View {
-        let blocks = isStreaming
-            ? MarkdownDocumentParser.parse(markdown)
-            : MessageRenderCache.shared.markdownBlocks(for: markdown)
+        let blocks: [MarkdownBlock] = {
+            guard isStreaming else {
+                return MessageRenderCache.shared.markdownBlocks(for: markdown)
+            }
+            let (stablePrefix, activeTail) = MarkdownDocumentParser.splitStreamingPrefixAndTail(markdown)
+            if stablePrefix.isEmpty {
+                return MarkdownDocumentParser.parse(activeTail)
+            }
+            let prefixBlocks = MessageRenderCache.shared.markdownBlocks(for: stablePrefix)
+            let tailBlocks = MarkdownDocumentParser.parse(activeTail)
+            return prefixBlocks + tailBlocks
+        }()
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
                 let isLast = index == blocks.count - 1
@@ -589,6 +614,12 @@ final class MarkdownImageCache {
         return store
     }()
 
+    private var inFlight: [String: Task<PlatformAvatarImage?, Never>] = [:]
+
+    /// Inline chat images display at most 320x240pt; capping decoded pixels at 960px (3x)
+    /// shrinks a 4K screenshot from ~48 MB RGBA down to ~2.5 MB while staying Retina-sharp.
+    nonisolated static let maxDecodedPixelDimension: Int = 960
+
     func clearAll() {
         cache.removeAllObjects()
     }
@@ -604,6 +635,88 @@ final class MarkdownImageCache {
         let cost = max(1, Int(image.size.width) * Int(image.size.height) * 4)
         #endif
         cache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+
+    func loadImage(
+        for key: String,
+        requestBuilder: (@Sendable (String) async -> URLRequest?)?
+    ) async -> PlatformAvatarImage? {
+        if let cached = image(for: key) {
+            return cached
+        }
+        if let existing = inFlight[key] {
+            return await existing.value
+        }
+
+        let task = Task.detached(priority: .utility) { () -> PlatformAvatarImage? in
+            // 1. Local file:// attachment (off-main file read + downsampled decode)
+            if let url = URL(string: key), url.isFileURL {
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return Self.decodeDownsampledImageOffMain(from: data, maxPixelSize: Self.maxDecodedPixelDimension)
+            }
+
+            // 2. Inline data:image/... URI (off-main Base64 + downsampled decode)
+            if key.lowercased().hasPrefix("data:image/"),
+               let range = key.range(of: ";base64,", options: [.caseInsensitive]),
+               let data = Data(base64Encoded: String(key[range.upperBound...]), options: .ignoreUnknownCharacters) {
+                return Self.decodeDownsampledImageOffMain(from: data, maxPixelSize: Self.maxDecodedPixelDimension)
+            }
+
+            // 3. Remote / relative URL (with Multica auth headers when same-origin)
+            let request: URLRequest?
+            if let requestBuilder {
+                request = await requestBuilder(key)
+            } else if let direct = URL(string: key),
+                      let scheme = direct.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" {
+                request = URLRequest(url: direct)
+            } else {
+                request = nil
+            }
+
+            guard let request else { return nil }
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    return nil
+                }
+                return Self.decodeDownsampledImageOffMain(from: data, maxPixelSize: Self.maxDecodedPixelDimension)
+            } catch {
+                return nil
+            }
+        }
+
+        inFlight[key] = task
+        let decoded = await task.value
+        inFlight.removeValue(forKey: key)
+        if let decoded {
+            store(decoded, for: key)
+        }
+        return decoded
+    }
+
+    nonisolated static func decodeDownsampledImageOffMain(
+        from data: Data,
+        maxPixelSize: Int
+    ) -> PlatformAvatarImage? {
+        #if os(iOS)
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) {
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+        guard let image = UIImage(data: data) else { return nil }
+        return image.preparingForDisplay() ?? image
+        #else
+        return NSImage(data: data)
+        #endif
     }
 }
 
@@ -701,68 +814,15 @@ private struct AuthenticatedMarkdownImageView: View {
         didFail = false
         defer { isLoading = false }
 
-        // 1. Local file:// attachment
-        if let url = URL(string: key), url.isFileURL {
-            if let data = try? Data(contentsOf: url), let img = Self.decodeImage(from: data) {
-                MarkdownImageCache.shared.store(img, for: key)
-                loadedImage = img
-                return
-            }
-            didFail = true
-            return
-        }
-
-        // 2. Inline data:image/... URI
-        if key.lowercased().hasPrefix("data:image/"),
-           let range = key.range(of: ";base64,", options: [.caseInsensitive]),
-           let data = Data(base64Encoded: String(key[range.upperBound...]), options: .ignoreUnknownCharacters),
-           let img = Self.decodeImage(from: data) {
-            MarkdownImageCache.shared.store(img, for: key)
+        if let img = await MarkdownImageCache.shared.loadImage(
+            for: key,
+            requestBuilder: imageRequestBuilder
+        ) {
             loadedImage = img
-            return
-        }
-
-        // 3. Remote / relative URL (with Multica auth headers when same-origin)
-        let request: URLRequest?
-        if let imageRequestBuilder {
-            request = await imageRequestBuilder(key)
-        } else if let direct = URL(string: key),
-                  let scheme = direct.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" {
-            request = URLRequest(url: direct)
+            didFail = false
         } else {
-            request = nil
-        }
-
-        guard let request else {
-            didFail = true
-            return
-        }
-
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                didFail = true
-                return
-            }
-            guard let img = Self.decodeImage(from: data) else {
-                didFail = true
-                return
-            }
-            MarkdownImageCache.shared.store(img, for: key)
-            loadedImage = img
-        } catch {
             didFail = true
         }
-    }
-
-    private nonisolated static func decodeImage(from data: Data) -> PlatformAvatarImage? {
-        #if os(iOS)
-        guard let image = UIImage(data: data) else { return nil }
-        return image.preparingForDisplay() ?? image
-        #else
-        return NSImage(data: data)
-        #endif
     }
 }
 
@@ -815,9 +875,12 @@ private struct ProseText: View, Equatable {
 
     var body: some View {
         if showsCaret {
+            // Compute the inline AttributedString once per text change, outside the
+            // 0.5s blink TimelineView, so blinking never re-invokes cmark-gfm parsing.
+            let base = renderedStreamingAttributed
             TimelineView(.animation(minimumInterval: 0.5, paused: !isAnimatingCaret)) { context in
                 let isVisible = !isAnimatingCaret || Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
-                Text(attributed(caretVisible: isVisible))
+                (Text(base) + Text(" ▍").foregroundStyle(Color.accentColor.opacity(isVisible ? 1 : 0)))
                     .font(font)
                     .fontWeight(fontWeight)
                     .textSelection(.enabled)
@@ -844,7 +907,7 @@ private struct ProseText: View, Equatable {
         ).attributed
     }
 
-    private func attributed(caretVisible: Bool) -> AttributedString {
+    private var renderedStreamingAttributed: AttributedString {
         var result = InlineMarkdown.attributedUncached(source)
         if !searchQuery.isEmpty {
             result = InlineMarkdown.applySearchHighlight(
@@ -855,9 +918,6 @@ private struct ProseText: View, Equatable {
                 isUserBubble: isUserBubble
             ).attributed
         }
-        var caret = AttributedString(" ▍")
-        caret.foregroundColor = Color.accentColor.opacity(caretVisible ? 1 : 0)
-        result.append(caret)
         return result
     }
 }
