@@ -150,25 +150,34 @@ private struct RunStateGlyph: View {
     let isCompleted: Bool
     let isAnimating: Bool
 
+    @State private var isSpinning = false
+
     var body: some View {
         if isCompleted {
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isAnimating)) { context in
-                let degrees = isAnimating
-                    ? context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) / 1.6 * 360
-                    : 0
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .foregroundStyle(
-                        AngularGradient(
-                            colors: [.accentColor, .accentColor.opacity(0.25), .accentColor],
-                            center: .center
-                        )
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .foregroundStyle(
+                    AngularGradient(
+                        colors: [.accentColor, .accentColor.opacity(0.25), .accentColor],
+                        center: .center
                     )
-                    .rotationEffect(.degrees(degrees))
-            }
-            .accessibilityLabel("运行中")
+                )
+                .rotationEffect(.degrees(isSpinning ? 360 : 0))
+                .animation(
+                    isSpinning
+                        ? .linear(duration: 1.6).repeatForever(autoreverses: false)
+                        : .default,
+                    value: isSpinning
+                )
+                .onAppear {
+                    isSpinning = isAnimating
+                }
+                .onChange(of: isAnimating) { _, active in
+                    isSpinning = active
+                }
+                .accessibilityLabel("运行中")
         }
     }
 }

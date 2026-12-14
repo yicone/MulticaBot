@@ -146,6 +146,18 @@ public final class ChatStore {
     /// streaming text continuations so background observers on iOS do not thrash per token).
     public private(set) var summaryRevision: UInt64 = 0
 
+    /// Per-thread structural revision counter so `ConversationView` outline sync only rebuilds
+    /// when the viewed thread changes, never when unrelated background threads update.
+    public private(set) var threadRevisionById: [String: UInt64] = [:]
+
+    public func threadRevision(for threadId: String) -> UInt64 {
+        threadRevisionById[threadId] ?? 0
+    }
+
+    private func bumpThreadRevision(for threadId: String) {
+        threadRevisionById[threadId, default: 0] &+= 1
+    }
+
     @ObservationIgnored
     internal var leadDispatchDataRevision: UInt64 = 0
     @ObservationIgnored
@@ -275,13 +287,13 @@ public final class ChatStore {
     public func setSwitchingWorkspace(_ switching: Bool, clearCachedData: Bool = false) {
         isSwitchingWorkspace = switching
         if switching {
+            workspaceDataEpoch &+= 1
             isLoading = true
             lastErrorMessage = nil
             activeNewSessionDraft = nil
             sessionCreationError = nil
             if clearCachedData {
                 loadGeneration += 1
-                workspaceDataEpoch &+= 1
                 backgroundHydrationTask?.cancel()
                 backgroundHydrationTask = nil
                 isHydratingBackgroundThreads = false
@@ -289,6 +301,7 @@ public final class ChatStore {
                 threads = []
                 projects = []
                 messagesByThread = [:]
+                threadRevisionById = [:]
                 selectedThreadId = nil
                 loadingMessageThreadIds = []
                 activeStreamingThreadIds = []
@@ -1948,6 +1961,7 @@ public final class ChatStore {
             }
             Self.trimThreadMessagesInPlace(&list, limit: Self.maxInMemoryMessagesPerThread)
             messagesByThread[threadId] = list
+            bumpThreadRevision(for: threadId)
             switch message.content {
             case .agentText(let markdown, _):
                 if !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2087,11 +2101,19 @@ public final class ChatStore {
                 )
             )
         }
+        let isInProgressRunUpdate = matchedIndex != nil && !isCompleted
         messagesByThread[threadId] = list
+        if !isInProgressRunUpdate {
+            bumpThreadRevision(for: threadId)
+        }
         if isCompleted {
             finalizeStreamingMessages(in: threadId, completingRunId: runId)
         }
-        touchThreadActivity(threadId)
+        touchThreadActivity(
+            threadId,
+            throttleInterval: isInProgressRunUpdate ? 1.5 : 0,
+            suppressCacheInvalidation: isInProgressRunUpdate
+        )
     }
 
     /// The run pill a status update belongs to: the message it names, or else the latest
@@ -2181,6 +2203,7 @@ public final class ChatStore {
 
         Self.trimThreadMessagesInPlace(&sanitized, limit: Self.maxInMemoryMessagesPerThread)
         messagesByThread[threadId] = sanitized
+        bumpThreadRevision(for: threadId)
         syncLatestThreadQuickActions(for: threadId)
         streamingMessageIdsByThread.removeValue(forKey: threadId)
         ephemeralStreamMessageIdsByThread.removeValue(forKey: threadId)
@@ -2313,6 +2336,7 @@ public final class ChatStore {
         list.append(Self.sanitizedMessageForStorage(message))
         Self.trimThreadMessagesInPlace(&list, limit: Self.maxInMemoryMessagesPerThread)
         messagesByThread[threadId] = list
+        bumpThreadRevision(for: threadId)
     }
 
     // MARK: - Memory Convergence & Trimming
@@ -2604,6 +2628,7 @@ public final class ChatStore {
             suppressNextLeadDispatchCacheInvalidation = false
         } else {
             messagesByThread[threadId] = list
+            bumpThreadRevision(for: threadId)
         }
 
         if isStreaming {

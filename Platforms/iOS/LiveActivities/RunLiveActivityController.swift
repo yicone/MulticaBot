@@ -56,6 +56,8 @@ final class RunLiveActivityController {
     private let chatStore: ChatStore
     private var foregroundObserver: (any NSObjectProtocol)?
     private var tracked: [String: Tracked] = [:]
+    /// Snapshot keys whose `Activity.request` is currently executing off-main, preventing duplicate starts.
+    private var pendingStartKeys: Set<String> = []
     /// Ended activities that are still on the Lock Screen until their dismissal date.
     private var lingering: [ActivityHandle] = []
     /// Runs that already existed when observation began. Only runs launched afterwards
@@ -79,9 +81,12 @@ final class RunLiveActivityController {
     func start() {
         guard !isStarted else { return }
         isStarted = true
-        adoptExistingActivities()
         observe()
-        scheduleSync()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.adoptExistingActivitiesOffMain()
+            self.scheduleSync()
+        }
 
         // iOS refuses to start an activity while the app is in the background. A run that
         // began there gets its activity when the app comes forward, if it is still running.
@@ -135,27 +140,42 @@ final class RunLiveActivityController {
         await syncTask?.value
     }
 
-    /// Activities outlive the process; pick up active ones from a previous launch, and keep
-    /// already-ended ones in `lingering` so they cannot mask a new concurrent run.
-    private func adoptExistingActivities() {
-        for activity in Activity<MulticaRunAttributes>.activities {
-            let handle = ActivityHandle(activity: activity)
-            switch activity.activityState {
-            case .active, .stale, .pending:
-                let key = Self.key(runId: activity.attributes.runId, threadId: activity.attributes.threadId)
-                tracked[key] = Tracked(
-                    activity: handle,
-                    state: activity.content.state,
-                    relevanceScore: activity.content.relevanceScore
-                )
-            case .ended:
-                lingering.append(handle)
-            case .dismissed:
-                break
-            @unknown default:
-                break
-            }
+    /// Activities outlive the process; pick up active ones from a previous launch off-main so
+    /// synchronous `liveactivitiesd` XPC never stalls Thread 0 during startup.
+    private func adoptExistingActivitiesOffMain() async {
+        struct AdoptedSnapshot: Sendable {
+            let active: [(key: String, handle: ActivityHandle, state: MulticaRunAttributes.ContentState, relevanceScore: Double)]
+            let ended: [ActivityHandle]
         }
+
+        let adopted = await Task.detached(priority: .utility) { () -> AdoptedSnapshot in
+            var active: [(key: String, handle: ActivityHandle, state: MulticaRunAttributes.ContentState, relevanceScore: Double)] = []
+            var ended: [ActivityHandle] = []
+            for activity in Activity<MulticaRunAttributes>.activities {
+                let handle = ActivityHandle(activity: activity)
+                switch activity.activityState {
+                case .active, .stale, .pending:
+                    let key = Self.key(runId: activity.attributes.runId, threadId: activity.attributes.threadId)
+                    active.append((key, handle, activity.content.state, activity.content.relevanceScore))
+                case .ended:
+                    ended.append(handle)
+                case .dismissed:
+                    break
+                @unknown default:
+                    break
+                }
+            }
+            return AdoptedSnapshot(active: active, ended: ended)
+        }.value
+
+        for entry in adopted.active where tracked[entry.key] == nil {
+            tracked[entry.key] = Tracked(
+                activity: entry.handle,
+                state: entry.state,
+                relevanceScore: entry.relevanceScore
+            )
+        }
+        lingering.append(contentsOf: adopted.ended)
     }
 
     // MARK: - Sync
@@ -194,12 +214,13 @@ final class RunLiveActivityController {
             let relevance = relevanceScores[snapshot.id] ?? RunLiveActivityPolicy.relevanceScore(for: snapshot.stage)
             if let entry = tracked[snapshot.id] {
                 await update(entry, with: snapshot, relevanceScore: relevance)
-            } else if RunLiveActivityPolicy.shouldStartActivity(
-                for: snapshot,
-                baselineKeys: baseline,
-                trackedKeys: Set(tracked.keys)
-            ) {
-                startActivity(for: snapshot, relevanceScore: relevance)
+            } else if !pendingStartKeys.contains(snapshot.id),
+                      RunLiveActivityPolicy.shouldStartActivity(
+                          for: snapshot,
+                          baselineKeys: baseline,
+                          trackedKeys: Set(tracked.keys)
+                      ) {
+                await startActivityOffMain(for: snapshot, relevanceScore: relevance)
                 if tracked[snapshot.id] != nil {
                     await dismissLingering()
                 }
@@ -209,13 +230,16 @@ final class RunLiveActivityController {
         updateBackgroundTask()
     }
 
-    private func startActivity(for snapshot: RunActivitySnapshot, relevanceScore: Double) {
-        // Avoid synchronous ActivityKit XPC on the main thread when suspended/backgrounded
-        // (prevents FrontBoard 0x8BADF00D scene-update watchdog kills; iOS rejects background
-        // starts outside an active LiveActivityIntent anyway).
+    /// Executes `ActivityAuthorizationInfo` and `Activity.request` off `@MainActor` so
+    /// synchronous `com.apple.liveactivitiesd.xpc.ActivityClient` XPC can never stall Thread 0
+    /// or trigger a FrontBoard `0x8BADF00D` watchdog termination.
+    private func startActivityOffMain(for snapshot: RunActivitySnapshot, relevanceScore: Double) async {
         guard UIApplication.shared.applicationState != .background else { return }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        guard !pendingStartKeys.contains(snapshot.id), tracked[snapshot.id] == nil else { return }
+        pendingStartKeys.insert(snapshot.id)
+        defer { pendingStartKeys.remove(snapshot.id) }
 
+        let requestEpoch = lastObservedEpoch
         let attributes = MulticaRunAttributes(
             runId: snapshot.runId,
             threadId: snapshot.threadId,
@@ -237,21 +261,40 @@ final class RunLiveActivityController {
             issueId: snapshot.issueId,
             outcome: snapshot.outcome
         )
+        let content = Self.content(for: state, relevanceScore: relevanceScore)
 
-        do {
-            let activity = try Activity.request(
-                attributes: attributes,
-                content: Self.content(for: state, relevanceScore: relevanceScore),
-                pushType: nil
-            )
-            tracked[snapshot.id] = Tracked(
-                activity: ActivityHandle(activity: activity),
-                state: state,
-                relevanceScore: relevanceScore
-            )
-        } catch {
-            // Denied in Settings, or the system's limit on concurrent activities was hit.
+        let handle: ActivityHandle? = await Task.detached(priority: .utility) {
+            guard ActivityAuthorizationInfo().areActivitiesEnabled else { return nil }
+            do {
+                let activity = try Activity.request(
+                    attributes: attributes,
+                    content: content,
+                    pushType: nil
+                )
+                return ActivityHandle(activity: activity)
+            } catch {
+                // Denied in Settings, or the system's limit on concurrent activities was hit.
+                return nil
+            }
+        }.value
+
+        guard let handle else { return }
+
+        // If the workspace switched or the run already disappeared while `Activity.request`
+        // was in flight, immediately dismiss the stale activity instead of leaking it.
+        let stillValid = requestEpoch == lastObservedEpoch
+            && !chatStore.isSwitchingWorkspace
+            && chatStore.runActivitySnapshots.contains(where: { $0.id == snapshot.id })
+        guard stillValid, tracked[snapshot.id] == nil else {
+            await handle.end(nil, dismissalPolicy: .immediate)
+            return
         }
+
+        tracked[snapshot.id] = Tracked(
+            activity: handle,
+            state: state,
+            relevanceScore: relevanceScore
+        )
     }
 
     private func update(_ entry: Tracked, with snapshot: RunActivitySnapshot, relevanceScore: Double) async {
@@ -378,7 +421,7 @@ final class RunLiveActivityController {
         ActivityContent(state: state, staleDate: nil, relevanceScore: relevanceScore)
     }
 
-    private static func key(runId: String, threadId: String) -> String {
+    private nonisolated static func key(runId: String, threadId: String) -> String {
         "\(threadId)/\(runId)"
     }
 }

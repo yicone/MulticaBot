@@ -13,13 +13,13 @@ import UIKit
 enum ShellDeepLink: Equatable, Sendable {
     case thread(threadId: String)
     /// A review gate's diff: the sheet on iOS, the Inspector on macOS.
-    case review(issueId: String, threadId: String?)
+    case review(issueId: String, threadId: String?, workspaceId: String? = nil)
     case run(runId: String, threadId: String)
     case inbox
 
     static let urlScheme = "multicabot"
 
-    /// `multicabot://thread/<id>`, `multicabot://review/<issue>?thread=<id>`,
+    /// `multicabot://thread/<id>`, `multicabot://review/<issue>?thread=<id>&workspace=<wsId>`,
     /// `multicabot://run/<run>?thread=<id>`, `multicabot://inbox`.
     init?(url: URL) {
         guard url.scheme == Self.urlScheme,
@@ -28,12 +28,13 @@ enum ShellDeepLink: Equatable, Sendable {
         }
         let value = url.pathComponents.dropFirst().first
         let threadId = components.queryItems?.first { $0.name == "thread" }?.value
+        let workspaceId = components.queryItems?.first { $0.name == "workspace" }?.value
 
         switch (url.host(), value) {
         case ("thread", let threadId?):
             self = .thread(threadId: threadId)
         case ("review", let issueId?):
-            self = .review(issueId: issueId, threadId: threadId)
+            self = .review(issueId: issueId, threadId: threadId, workspaceId: workspaceId)
         case ("run", let runId?):
             guard let threadId else { return nil }
             self = .run(runId: runId, threadId: threadId)
@@ -52,10 +53,17 @@ enum ShellDeepLink: Equatable, Sendable {
         case .thread(let threadId):
             components.host = "thread"
             components.path = "/\(threadId)"
-        case .review(let issueId, let threadId):
+        case .review(let issueId, let threadId, let workspaceId):
             components.host = "review"
             components.path = "/\(issueId)"
-            components.queryItems = threadId.map { [URLQueryItem(name: "thread", value: $0)] }
+            var items: [URLQueryItem] = []
+            if let threadId {
+                items.append(URLQueryItem(name: "thread", value: threadId))
+            }
+            if let workspaceId {
+                items.append(URLQueryItem(name: "workspace", value: workspaceId))
+            }
+            components.queryItems = items.isEmpty ? nil : items
         case .run(let runId, let threadId):
             components.host = "run"
             components.path = "/\(runId)"
@@ -64,6 +72,15 @@ enum ShellDeepLink: Equatable, Sendable {
             components.host = "inbox"
         }
         return components.url
+    }
+
+    var targetWorkspaceId: String? {
+        switch self {
+        case .review(_, _, let workspaceId):
+            return workspaceId
+        case .thread, .run, .inbox:
+            return nil
+        }
     }
 }
 
@@ -113,7 +130,7 @@ extension MainShellRouter {
             openThread(threadId, in: chatStore)
             return true
 
-        case .review(let issueId, let threadId):
+        case .review(let issueId, let threadId, _):
             #if os(iOS)
             let isMobile = true
             #else

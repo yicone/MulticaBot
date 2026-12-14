@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import Observation
+import UIKit
 import UserNotifications
 import MulticaCore
 
@@ -14,17 +15,20 @@ public enum ReviewGateNotificationIdentifier {
 /// next to `aps`:
 ///
 ///     {"aps": {"alert": {"title": "…", "body": "…"}, "category": "REVIEW_GATE_CATEGORY"},
-///      "issue_id": "ISS-1042", "thread_id": "thread-lead"}
+///      "issue_id": "ISS-1042", "thread_id": "thread-lead", "workspace_id": "ws-1"}
 struct ReviewGateNotificationPayload: Sendable, Equatable {
     static let issueIdKey = "issue_id"
     static let threadIdKey = "thread_id"
+    static let workspaceIdKey = "workspace_id"
 
     let issueId: String
     let threadId: String?
+    let workspaceId: String?
 
-    init(issueId: String, threadId: String?) {
+    init(issueId: String, threadId: String?, workspaceId: String? = nil) {
         self.issueId = issueId
         self.threadId = threadId
+        self.workspaceId = workspaceId
     }
 
     init?(userInfo: [AnyHashable: Any]) {
@@ -33,11 +37,13 @@ struct ReviewGateNotificationPayload: Sendable, Equatable {
         }
         self.issueId = issueId
         self.threadId = userInfo[Self.threadIdKey] as? String
+        self.workspaceId = userInfo[Self.workspaceIdKey] as? String
     }
 
     var userInfo: [String: String] {
         var result = [Self.issueIdKey: issueId]
         result[Self.threadIdKey] = threadId
+        result[Self.workspaceIdKey] = workspaceId
         return result
     }
 }
@@ -50,6 +56,7 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
     private let chatStore: ChatStore
     private let center: UNUserNotificationCenter
     private let ensureBootstrapped: (@MainActor () async -> Void)?
+    private let activeWorkspaceId: (@MainActor () -> String?)?
 
     /// Tracks workspace epoch & hydration gating so historical gates are never announced as new
     /// and valid notifications are never prematurely withdrawn while background threads hydrate.
@@ -59,11 +66,13 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
     public init(
         chatStore: ChatStore,
         center: UNUserNotificationCenter = .current(),
-        ensureBootstrapped: (@MainActor () async -> Void)? = nil
+        ensureBootstrapped: (@MainActor () async -> Void)? = nil,
+        activeWorkspaceId: (@MainActor () -> String?)? = nil
     ) {
         self.chatStore = chatStore
         self.center = center
         self.ensureBootstrapped = ensureBootstrapped
+        self.activeWorkspaceId = activeWorkspaceId
         self.baselineTracker = ReviewGateNotificationBaselineTracker(initialEpoch: chatStore.workspaceDataEpoch)
     }
 
@@ -202,7 +211,11 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
         content.sound = .default
         content.categoryIdentifier = ReviewGateNotificationIdentifier.category
         content.threadIdentifier = review.threadId
-        content.userInfo = ReviewGateNotificationPayload(issueId: review.issueId, threadId: review.threadId).userInfo
+        content.userInfo = ReviewGateNotificationPayload(
+            issueId: review.issueId,
+            threadId: review.threadId,
+            workspaceId: activeWorkspaceId?()
+        ).userInfo
 
         let request = UNNotificationRequest(
             identifier: Self.requestIdentifier(issueId: review.issueId),
@@ -229,7 +242,13 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
         case ReviewGateNotificationIdentifier.rejectAction:
             return await decide(.rejected, payload: payload)
         case UNNotificationDefaultActionIdentifier:
-            ShellDeepLinkCenter.shared.open(.review(issueId: payload.issueId, threadId: payload.threadId))
+            ShellDeepLinkCenter.shared.open(
+                .review(
+                    issueId: payload.issueId,
+                    threadId: payload.threadId,
+                    workspaceId: payload.workspaceId
+                )
+            )
             return true
         default:
             return false
@@ -293,7 +312,40 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .list, .sound])
+        let content = notification.request.content
+        let payload = ReviewGateNotificationPayload(userInfo: content.userInfo)
+        let completion = PresentationCompletion(call: completionHandler)
+
+        Task { @MainActor in
+            if let payload, self.shouldSuppressForegroundAlert(for: payload) {
+                completion.call([])
+            } else {
+                completion.call([.banner, .list, .sound])
+            }
+        }
+    }
+
+    private func shouldSuppressForegroundAlert(for payload: ReviewGateNotificationPayload) -> Bool {
+        guard UIApplication.shared.applicationState == .active else { return false }
+        if let targetWorkspaceId = payload.workspaceId,
+           !targetWorkspaceId.isEmpty,
+           let currentWorkspaceId = activeWorkspaceId?(),
+           targetWorkspaceId != currentWorkspaceId {
+            return false
+        }
+        guard let selectedThreadId = chatStore.selectedThreadId else { return false }
+        if let threadId = payload.threadId, selectedThreadId == threadId {
+            return true
+        }
+        if let selectedThread = chatStore.threads.first(where: { $0.id == selectedThreadId }) {
+            let normalizedIssue = payload.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if selectedThread.activeIssueId == normalizedIssue
+                || selectedThread.issueIdentifier?.caseInsensitiveCompare(normalizedIssue) == .orderedSame
+                || selectedThread.id == "\(ChatThread.issueIDPrefix)\(normalizedIssue)" {
+                return true
+            }
+        }
+        return false
     }
 
     public nonisolated func userNotificationCenter(
@@ -320,5 +372,9 @@ public final class ReviewGateNotificationManager: NSObject, UNUserNotificationCe
 /// Carries the system's completion handler to the main actor, where it has to be called.
 private struct ResponseCompletion: @unchecked Sendable {
     let call: () -> Void
+}
+
+private struct PresentationCompletion: @unchecked Sendable {
+    let call: (UNNotificationPresentationOptions) -> Void
 }
 #endif

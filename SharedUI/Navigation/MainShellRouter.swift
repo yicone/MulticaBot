@@ -48,11 +48,26 @@ final class MainShellRouter {
     /// Presents the 「新建 Agent 会话」 creation sheet on macOS and iOS.
     var isShowingNewSessionSheet = false
 
+    /// Presents the iOS Settings sheet (lifted here so deep-link routing can dismiss it).
+    var isShowingSettings = false
+
+    /// Bumped whenever a deep-link or modal-clearing navigation runs so local view sheets
+    /// (such as Webhook / Outline sheets inside `ConversationView`) dismiss cleanly.
+    private(set) var modalDismissalRequestCount = 0
+
     /// Bumped when the user invokes in-conversation search (e.g. `⌘F` on macOS).
     private(set) var conversationSearchRequestCount = 0
 
     /// Thread whose composer should take focus (Request Changes / New Session).
     var composerFocusThreadId: String?
+
+    func dismissAllModals() {
+        diffSheetContext = nil
+        isShowingNewSessionSheet = false
+        isShowingPendingDecisions = false
+        isShowingSettings = false
+        modalDismissalRequestCount += 1
+    }
 
     func presentNewSessionSheet() {
         isShowingNewSessionSheet = true
@@ -85,12 +100,27 @@ final class MainShellRouter {
     }
 
     func openThread(_ threadId: String, in chatStore: ChatStore, focusComposer: Bool = false) {
-        isShowingPendingDecisions = false
+        dismissAllModals()
         chatStore.selectThread(threadId)
+
+        let switchingTab = selectedTab != .chats
+        let needsPathMutation = chatPath != [threadId]
         selectedTab = .chats
-        if chatPath != [threadId] {
+
+        if switchingTab && needsPathMutation {
+            // Defer `NavigationStack` path mutation to the next MainActor turn when switching
+            // tabs so SwiftUI does not race tab selection against a push/pop transition.
+            let targetPath = [threadId]
+            Task { @MainActor [weak self] in
+                guard let self, self.selectedTab == .chats else { return }
+                if self.chatPath != targetPath {
+                    self.chatPath = targetPath
+                }
+            }
+        } else if needsPathMutation {
             chatPath = [threadId]
         }
+
         if focusComposer {
             composerFocusThreadId = threadId
         }

@@ -17,8 +17,6 @@ struct MobileTabShell: View {
     let isCompact: Bool
     var onProfilesChanged: (() -> Void)?
 
-    @State private var isShowingSettings = false
-
     var body: some View {
         TabView(selection: $router.selectedTab) {
             chatsTab
@@ -57,7 +55,7 @@ struct MobileTabShell: View {
         .fullScreenCover(item: $router.diffSheetContext) { context in
             DiffSheetView(context: context, chatStore: chatStore)
         }
-        .sheet(isPresented: $isShowingSettings) {
+        .sheet(isPresented: $router.isShowingSettings) {
             if let coordinator {
                 NavigationStack {
                     ConnectionSettingsView(
@@ -69,11 +67,19 @@ struct MobileTabShell: View {
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("完成") {
-                                isShowingSettings = false
+                                router.isShowingSettings = false
                             }
                         }
                     }
                 }
+            }
+        }
+        .onChange(of: router.chatPath) { _, newPath in
+            // When the user pops back to the compact chat list, clear `selectedThreadId` so
+            // unread counters and foreground notification suppression reflect that no thread
+            // is actively open.
+            if isCompact && newPath.isEmpty && chatStore.selectedThreadId != nil {
+                chatStore.selectedThreadId = nil
             }
         }
     }
@@ -81,7 +87,7 @@ struct MobileTabShell: View {
     private var workspaceWithSettings: WorkspaceSwitcherModel {
         if coordinator != nil {
             return workspace.withSettingsHandler {
-                isShowingSettings = true
+                router.isShowingSettings = true
             }
         }
         return workspace
@@ -181,7 +187,7 @@ struct MobileTabShell: View {
         if coordinator != nil {
             ToolbarItem(placement: .topBarLeading) {
                 Button {
-                    isShowingSettings = true
+                    router.isShowingSettings = true
                 } label: {
                     Image(systemName: "gearshape")
                 }

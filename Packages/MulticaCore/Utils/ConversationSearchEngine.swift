@@ -310,14 +310,7 @@ public enum ConversationSearchEngine: Sendable {
     }
 
     private static func plainInlineMarkdownText(_ source: String) -> String {
-        guard !source.isEmpty else { return "" }
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        if let parsed = try? AttributedString(markdown: source, options: options) {
-            return String(parsed.characters)
-        }
-        return MessageTextSanitizer.normalizeRedundantMailtoLinks(source)
+        MessageRenderCache.shared.plainInlineMarkdown(for: source)
     }
 
     private static func makeSnippet(in text: String, around range: Range<String.Index>) -> String {

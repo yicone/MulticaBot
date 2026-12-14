@@ -121,7 +121,9 @@ public struct MainRootView: View {
             .onChange(of: scenePhase) { _, newPhase in
                 switch newPhase {
                 case .background:
-                    purgeSharedUICaches()
+                    // On quick app switches, only evict heavy bitmap images; keep lightweight
+                    // text/Markdown caches warm to avoid cold-parse jank on foreground return.
+                    MarkdownImageCache.shared.clearAll()
                     coordinator?.handleDidEnterBackground()
                 case .active:
                     Task {
@@ -157,11 +159,26 @@ public struct MainRootView: View {
     }
 
     /// A link that arrives before the first load or before background hydration finishes
-    /// stays pending until `router.open` actually resolves and opens it.
+    /// stays pending until `router.open` actually resolves and opens it. If the link names a
+    /// different workspace, switch to that workspace first and keep the link pending.
     private func consumeDeepLink() {
         guard !chatStore.isSwitchingWorkspace,
-              !chatStore.threads.isEmpty,
               let request = ShellDeepLinkCenter.shared.peek() else { return }
+
+        if let targetWorkspaceId = request.link.targetWorkspaceId,
+           !targetWorkspaceId.isEmpty,
+           let coordinator,
+           coordinator.activeWorkspaceProfile?.workspaceId != targetWorkspaceId {
+            if let matchingProfile = coordinator.availableWorkspaces.first(where: { $0.workspaceId == targetWorkspaceId }) {
+                Task {
+                    coordinator.clearWorkspaceSwitchError()
+                    _ = try? await coordinator.switchProfile(matchingProfile, switchToLive: false)
+                }
+                return
+            }
+        }
+
+        guard !chatStore.threads.isEmpty else { return }
         if router.open(request.link, chatStore: chatStore) {
             ShellDeepLinkCenter.shared.markConsumed(id: request.id)
         }

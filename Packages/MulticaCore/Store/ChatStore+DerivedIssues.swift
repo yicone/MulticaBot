@@ -147,10 +147,12 @@ public extension ChatStore {
         return derivedProgressCardsByThread[threadId] ?? []
     }
 
-    func bindDerivedIssue(_ link: DerivedIssueLink) {
+    @discardableResult
+    func bindDerivedIssue(_ link: DerivedIssueLink, persist: Bool = true) -> Bool {
         var list = derivedIssueLinksByThread[link.sourceThreadId] ?? []
         if let idx = list.firstIndex(where: { $0.issueId == link.issueId }) {
-            var merged = list[idx]
+            let existing = list[idx]
+            var merged = existing
             if let idf = link.issueIdentifier, !idf.isEmpty {
                 merged.issueIdentifier = idf
             }
@@ -160,20 +162,29 @@ public extension ChatStore {
             if let assignee = link.assigneeAgentId {
                 merged.assigneeAgentId = assignee
             }
+            if merged.issueIdentifier == existing.issueIdentifier
+                && merged.issueTitle == existing.issueTitle
+                && merged.assigneeAgentId == existing.assigneeAgentId {
+                return false
+            }
             list[idx] = merged
         } else {
             list.append(link)
         }
         derivedIssueLinksByThread[link.sourceThreadId] = list
-        persistDerivedIssueLinks()
+        if persist {
+            persistDerivedIssueLinks()
+        }
+        return true
     }
 
     /// Scans completed Direct Chat replies for real workspace Issue identifiers (e.g. `AA-33`, `AA-38`)
     /// and persistently binds matching existing Issue threads for key-milestone feed-back.
-    func scanAndBindReferencedIssues(in threadId: String) {
-        guard isDirectChatThread(threadId) else { return }
+    @discardableResult
+    func scanAndBindReferencedIssues(in threadId: String, persist: Bool = true) -> Bool {
+        guard isDirectChatThread(threadId) else { return false }
         let issueThreads = threads.filter { $0.kind == .issue }
-        guard !issueThreads.isEmpty else { return }
+        guard !issueThreads.isEmpty else { return false }
 
         var issueByIdentifier: [String: ChatThread] = [:]
         for issueThread in issueThreads {
@@ -182,9 +193,10 @@ public extension ChatStore {
                 issueByIdentifier[identifier.uppercased()] = issueThread
             }
         }
-        guard !issueByIdentifier.isEmpty else { return }
+        guard !issueByIdentifier.isEmpty else { return false }
 
         var newlyBoundIssueThreadIds: [String] = []
+        var didMutateLinks = false
         let threadMessages = messages(for: threadId)
         for item in threadMessages {
             // Strictly extract only from completed Agent replies, never from user prompts.
@@ -194,7 +206,7 @@ public extension ChatStore {
                 guard let matchedThread = issueByIdentifier[ref.uppercased()] else { continue }
                 let issueId = matchedThread.activeIssueId ?? ChatThread.extractResourceId(from: matchedThread.id)
                 let alreadyBound = (derivedIssueLinksByThread[threadId] ?? []).contains { $0.issueId == issueId }
-                bindDerivedIssue(
+                let mutated = bindDerivedIssue(
                     DerivedIssueLink(
                         sourceThreadId: threadId,
                         issueId: issueId,
@@ -203,25 +215,40 @@ public extension ChatStore {
                         assigneeAgentId: matchedThread.primaryAgent?.id,
                         origin: .referencedInChat,
                         createdAt: item.createdAt
-                    )
+                    ),
+                    persist: false
                 )
+                if mutated {
+                    didMutateLinks = true
+                }
                 if !alreadyBound {
                     newlyBoundIssueThreadIds.append(matchedThread.id)
                 }
             }
         }
 
+        if persist && didMutateLinks {
+            persistDerivedIssueLinks()
+        }
+
         for issueThreadId in newlyBoundIssueThreadIds {
             syncDerivedProgressCards(forIssueThreadId: issueThreadId)
         }
+        return didMutateLinks
     }
 
     // MARK: - Key-Milestone Feed-Back Synchronization & Deduplication
 
     /// Re-scans all Direct Chat sessions for referenced/newly created Issues and reconciles key milestones.
     func syncAllDerivedIssues() {
+        var didMutateLinks = false
         for thread in threads.directChatThreads() {
-            scanAndBindReferencedIssues(in: thread.id)
+            if scanAndBindReferencedIssues(in: thread.id, persist: false) {
+                didMutateLinks = true
+            }
+        }
+        if didMutateLinks {
+            persistDerivedIssueLinks()
         }
         let allLinkedIssueThreadIds = Set(
             derivedIssueLinksByThread.values.flatMap { $0.map(\.issueThreadId) }
@@ -245,9 +272,10 @@ public extension ChatStore {
 
         // Refresh cached link metadata (identifier / title) if the workspace thread has newer info.
         if let issueThread {
+            var didMutateMetadata = false
             for link in matchingLinks {
                 if link.issueTitle != issueThread.title || link.issueIdentifier != issueThread.issueIdentifier {
-                    bindDerivedIssue(
+                    if bindDerivedIssue(
                         DerivedIssueLink(
                             sourceThreadId: link.sourceThreadId,
                             issueId: cleanIssueId,
@@ -256,9 +284,15 @@ public extension ChatStore {
                             assigneeAgentId: issueThread.primaryAgent?.id ?? link.assigneeAgentId,
                             origin: link.origin,
                             createdAt: link.createdAt
-                        )
-                    )
+                        ),
+                        persist: false
+                    ) {
+                        didMutateMetadata = true
+                    }
                 }
+            }
+            if didMutateMetadata {
+                persistDerivedIssueLinks()
             }
         }
 

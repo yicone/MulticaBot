@@ -45,6 +45,11 @@ public final class MessageRenderCache: @unchecked Sendable {
         init(_ prompt: AgentOptionPrompt?) { self.prompt = prompt }
     }
 
+    private final class OutlineBox {
+        let outline: ConversationOutline
+        init(_ outline: ConversationOutline) { self.outline = outline }
+    }
+
     private let segmentCache: NSCache<NSString, SegmentBox> = {
         let cache = NSCache<NSString, SegmentBox>()
         cache.countLimit = 300
@@ -87,6 +92,20 @@ public final class MessageRenderCache: @unchecked Sendable {
         return cache
     }()
 
+    private let plainInlineMarkdownCache: NSCache<NSString, PreviewBox> = {
+        let cache = NSCache<NSString, PreviewBox>()
+        cache.countLimit = 400
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
+
+    private let outlineCache: NSCache<NSString, OutlineBox> = {
+        let cache = NSCache<NSString, OutlineBox>()
+        cache.countLimit = 40
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
+
     private static let markdownLinkRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"\[([^\]]+)\]\(([^)]+)\)"#,
         options: []
@@ -101,6 +120,52 @@ public final class MessageRenderCache: @unchecked Sendable {
         webhookCache.removeAllObjects()
         classificationCache.removeAllObjects()
         optionPromptCache.removeAllObjects()
+        plainInlineMarkdownCache.removeAllObjects()
+        outlineCache.removeAllObjects()
+    }
+
+    // MARK: - Search & Outline Caches
+
+    /// Caches rendered plain inline Markdown text (preserving newlines) for in-conversation search.
+    public func plainInlineMarkdown(for source: String) -> String {
+        guard !source.isEmpty else { return "" }
+        let key = source as NSString
+        if let cached = plainInlineMarkdownCache.object(forKey: key) {
+            return cached.text
+        }
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        let rendered: String
+        if let parsed = try? AttributedString(markdown: source, options: options) {
+            rendered = String(parsed.characters)
+        } else {
+            rendered = MessageTextSanitizer.normalizeRedundantMailtoLinks(source)
+        }
+        plainInlineMarkdownCache.setObject(
+            PreviewBox(rendered),
+            forKey: key,
+            cost: max(1, rendered.utf8.count)
+        )
+        return rendered
+    }
+
+    /// Caches extracted `ConversationOutline` snapshots keyed by thread + revision token.
+    public func conversationOutline(
+        forKey cacheKey: String,
+        compute: () -> ConversationOutline
+    ) -> ConversationOutline {
+        let key = cacheKey as NSString
+        if let cached = outlineCache.object(forKey: key) {
+            return cached.outline
+        }
+        let built = compute()
+        outlineCache.setObject(
+            OutlineBox(built),
+            forKey: key,
+            cost: max(1, built.totalNodeCount * 128)
+        )
+        return built
     }
 
     // MARK: - Structured Markdown Blocks

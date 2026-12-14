@@ -33,6 +33,7 @@ struct ConversationView: View {
     @State private var searchQuery = ""
     @State private var searchState = ConversationSearchState()
     @State private var searchFocusRequestToken = 0
+    @State private var searchDebounceTask: Task<Void, Never>?
     @State private var scrollRequest: ConversationScrollRequest?
     @State private var scrollRequestCounter = 0
     @State private var outline: ConversationOutline = .empty()
@@ -308,11 +309,28 @@ struct ConversationView: View {
             }
         }
         .onChange(of: searchQuery) { _, newQuery in
-            let latestMessages = chatStore.displayedMessages(for: thread.id)
-            let active = searchState.update(query: newQuery, in: latestMessages)
-            if let active {
-                requestScroll(to: active.messageId, anchor: .center)
+            searchDebounceTask?.cancel()
+            let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                searchState.clear()
+                return
             }
+            let threadId = thread.id
+            searchDebounceTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+                let latestMessages = chatStore.displayedMessages(for: threadId)
+                let active = searchState.update(query: newQuery, in: latestMessages)
+                if let active {
+                    requestScroll(to: active.messageId, anchor: .center)
+                }
+            }
+        }
+        .onChange(of: router.modalDismissalRequestCount) { _, _ in
+            isShowingWebhookSheet = false
+            #if os(iOS)
+            isOutlineSheetPresented = false
+            #endif
         }
         .onChange(of: router.conversationSearchRequestCount) { _, _ in
             openSearch()
@@ -420,17 +438,21 @@ struct ConversationView: View {
         hasher.combine(messages.count)
         hasher.combine(messages.first?.id)
         hasher.combine(messages.last?.id)
-        hasher.combine(chatStore.summaryRevision)
+        hasher.combine(chatStore.threadRevision(for: thread.id))
         return hasher.finalize()
     }
 
     private func rebuildOutline(from messages: [ChatMessageItem]) {
-        let extracted = ConversationOutlineExtractor.extract(
-            sessionTitle: thread.title,
-            messages: messages,
-            thread: thread,
-            resolveAgent: { agentStore.agent(withId: $0) }
-        )
+        let token = computeOutlineSyncToken(messages: messages)
+        let cacheKey = "\(thread.id):\(token)"
+        let extracted = MessageRenderCache.shared.conversationOutline(forKey: cacheKey) {
+            ConversationOutlineExtractor.extract(
+                sessionTitle: thread.title,
+                messages: messages,
+                thread: thread,
+                resolveAgent: { agentStore.agent(withId: $0) }
+            )
+        }
         outline = extracted
         if let current = activeOutlineNodeId, extracted.contains(nodeId: current) {
             return
@@ -1291,16 +1313,16 @@ private struct AgentThinkingIndicatorRow: View {
                 enableHoverCard: false
             )
 
-            TimelineView(.periodic(from: thinking.startedAt, by: 1.0)) { context in
-                let elapsed = max(0, Int(context.date.timeIntervalSince(thinking.startedAt)))
-                HStack(spacing: 6) {
-                    ThinkingPulseDots(isAnimating: shouldAnimate)
+            HStack(spacing: 6) {
+                ThinkingPulseDots(isAnimating: shouldAnimate)
 
-                    Text(thinking.label)
-                        .font(.callout)
-                        .fontWeight(.medium)
-                        .foregroundStyle(.secondary)
+                Text(thinking.label)
+                    .font(.callout)
+                    .fontWeight(.medium)
+                    .foregroundStyle(.secondary)
 
+                TimelineView(.periodic(from: thinking.startedAt, by: 1.0)) { context in
+                    let elapsed = max(0, Int(context.date.timeIntervalSince(thinking.startedAt)))
                     Text("· \(RelativeTimeFormatter.elapsedString(seconds: elapsed))")
                         .font(.caption)
                         .monospacedDigit()
@@ -1323,18 +1345,17 @@ private struct ThinkingPulseDots: View {
 
     var body: some View {
         if isAnimating {
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: false)) { context in
-                let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 1.2
+            PhaseAnimator([0, 1, 2]) { activeIndex in
                 HStack(spacing: 3) {
                     ForEach(0..<3, id: \.self) { idx in
-                        let offset = (phase - Double(idx) * 0.22 + 1.0).truncatingRemainder(dividingBy: 1.0)
-                        let opacity = offset < 0.5 ? (0.35 + 0.65 * (1.0 - offset * 2.0)) : 0.35
                         Circle()
                             .fill(Color.accentColor)
                             .frame(width: 4.5, height: 4.5)
-                            .opacity(opacity)
+                            .opacity(idx == activeIndex ? 1.0 : 0.35)
                     }
                 }
+            } animation: { _ in
+                .easeInOut(duration: 0.38)
             }
         } else {
             Image(systemName: "ellipsis")

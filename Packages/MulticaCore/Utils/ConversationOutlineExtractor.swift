@@ -335,7 +335,7 @@ public enum ConversationOutlineExtractor: Sendable {
                     kind = .systemEvent
                     includesUser = false
                 } else {
-                    let plain = singleLineSummary(MessageRenderCache.stripInlineMarkdownToSingleLine(text))
+                    let plain = singleLineSummary(MessageRenderCache.shared.plainPreviewText(for: text))
                     if !plain.isEmpty {
                         parentTitle = plain
                     } else if !attachments.isEmpty {
@@ -363,7 +363,11 @@ public enum ConversationOutlineExtractor: Sendable {
                 )
 
             case .agentText(let markdown, let isStreaming):
-                let plain = singleLineSummary(MessageRenderCache.stripInlineMarkdownToSingleLine(markdown))
+                let plain = singleLineSummary(
+                    isStreaming
+                        ? MessageRenderCache.stripInlineMarkdownToSingleLine(markdown)
+                        : MessageRenderCache.shared.plainPreviewText(for: markdown)
+                )
                 let summary: String
                 if !plain.isEmpty {
                     summary = plain
@@ -484,7 +488,7 @@ public enum ConversationOutlineExtractor: Sendable {
                 }
 
             case .blockerQuestion(_, let prompt, _, let selectedOption):
-                let cleanPrompt = singleLineSummary(MessageRenderCache.stripInlineMarkdownToSingleLine(prompt))
+                let cleanPrompt = singleLineSummary(MessageRenderCache.shared.plainPreviewText(for: prompt))
                 guard !cleanPrompt.isEmpty else { continue }
                 let summary = (selectedOption == nil ? "待决定 · " : "已回复 · ") + cleanPrompt
                 let avatar = resolveOutlineAvatar(for: item)

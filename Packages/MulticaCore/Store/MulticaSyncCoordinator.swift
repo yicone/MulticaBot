@@ -66,6 +66,10 @@ public final class MulticaSyncCoordinator {
     public private(set) var hasBootstrapped: Bool = false
     @ObservationIgnored
     private var shouldResumeStreamOnForeground = false
+    @ObservationIgnored
+    private var didDisconnectForBackground = false
+    @ObservationIgnored
+    internal var foregroundCatchUpTriggerCount: Int = 0
 
     public init(
         mode: MulticaDataSourceMode = .mock,
@@ -474,19 +478,29 @@ public final class MulticaSyncCoordinator {
     public func handleDidEnterBackground() {
         if mode == .live && (streamTask != nil || connectionState != .disconnected) {
             shouldResumeStreamOnForeground = true
+            didDisconnectForBackground = true
             stopEventStream()
         }
         handleMemoryPressure(aggressive: false)
     }
 
-    /// Resumes the live WebSocket stream when returning to the foreground.
+    /// Resumes the live WebSocket stream when returning to the foreground, and triggers REST
+    /// catch-up when recovering from a background disconnect (because a freshly created
+    /// WebSocket stream resets `hasConnectedBefore = false` and would otherwise skip catch-up).
     public func handleDidBecomeActive() async {
         guard mode == .live else { return }
+        let wasBackgroundDisconnected = didDisconnectForBackground
         let needsReconnect = shouldResumeStreamOnForeground
+            || wasBackgroundDisconnected
             || (streamTask == nil && connectionState == .disconnected)
         shouldResumeStreamOnForeground = false
+        didDisconnectForBackground = false
         if needsReconnect {
             await startEventStream()
+            if wasBackgroundDisconnected {
+                foregroundCatchUpTriggerCount += 1
+                scheduleCatchUpRefresh(reason: "foreground_resume")
+            }
         }
     }
 

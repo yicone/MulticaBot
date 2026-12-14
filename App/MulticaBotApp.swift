@@ -12,6 +12,7 @@ struct MulticaBotApp: App {
     @NSApplicationDelegateAdaptor(MacAppDelegate.self) private var appDelegate
     @State private var platform: MacPlatformServices
     #elseif os(iOS)
+    @UIApplicationDelegateAdaptor(MulticaIOSAppDelegate.self) private var appDelegate
     @State private var platform: IOSPlatformServices
     #endif
 
@@ -41,12 +42,12 @@ struct MulticaBotApp: App {
         }
         _platform = State(initialValue: macPlatform)
         #elseif os(iOS)
-        _platform = State(
-            initialValue: IOSPlatformServices(
-                chatStore: coordinator.chatStore,
-                ensureBootstrapped: { await coordinator.bootstrap() }
-            )
+        let iosPlatform = IOSPlatformServices.shared(
+            chatStore: coordinator.chatStore,
+            ensureBootstrapped: { await coordinator.bootstrap() },
+            activeWorkspaceId: { coordinator.activeWorkspaceProfile?.workspaceId }
         )
+        _platform = State(initialValue: iosPlatform)
         #endif
     }
 
