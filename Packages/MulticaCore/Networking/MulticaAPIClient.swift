@@ -686,6 +686,9 @@ struct WireAgentTaskDTO: Decodable, Sendable {
     let createdAt: Date?
     let startedAt: Date?
     let completedAt: Date?
+    let finishedAt: Date?
+    let endedAt: Date?
+    let updatedAt: Date?
 
     var isActive: Bool {
         switch status.lowercased() {
@@ -718,9 +721,15 @@ struct WireAgentTaskDTO: Decodable, Sendable {
     }
 
     var elapsedSeconds: Int {
-        guard let start = startedAt ?? createdAt else { return 0 }
-        let end = completedAt ?? Date()
-        return max(0, Int(end.timeIntervalSince(start)))
+        let finish = finishedAt ?? completedAt ?? endedAt ?? (isCompleted ? updatedAt : nil)
+        return ExecutionDuration.seconds(
+            reported: nil,
+            startedAt: startedAt,
+            createdAt: createdAt,
+            finishedAt: finish,
+            now: Date(),
+            isCompleted: isCompleted
+        )
     }
 }
 

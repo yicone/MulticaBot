@@ -11,17 +11,38 @@ public struct PinnedSessionBadgeSnapshot: Codable, Sendable, Equatable, Hashable
     public var signalCategory: MessageSignalCategory?
     public var hasPendingReview: Bool
     public var hasOpenBlocker: Bool
+    /// Session-scoped running flag. Persisted so a pin keeps its spinner after a workspace switch.
+    public var isRunning: Bool
 
     public init(
         unreadCount: Int = 0,
         signalCategory: MessageSignalCategory? = nil,
         hasPendingReview: Bool = false,
-        hasOpenBlocker: Bool = false
+        hasOpenBlocker: Bool = false,
+        isRunning: Bool = false
     ) {
         self.unreadCount = max(0, unreadCount)
         self.signalCategory = signalCategory
         self.hasPendingReview = hasPendingReview
         self.hasOpenBlocker = hasOpenBlocker
+        self.isRunning = isRunning
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case unreadCount
+        case signalCategory
+        case hasPendingReview
+        case hasOpenBlocker
+        case isRunning
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.unreadCount = max(0, try container.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0)
+        self.signalCategory = try container.decodeIfPresent(MessageSignalCategory.self, forKey: .signalCategory)
+        self.hasPendingReview = try container.decodeIfPresent(Bool.self, forKey: .hasPendingReview) ?? false
+        self.hasOpenBlocker = try container.decodeIfPresent(Bool.self, forKey: .hasOpenBlocker) ?? false
+        self.isRunning = try container.decodeIfPresent(Bool.self, forKey: .isRunning) ?? false
     }
 
     public static let empty = PinnedSessionBadgeSnapshot()
@@ -202,19 +223,23 @@ public struct WorkspaceDesktopSnapshot: Sendable {
     }
 }
 
-@MainActor
-public final class WorkspaceSnapshotCache {
+public final class WorkspaceSnapshotCache: @unchecked Sendable {
+    private let lock = NSLock()
     private var snapshots: [String: WorkspaceDesktopSnapshot] = [:]
 
     public init() {}
 
     public func save(_ snapshot: WorkspaceDesktopSnapshot) {
         guard !snapshot.workspaceId.isEmpty else { return }
+        lock.lock()
         snapshots[snapshot.workspaceId] = snapshot
+        lock.unlock()
     }
 
     public func snapshot(for workspaceId: String) -> WorkspaceDesktopSnapshot? {
         guard !workspaceId.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
         return snapshots[workspaceId]
     }
 }

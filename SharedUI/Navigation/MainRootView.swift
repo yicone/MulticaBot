@@ -1,6 +1,8 @@
 import SwiftUI
 import MulticaCore
-#if os(iOS)
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
 import UIKit
 #endif
 
@@ -64,6 +66,7 @@ public struct MainRootView: View {
                 router.requestConversationSearch()
             }
             #endif
+            .observeDesktopActivation(coordinator)
             .environment(\.multicaOpenAction, openInMulticaAction)
             .multicaAppLaunchAlerts(launcher: appLauncher)
             .sheet(isPresented: $router.isShowingNewSessionSheet) {
@@ -310,6 +313,25 @@ public struct MainRootView: View {
             localRuntimeId: localRuntimeId,
             pinnedSessions: pinnedSidebarModel
         )
+        #endif
+    }
+}
+
+private extension View {
+    /// Activation refresh lives outside `MainRootView.body` so the shell modifier
+    /// chain stays type-checkable. The coordinator itself debounces and cools down.
+    @ViewBuilder
+    func observeDesktopActivation(_ coordinator: MulticaSyncCoordinator?) -> some View {
+        #if os(macOS)
+        self
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                coordinator?.handleDesktopDidBecomeActive()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+                coordinator?.handleDesktopDidBecomeActive()
+            }
+        #else
+        self
         #endif
     }
 }

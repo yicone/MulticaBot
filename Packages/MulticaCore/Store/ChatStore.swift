@@ -507,18 +507,11 @@ public final class ChatStore {
     }
 
     public func isThreadRunning(_ threadId: String) -> Bool {
-        if activeStreamingThreadIds.contains(threadId) || activeRunId(for: threadId) != nil {
-            return true
-        }
-        guard let thread = threads.first(where: { $0.id == threadId }) else {
-            return false
-        }
-        // A Squad shares participants with their 1:1 threads; only runs/streams belonging to
-        // this thread itself should route new prompts into steering.
-        if thread.isGroup {
-            return false
-        }
-        return thread.hasRunningAgent
+        SessionRunningScope.isSessionRunning(
+            threadId: threadId,
+            activeStreamingThreadIds: activeStreamingThreadIds,
+            hasIncompleteRun: activeRunId(for: threadId) != nil
+        )
     }
 
     public func activeRunId(for threadId: String) -> String? {
@@ -663,6 +656,8 @@ public final class ChatStore {
     }
 
     public func selectThread(_ threadId: String) {
+        let started = DesktopPerfLog.begin("session-select")
+        defer { DesktopPerfLog.end("session-select", started) }
         let previousThreadId = selectedThreadId
         if let previousThreadId, previousThreadId != threadId {
             lastErrorMessage = nil
@@ -777,7 +772,8 @@ public final class ChatStore {
             unreadCount: thread.unreadCount,
             signalCategory: primarySignalCategory(for: thread.id),
             hasPendingReview: hasPendingReview(in: thread.id),
-            hasOpenBlocker: hasOpenBlocker(in: thread.id)
+            hasOpenBlocker: hasOpenBlocker(in: thread.id),
+            isRunning: isThreadRunning(thread.id)
         )
     }
 
@@ -809,6 +805,8 @@ public final class ChatStore {
     }
 
     public func restoreDesktopSnapshot(_ snapshot: WorkspaceDesktopSnapshot) {
+        let started = DesktopPerfLog.begin("snapshot-restore")
+        defer { DesktopPerfLog.end("snapshot-restore", started) }
         threads = snapshot.threads
         messagesByThread = snapshot.messagesByThread
         projects = snapshot.projects
@@ -1122,6 +1120,11 @@ public final class ChatStore {
         }
         guard !loadingMessageThreadIds.contains(threadId) else { return }
 
+        let hasCachedMessages = !(messagesByThread[threadId]?.isEmpty ?? true)
+        if hasCachedMessages && !force {
+            await Task.yield()
+        }
+
         let generation = loadGeneration
         setThreadHistoryLoad(threadId, isLoading: true)
         defer {
@@ -1131,9 +1134,17 @@ public final class ChatStore {
         }
 
         do {
-            let fetched = try await service.fetchMessages(for: threadId)
+            let messageService = service
+            let fetched = try await Task.detached {
+                try await messageService.fetchMessages(for: threadId)
+            }.value
             guard generation == loadGeneration else { return }
+            if hasCachedMessages && !force {
+                await Task.yield()
+            }
+            let applyStarted = DesktopPerfLog.begin("apply-messages")
             applyRestMessages(fetched, for: threadId)
+            DesktopPerfLog.end("apply-messages", applyStarted)
             if !isIssueThread(threadId) {
                 await loadWakeups(for: threadId)
             }
@@ -2284,7 +2295,13 @@ public final class ChatStore {
             )
         }
         let isInProgressRunUpdate = matchedIndex != nil && !isCompleted
-        messagesByThread[threadId] = list
+        if isInProgressRunUpdate {
+            suppressNextLeadDispatchCacheInvalidation = true
+            messagesByThread[threadId] = list
+            suppressNextLeadDispatchCacheInvalidation = false
+        } else {
+            messagesByThread[threadId] = list
+        }
         if !isInProgressRunUpdate {
             bumpThreadRevision(for: threadId)
         }

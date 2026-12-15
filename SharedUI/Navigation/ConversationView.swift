@@ -37,8 +37,8 @@ struct ConversationView: View {
     @State private var scrollRequest: ConversationScrollRequest?
     @State private var scrollRequestCounter = 0
     @State private var outline: ConversationOutline = .empty()
-    @State private var activeOutlineNodeId: UUID?
-    @State private var suppressOutlineScrollSyncUntil: Date = .distantPast
+    /// Isolated from this view's body. Reading `activeNodeId` here would rebuild the timeline on every scroll frame.
+    @State private var outlineActivity = OutlineScrollActivity()
     #if os(macOS)
     @State private var isOutlineOverlayExpanded = false
     @State private var isOutlinePinnedOpen = false
@@ -50,7 +50,8 @@ struct ConversationView: View {
     #endif
 
     private var isRunning: Bool {
-        chatStore.isThreadRunning(thread.id)
+        let sessionIsRunning = chatStore.isThreadRunning(thread.id)
+        return SessionRunningScope.composerUsesInterjectMode(sessionIsRunning: sessionIsRunning)
     }
 
     private var isDirectChatSession: Bool {
@@ -152,24 +153,23 @@ struct ConversationView: View {
                         matchedMessageIds: matchedMessageIds,
                         scrollRequest: scrollRequest,
                         outline: outline,
-                        onActiveOutlineNodeChanged: { newNodeId in
-                            guard Date() >= suppressOutlineScrollSyncUntil else { return }
-                            if let newNodeId, activeOutlineNodeId != newNodeId {
-                                activeOutlineNodeId = newNodeId
-                            }
-                        },
+                        outlineActivity: outlineActivity,
                         onExecuteDerivedAction: executeDerivedAction
                     )
                 }
 
                 #if os(macOS)
                 if !outline.isEmpty {
-                    // Positioned clear of the native macOS vertical scrollbar (~16pt) with compact
-                    // hit-testing so the scrollbar is always fully draggable.
-                    ConversationOutlineMinimapBar(
-                        outline: outline,
-                        activeNodeId: activeOutlineNodeId,
-                        isOverlayExpanded: isOutlineOverlayExpanded,
+                    // The gutter over the native scroller does not hit-test, so dragging the
+                    // scrollbar is never stolen by the minimap's trailing whitespace.
+                    ZStack(alignment: .trailing) {
+                        Color.clear
+                            .allowsHitTesting(false)
+                        HStack(spacing: 0) {
+                            ConversationOutlineMinimapBar(
+                                outline: outline,
+                                activity: outlineActivity,
+                                isOverlayExpanded: isOutlineOverlayExpanded,
                         onToggleOverlay: {
                             outlineHoverTask?.cancel()
                             withAnimation(.snappy(duration: 0.2)) {
@@ -186,19 +186,26 @@ struct ConversationView: View {
                             isHoveringOutlineMinimap = hovering
                             updateOutlineHoverState()
                         },
-                        onSelectNode: { messageId in
-                            jumpToOutlineNode(messageId)
+                                onSelectNode: { messageId in
+                                    jumpToOutlineNode(messageId)
+                                }
+                            )
+                            .padding(.vertical, 12)
+                            Color.clear
+                                .frame(width: ConversationOutlineHoverPolicy.minimapTrailingPadding)
+                                .frame(maxHeight: .infinity)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
                         }
-                    )
-                    .padding(.trailing, ConversationOutlineHoverPolicy.minimapTrailingPadding)
-                    .padding(.vertical, 12)
-                    .frame(maxHeight: .infinity, alignment: .center)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
                     .zIndex(20)
 
                     if isOutlineOverlayExpanded {
                         ConversationOutlineFloatingCard(
                             outline: outline,
-                            activeNodeId: activeOutlineNodeId,
+                            activity: outlineActivity,
                             onSelectNode: { messageId in
                                 jumpToOutlineNode(messageId)
                                 outlineHoverTask?.cancel()
@@ -282,7 +289,7 @@ struct ConversationView: View {
             NavigationStack {
                 ConversationOutlineTreeView(
                     outline: outline,
-                    activeNodeId: activeOutlineNodeId,
+                    activity: outlineActivity,
                     showsHeaderTitle: false,
                     onSelectNode: { messageId in
                         isOutlineSheetPresented = false
@@ -307,8 +314,11 @@ struct ConversationView: View {
         }
         #endif
         .task(id: thread.id) {
-            // Marks the visible thread read and refreshes messages without flashing cached content.
+            // Selection paints before history hydration so a pin click does not wait on disk or JSON.
+            let started = DesktopPerfLog.begin("session-switch")
             chatStore.selectThread(thread.id)
+            DesktopPerfLog.end("session-switch", started)
+            await Task.yield()
             await chatStore.loadMessages(for: thread.id)
         }
         .onAppear {
@@ -467,10 +477,10 @@ struct ConversationView: View {
             )
         }
         outline = extracted
-        if let current = activeOutlineNodeId, extracted.contains(nodeId: current) {
+        if let current = outlineActivity.activeNodeId, extracted.contains(nodeId: current) {
             return
         }
-        activeOutlineNodeId = extracted.ticks.last?.messageId
+        outlineActivity.commit(extracted.ticks.last?.messageId)
     }
 
     private func openSearch() {
@@ -504,8 +514,8 @@ struct ConversationView: View {
     }
 
     private func jumpToOutlineNode(_ messageId: UUID) {
-        activeOutlineNodeId = messageId
-        suppressOutlineScrollSyncUntil = Date().addingTimeInterval(0.45)
+        outlineActivity.suppressUntil = Date().addingTimeInterval(0.45)
+        outlineActivity.commit(messageId)
         requestScroll(to: messageId, anchor: .top)
     }
 
@@ -608,16 +618,14 @@ private struct ConversationStatusHeader: View {
     }
 
     private var status: AgentStatus {
-        if isRunning { return .running }
-        if hasPendingReview { return .waitingReview }
-        if thread.isGroup { return .idle }
-        if let agent = primaryAgent {
-            if agent.isUnresolvedPlaceholder || (agent.status == .offline && agentStore.isLoading) {
-                return .idle
-            }
-            return agent.status
-        }
-        return agentStore.isLoading ? .idle : .offline
+        SessionRunningScope.headerStatus(
+            sessionIsRunning: isRunning,
+            hasPendingReview: hasPendingReview,
+            isGroup: thread.isGroup,
+            agentStatus: primaryAgent?.status,
+            agentIsUnresolved: primaryAgent?.isUnresolvedPlaceholder ?? false,
+            isLoadingAgent: agentStore.isLoading
+        )
     }
 
     private var detail: String {
@@ -988,7 +996,7 @@ private struct MessageListView: View {
     let matchedMessageIds: Set<UUID>
     let scrollRequest: ConversationScrollRequest?
     let outline: ConversationOutline
-    let onActiveOutlineNodeChanged: (UUID?) -> Void
+    let outlineActivity: OutlineScrollActivity
     let onExecuteDerivedAction: (LeadDispatchAction) -> Void
 
     private static let bottomAnchor = "conversation-bottom"
@@ -1000,7 +1008,7 @@ private struct MessageListView: View {
     #if os(iOS)
     @State private var window = MessageWindow(minimumCount: 30, stepSize: 40)
     #else
-    @State private var window = MessageWindow()
+    @State private var window = ConversationRenderBudget.makeDesktopWindow()
     @State private var hoveredOptionMessageId: UUID?
     #endif
 
@@ -1193,7 +1201,7 @@ private struct MessageListView: View {
                         visibleWindowRange: currentVisibleRange
                     )
                 } action: { newNodeId in
-                    onActiveOutlineNodeChanged(newNodeId)
+                    outlineActivity.noteScrollCandidate(newNodeId)
                 }
                 #else
                 .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
@@ -3764,7 +3772,7 @@ private struct ConversationSearchBar: View {
 /// with a wider accent tick for the active node and one-click toggle for the floating card.
 private struct ConversationOutlineMinimapBar: View {
     let outline: ConversationOutline
-    let activeNodeId: UUID?
+    let activity: OutlineScrollActivity
     let isOverlayExpanded: Bool
     let onToggleOverlay: () -> Void
     let onHoverChanged: (Bool) -> Void
@@ -3773,7 +3781,7 @@ private struct ConversationOutlineMinimapBar: View {
     @State private var isHovered = false
     @State private var hoveredTickId: UUID?
 
-    private var displayedTicks: [ConversationOutlineTick] {
+    private func displayedTicks(activeNodeId: UUID?) -> [ConversationOutlineTick] {
         // Keep the minimap crisp even in very long sessions by sampling evenly if > 44 ticks,
         // always retaining the active tick.
         let all = outline.ticks
@@ -3790,6 +3798,7 @@ private struct ConversationOutlineMinimapBar: View {
     }
 
     var body: some View {
+        let activeNodeId = activity.activeNodeId
         VStack(spacing: 6) {
             Button(action: onToggleOverlay) {
                 Image(systemName: isOverlayExpanded ? "chevron.right" : "list.bullet.indent")
@@ -3805,7 +3814,7 @@ private struct ConversationOutlineMinimapBar: View {
             .help(isOverlayExpanded ? "收起会话目录" : "展开会话目录")
 
             VStack(alignment: .trailing, spacing: 4) {
-                ForEach(displayedTicks) { tick in
+                ForEach(displayedTicks(activeNodeId: activeNodeId)) { tick in
                     let isActive = tick.messageId == activeNodeId
                     let isTickHovered = hoveredTickId == tick.messageId
                     let tickWidth: CGFloat = isActive
@@ -3869,7 +3878,7 @@ private struct ConversationOutlineMinimapBar: View {
 /// squeezing the main message timeline width.
 private struct ConversationOutlineFloatingCard: View {
     let outline: ConversationOutline
-    let activeNodeId: UUID?
+    let activity: OutlineScrollActivity
     let onSelectNode: (UUID) -> Void
     let onCollapse: () -> Void
 
@@ -3901,7 +3910,7 @@ private struct ConversationOutlineFloatingCard: View {
 
             ConversationOutlineTreeView(
                 outline: outline,
-                activeNodeId: activeNodeId,
+                activity: activity,
                 showsHeaderTitle: false,
                 onSelectNode: onSelectNode
             )
@@ -3923,11 +3932,17 @@ private struct ConversationOutlineFloatingCard: View {
 /// and indented Agent child updates beneath a subtle vertical guide line with right-aligned relative time.
 private struct ConversationOutlineTreeView: View {
     let outline: ConversationOutline
-    let activeNodeId: UUID?
+    var activity: OutlineScrollActivity?
+    var activeNodeId: UUID?
     var showsHeaderTitle: Bool = true
     let onSelectNode: (UUID) -> Void
 
+    private var resolvedActiveNodeId: UUID? {
+        activity?.activeNodeId ?? activeNodeId
+    }
+
     var body: some View {
+        let activeNodeId = resolvedActiveNodeId
         if outline.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "list.bullet.indent")

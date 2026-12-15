@@ -394,7 +394,9 @@ private struct MarkdownBlockView: View {
                 occurrenceOffset: 0,
                 isUserBubble: isUserBubble,
                 font: headingFont(for: level),
-                fontWeight: .semibold
+                fontWeight: .semibold,
+                pointSize: headingPointSize(for: level),
+                emphasized: true
             )
             .padding(.top, level <= 2 ? 4 : 2)
 
@@ -524,6 +526,15 @@ private struct MarkdownBlockView: View {
         case 2: return .headline
         case 3: return .subheadline
         default: return .callout
+        }
+    }
+
+    private func headingPointSize(for level: Int) -> CGFloat {
+        switch level {
+        case 1: return 20
+        case 2: return 17
+        case 3: return 15
+        default: return 14
         }
     }
 }
@@ -864,6 +875,84 @@ private struct MarkdownImageLightboxSheet: View {
     }
 }
 
+#if os(macOS)
+/// Read-only AppKit text. Selection stays inside this view, so a drag does not
+/// rebuild SwiftUI or walk every other bubble's text tree.
+private struct SelectableProseBlock: NSViewRepresentable {
+    let attributed: AttributedString
+    let cacheKey: String
+    var pointSize: CGFloat
+    var emphasized: Bool
+    var isLightText: Bool
+    var monospaced: Bool = false
+
+    func makeNSView(context: Context) -> SelectableProseNSTextView {
+        let textView = SelectableProseNSTextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = true
+        textView.drawsBackground = false
+        textView.backgroundColor = .clear
+        textView.textContainerInset = .zero
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.isAutomaticTextCompletionEnabled = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.focusRingType = .none
+        return textView
+    }
+
+    func updateNSView(_ textView: SelectableProseNSTextView, context: Context) {
+        guard textView.renderedKey != cacheKey else { return }
+        textView.renderedKey = cacheKey
+        textView.textStorage?.setAttributedString(styledText)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: SelectableProseNSTextView, context: Context) -> CGSize? {
+        let width = max(proposal.width ?? 360, 40)
+        guard let container = nsView.textContainer, let layout = nsView.layoutManager else {
+            return CGSize(width: width, height: pointSize + 4)
+        }
+        container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        container.widthTracksTextView = true
+        layout.ensureLayout(for: container)
+        let used = layout.usedRect(for: container)
+        return CGSize(width: width, height: max(ceil(used.height), pointSize + 4))
+    }
+
+    private var styledText: NSAttributedString {
+        let base = NSMutableAttributedString(attributedString: NSAttributedString(attributed))
+        let range = NSRange(location: 0, length: base.length)
+        guard range.length > 0 else { return base }
+        let weight: NSFont.Weight = emphasized ? .semibold : .regular
+        let font = monospaced
+            ? NSFont.monospacedSystemFont(ofSize: pointSize, weight: weight)
+            : NSFont.systemFont(ofSize: pointSize, weight: weight)
+        base.enumerateAttribute(.font, in: range) { value, subrange, _ in
+            if value == nil {
+                base.addAttribute(.font, value: font, range: subrange)
+            }
+        }
+        if isLightText {
+            base.enumerateAttribute(.foregroundColor, in: range) { value, subrange, _ in
+                if value == nil {
+                    base.addAttribute(.foregroundColor, value: NSColor.white, range: subrange)
+                }
+            }
+        }
+        return base
+    }
+}
+
+private final class SelectableProseNSTextView: NSTextView {
+    var renderedKey: String?
+}
+#endif
+
 private struct ProseText: View, Equatable {
     let source: String
     let showsCaret: Bool
@@ -874,26 +963,37 @@ private struct ProseText: View, Equatable {
     var isUserBubble: Bool = false
     var font: Font = .body
     var fontWeight: Font.Weight? = nil
+    var pointSize: CGFloat = 13
+    var emphasized: Bool = false
 
     var body: some View {
         if showsCaret {
-            // Compute the inline AttributedString once per text change, outside the
-            // 0.5s blink TimelineView, so blinking never re-invokes cmark-gfm parsing.
+            // Streaming caret stays a single SwiftUI Text and is not selectable, so a blink
+            // or a mouse drag does not walk the timeline's text accessibility tree.
             let base = renderedStreamingAttributed
             TimelineView(.animation(minimumInterval: 0.5, paused: !isAnimatingCaret)) { context in
                 let isVisible = !isAnimatingCaret || Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
                 (Text(base) + Text(" ▍").foregroundStyle(Color.accentColor.opacity(isVisible ? 1 : 0)))
                     .font(font)
                     .fontWeight(fontWeight)
-                    .textSelection(.enabled)
             }
         } else {
+            #if os(macOS)
+            SelectableProseBlock(
+                attributed: renderedAttributed,
+                cacheKey: "\(source)\u{1e}\(searchQuery)\u{1e}\(activeSearchOccurrenceIndex ?? -1)\u{1e}\(isUserBubble)",
+                pointSize: pointSize,
+                emphasized: emphasized || fontWeight == .semibold || fontWeight == .bold,
+                isLightText: isUserBubble
+            )
+            #else
             Text(renderedAttributed)
                 .font(font)
                 .fontWeight(fontWeight)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: isUserBubble ? .infinity : nil, alignment: .leading)
+            #endif
         }
     }
 
@@ -955,6 +1055,17 @@ private struct CodeBlockText: View, Equatable {
                     .padding(.horizontal, 8)
                     .padding(.top, 5)
             }
+            #if os(macOS)
+            SelectableProseBlock(
+                attributed: renderedCode,
+                cacheKey: "code:\(code)\u{1e}\(searchQuery)\u{1e}\(activeSearchOccurrenceIndex ?? -1)",
+                pointSize: 12,
+                emphasized: false,
+                isLightText: isUserBubble,
+                monospaced: true
+            )
+            .padding(8)
+            #else
             if isUserBubble {
                 Text(renderedCode)
                     .font(.system(.callout, design: .monospaced))
@@ -970,6 +1081,7 @@ private struct CodeBlockText: View, Equatable {
                         .padding(8)
                 }
             }
+            #endif
         }
         .background(
             isUserBubble ? Color.black.opacity(0.18) : Color.primary.opacity(0.06),

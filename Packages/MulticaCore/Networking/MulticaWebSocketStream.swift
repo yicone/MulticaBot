@@ -504,7 +504,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
                     senderName: nil,
                     runId: taskId,
                     currentStep: step,
-                    elapsedSeconds: intValue(payload["elapsed_seconds"]) ?? 0,
+                    elapsedSeconds: Self.elapsedSeconds(from: payload, isCompleted: isCompleted),
                     logLine: logLine,
                     isCompleted: isCompleted
                 )
@@ -846,6 +846,38 @@ public enum MulticaWebSocketEventDecoder: Sendable {
     private static func nonGenericAgentName(_ raw: String?) -> String? {
         guard let raw, !AgentContact.isGenericDisplayName(raw) else { return nil }
         return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func elapsedSeconds(from payload: [String: Any], isCompleted: Bool) -> Int {
+        let reported = intValue(payload["elapsed_seconds"] ?? payload["elapsedSeconds"])
+        let started = dateValue(payload["started_at"] ?? payload["startedAt"])
+        let created = dateValue(payload["created_at"] ?? payload["createdAt"])
+        let finished = dateValue(payload["finished_at"])
+            ?? dateValue(payload["finishedAt"])
+            ?? dateValue(payload["completed_at"])
+            ?? dateValue(payload["completedAt"])
+            ?? dateValue(payload["ended_at"])
+            ?? dateValue(payload["endedAt"])
+            ?? (isCompleted ? dateValue(payload["updated_at"] ?? payload["updatedAt"]) : nil)
+        return ExecutionDuration.seconds(
+            reported: reported,
+            startedAt: started,
+            createdAt: created,
+            finishedAt: finished,
+            now: Date(),
+            isCompleted: isCompleted
+        )
+    }
+
+    private static func dateValue(_ raw: Any?) -> Date? {
+        if let date = raw as? Date { return date }
+        if let number = raw as? NSNumber, number.doubleValue > 10_000 {
+            return Date(timeIntervalSince1970: number.doubleValue)
+        }
+        if let text = stringValue(raw) {
+            return MulticaJSONCoding.parseISO8601(text)
+        }
+        return nil
     }
 
     private static func intValue(_ raw: Any?) -> Int? {

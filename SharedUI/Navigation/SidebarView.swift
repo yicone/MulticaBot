@@ -780,6 +780,7 @@ struct ThreadRowView: View {
     var localPin: ThreadLocalPinControl? = nil
 
     @Environment(\.multicaOpenAction) private var openInMultica
+    private let sessionIsRunning: Bool
     #if os(macOS)
     @State private var isHoveringRow = false
     #endif
@@ -820,6 +821,7 @@ struct ThreadRowView: View {
         self.isSelected = isSelectedOverride ?? (chatStore.selectedThreadId == thread.id)
         self.isPinned = isPinned
         self.localPin = localPin
+        self.sessionIsRunning = chatStore.isThreadRunning(thread.id)
     }
 
     private var rowAvatar: some View {
@@ -834,7 +836,12 @@ struct ThreadRowView: View {
                     ? (resolvedPrimaryAgent?.avatarSymbol ?? fallbackSymbol)
                     : fallbackSymbol)
                 : fallbackSymbol,
-            status: thread.isGroup ? nil : resolvedPrimaryAgent?.status,
+            status: thread.isGroup
+                ? nil
+                : SessionRunningScope.rowStatus(
+                    sessionIsRunning: sessionIsRunning,
+                    agentStatus: resolvedPrimaryAgent?.status
+                ),
             size: 30,
             tint: tint,
             avatarUrl: thread.isGroup ? nil : resolvedPrimaryAgent?.avatarUrl,
@@ -869,6 +876,12 @@ struct ThreadRowView: View {
                             .foregroundStyle(.secondary)
                             .fixedSize()
                             .accessibilityLabel("置顶")
+                    }
+
+                    if sessionIsRunning {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .accessibilityLabel("运行中")
                     }
                 }
 
@@ -1062,7 +1075,10 @@ struct PinnedSessionRow: View {
                 HStack(spacing: 8) {
                     AgentAvatarView(
                         symbol: pin.agent?.avatarSymbol ?? "sparkles",
-                        status: pin.agent?.status,
+                        status: SessionRunningScope.rowStatus(
+                            sessionIsRunning: badge.isRunning,
+                            agentStatus: pin.agent?.status
+                        ),
                         size: 22,
                         tint: .accentColor,
                         avatarUrl: pin.agent?.avatarUrl,
@@ -1072,11 +1088,18 @@ struct PinnedSessionRow: View {
                     )
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(pin.title)
-                            .font(.caption)
-                            .fontWeight(.medium)
-                            .lineLimit(1)
-                            .foregroundStyle(.primary)
+                        HStack(spacing: 4) {
+                            Text(pin.title)
+                                .font(.caption)
+                                .fontWeight(.medium)
+                                .lineLimit(1)
+                                .foregroundStyle(.primary)
+                            if badge.isRunning {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .accessibilityLabel("运行中")
+                            }
+                        }
                         if !isActiveWorkspace {
                             Text(pin.workspaceLabel)
                                 .font(.caption2.weight(.semibold))
@@ -1160,6 +1183,9 @@ struct PinnedSessionRow: View {
         }
         if badge.unreadCount > 0 && !isSelected {
             parts.append("\(badge.unreadCount) 条未读")
+        }
+        if badge.isRunning {
+            parts.append("运行中")
         }
         return parts.joined(separator: "，")
     }

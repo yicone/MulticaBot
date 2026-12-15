@@ -108,7 +108,7 @@ private struct RunPillStatusLine: View {
                 // falls back to the bare chevron.
                 .layoutPriority(1)
 
-            Text("· \(isCompleted ? "耗时" : "已耗时") \(RelativeTimeFormatter.elapsedString(seconds: elapsedSeconds))")
+            Text("· \(isCompleted ? "耗时" : "已耗时") \(ExecutionDuration.format(seconds: elapsedSeconds))")
                 .font(.caption)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)

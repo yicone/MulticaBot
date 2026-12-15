@@ -75,6 +75,14 @@ public final class MulticaSyncCoordinator {
     private var isHandlingPinnedOpen = false
     @ObservationIgnored
     internal var foregroundCatchUpTriggerCount: Int = 0
+    @ObservationIgnored
+    internal var lastSuccessfulSyncAt: Date?
+    @ObservationIgnored
+    internal var activationRefreshScheduleCount: Int = 0
+    @ObservationIgnored
+    private var lastActivationArmedAt: Date?
+    @ObservationIgnored
+    private var activationRefreshTask: Task<Void, Never>?
 
     public init(
         mode: MulticaDataSourceMode = .mock,
@@ -422,6 +430,7 @@ public final class MulticaSyncCoordinator {
         }
         refreshPinnedSessionMetadata()
         await continuePendingPinnedNavigation()
+        lastSuccessfulSyncAt = Date()
     }
 
     /// Tests connectivity to a candidate Multica server URL and PAT token.
@@ -513,11 +522,18 @@ public final class MulticaSyncCoordinator {
             )
             workspaceSnapshotCache.save(makeDesktopSnapshot(workspaceId: leavingWorkspaceId))
         }
-        if let cached = workspaceSnapshotCache.snapshot(for: targetWorkspaceId) {
-            chatStore.restoreDesktopSnapshot(cached)
+        let snapshotCache = workspaceSnapshotCache
+        let cached = await Task.detached {
+            snapshotCache.snapshot(for: targetWorkspaceId)
+        }.value
+        if let cached {
+            let firstPaint = WorkspaceSnapshotHydration.trimmedForFirstPaint(cached)
+            chatStore.restoreDesktopSnapshot(firstPaint)
             agentStore.replaceAll(cached.agents)
             runtimeStore.replaceAll(cached.runtimes)
+            await Task.yield()
             await apiClient.primeCachedAgents(cached.agents)
+            chatStore.restoreDesktopSnapshot(cached)
         } else {
             chatStore.setSwitchingWorkspace(true, clearCachedData: true)
             chatStore.clearReadWatermarks()
@@ -718,7 +734,38 @@ public final class MulticaSyncCoordinator {
             if wasBackgroundDisconnected {
                 foregroundCatchUpTriggerCount += 1
                 scheduleCatchUpRefresh(reason: "foreground_resume")
+                return
             }
+        }
+        handleDesktopDidBecomeActive()
+    }
+
+    /// App-switch / window-key refresh. Never reads disk or diffs the workspace on the
+    /// calling turn. A refresh is scheduled only after the debounce, and skipped when a
+    /// sync already landed inside the cooldown.
+    public func handleDesktopDidBecomeActive(now: Date = Date()) {
+        guard hasBootstrapped, mode == .live else { return }
+        let started = DesktopPerfLog.begin("window-activation")
+        defer { DesktopPerfLog.end("window-activation", started, thresholdMilliseconds: 4) }
+        guard ActivationRefreshGate.shouldStartRefresh(
+            lastSyncAt: lastSuccessfulSyncAt,
+            lastArmedAt: lastActivationArmedAt,
+            now: now,
+            force: false
+        ) else { return }
+        lastActivationArmedAt = now
+        activationRefreshScheduleCount += 1
+        activationRefreshTask?.cancel()
+        activationRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: ActivationRefreshGate.debounce)
+            guard let self, !Task.isCancelled, self.mode == .live else { return }
+            guard ActivationRefreshGate.shouldStartRefresh(
+                lastSyncAt: self.lastSuccessfulSyncAt,
+                lastArmedAt: nil,
+                now: Date(),
+                force: false
+            ) else { return }
+            await self.loadAll()
         }
     }
 

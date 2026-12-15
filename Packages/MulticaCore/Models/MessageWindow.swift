@@ -19,16 +19,25 @@ public struct MessageWindow: Sendable, Equatable {
     /// How many additional messages each `showEarlier()` reveals.
     public let stepSize: Int
 
-    public init(minimumCount: Int = MessageWindow.pageSize, stepSize: Int = MessageWindow.pageSize) {
+    /// Start index of the visible tail moves in steps of this many messages.
+    /// Defaults to `trimStride` so existing callers keep the historical window.
+    public let alignmentStride: Int
+
+    public init(
+        minimumCount: Int = MessageWindow.pageSize,
+        stepSize: Int = MessageWindow.pageSize,
+        alignmentStride: Int = MessageWindow.trimStride
+    ) {
         self.minimumCount = max(1, minimumCount)
         self.stepSize = max(1, stepSize)
+        self.alignmentStride = max(1, alignmentStride)
     }
 
     /// The indices shown out of `total` messages: always through the latest one.
     public func visibleRange(of total: Int) -> Range<Int> {
         guard total > minimumCount else { return 0..<max(0, total) }
         let overflow = total - minimumCount
-        return (overflow / Self.trimStride) * Self.trimStride..<total
+        return (overflow / alignmentStride) * alignmentStride..<total
     }
 
     /// How many earlier messages are not shown.
