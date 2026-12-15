@@ -126,6 +126,37 @@ public struct WorkspaceSwitcherModel {
     }
 }
 
+/// Inputs for the cross-workspace 「已 Pin」 section. The section hides itself when `store.sessions` is empty.
+@MainActor
+struct PinnedSessionSidebarModel {
+    var store: PinnedSessionStore
+    var navigator: PinnedSessionNavigator
+    var activeWorkspaceId: String?
+    var selectedThreadId: String?
+    var onOpen: (PinnedSession) -> Void
+    var onToggleThread: (ChatThread) -> Void
+    var onUnpin: (PinnedSession) -> Void
+    var onUnpinStale: () -> Void
+    var onDismissStale: () -> Void
+
+    func isLocallyPinned(_ thread: ChatThread) -> Bool {
+        guard let activeWorkspaceId, !activeWorkspaceId.isEmpty else { return false }
+        return store.isPinned(sessionId: thread.id, workspaceId: activeWorkspaceId)
+    }
+
+    func localPinControl(for thread: ChatThread) -> ThreadLocalPinControl {
+        ThreadLocalPinControl(isPinned: isLocallyPinned(thread)) {
+            onToggleThread(thread)
+        }
+    }
+}
+
+/// Inline pin control shared by conversation rows on macOS (hover) and iOS (button + swipe).
+struct ThreadLocalPinControl {
+    var isPinned: Bool
+    var onToggle: () -> Void
+}
+
 /// Sidebar for the macOS split shell and regular-width iOS:
 /// fixed top Workspace switcher + unified workspace 「待决策」 entry + filter + search,
 /// uniformly grouped 「Agent 会话」(pinned first), 「Issue 任务」, 「Squad 群聊」,
@@ -140,6 +171,7 @@ struct SidebarView: View {
     var onSelectPendingDecisions: (() -> Void)? = nil
     var onSelectThread: ((String) -> Void)? = nil
     var onNewAgentSession: (() -> Void)? = nil
+    var pinnedSessions: PinnedSessionSidebarModel? = nil
 
     init(
         chatStore: ChatStore,
@@ -150,7 +182,8 @@ struct SidebarView: View {
         isPendingDecisionsSelected: Bool = false,
         onSelectPendingDecisions: (() -> Void)? = nil,
         onSelectThread: ((String) -> Void)? = nil,
-        onNewAgentSession: (() -> Void)? = nil
+        onNewAgentSession: (() -> Void)? = nil,
+        pinnedSessions: PinnedSessionSidebarModel? = nil
     ) {
         self.chatStore = chatStore
         self.agentStore = agentStore
@@ -161,6 +194,7 @@ struct SidebarView: View {
         self.onSelectPendingDecisions = onSelectPendingDecisions
         self.onSelectThread = onSelectThread
         self.onNewAgentSession = onNewAgentSession
+        self.pinnedSessions = pinnedSessions
     }
 
     @State private var filter: SidebarThreadFilter = .all
@@ -221,6 +255,10 @@ struct SidebarView: View {
                         isSelected: isPendingDecisionsSelected,
                         action: onSelectPendingDecisions
                     )
+                }
+
+                if let pinnedSessions, showsPinnedSection(pinnedSessions) {
+                    PinnedSessionsHeaderSection(model: pinnedSessions)
                 }
 
                 SidebarFilterBar(
@@ -292,6 +330,7 @@ struct SidebarView: View {
                         ForEach(groups.agents) { thread in
                             row(for: thread, isPinned: thread.isPinned)
                                 .tag(thread.id)
+                                .modifier(ThreadPinSwipeModifier(control: localPinControl(for: thread)))
                         }
                     }
                 } header: {
@@ -315,6 +354,7 @@ struct SidebarView: View {
                         ForEach(groups.issues) { thread in
                             row(for: thread)
                                 .tag(thread.id)
+                                .modifier(ThreadPinSwipeModifier(control: localPinControl(for: thread)))
                         }
                     }
                 } header: {
@@ -334,6 +374,7 @@ struct SidebarView: View {
                         ForEach(groups.squads) { thread in
                             row(for: thread, isPinned: thread.isPinned)
                                 .tag(thread.id)
+                                .modifier(ThreadPinSwipeModifier(control: localPinControl(for: thread)))
                         }
                     }
                 } header: {
@@ -367,8 +408,17 @@ struct SidebarView: View {
             chatStore: chatStore,
             agentStore: agentStore,
             isPinned: isPinned,
-            isSelectedOverride: isPendingDecisionsSelected ? false : nil
+            isSelectedOverride: isPendingDecisionsSelected ? false : nil,
+            localPin: localPinControl(for: thread)
         )
+    }
+
+    private func localPinControl(for thread: ChatThread) -> ThreadLocalPinControl? {
+        pinnedSessions?.localPinControl(for: thread)
+    }
+
+    private func showsPinnedSection(_ model: PinnedSessionSidebarModel) -> Bool {
+        !model.store.sessions.isEmpty || model.navigator.stalePin != nil
     }
 }
 
@@ -714,15 +764,20 @@ struct ThreadRowView: View {
     let signalCategory: MessageSignalCategory?
     let isSelected: Bool
     var isPinned: Bool = false
+    var localPin: ThreadLocalPinControl? = nil
 
     @Environment(\.multicaOpenAction) private var openInMultica
+    #if os(macOS)
+    @State private var isHoveringRow = false
+    #endif
 
     init(
         thread: ChatThread,
         chatStore: ChatStore,
         agentStore: AgentStore? = nil,
         isPinned: Bool = false,
-        isSelectedOverride: Bool? = nil
+        isSelectedOverride: Bool? = nil,
+        localPin: ThreadLocalPinControl? = nil
     ) {
         self.thread = thread
         if let primary = thread.primaryAgent {
@@ -742,6 +797,7 @@ struct ThreadRowView: View {
         self.signalCategory = resolvedSignal
         self.isSelected = isSelectedOverride ?? (chatStore.selectedThreadId == thread.id)
         self.isPinned = isPinned
+        self.localPin = localPin
     }
 
     private var rowAvatar: some View {
@@ -801,6 +857,8 @@ struct ThreadRowView: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
+            localPinButton
+
             ThreadRowBadges(
                 thread: thread,
                 hasPendingReview: hasPendingReview,
@@ -812,7 +870,23 @@ struct ThreadRowView: View {
             .layoutPriority(1)
         }
         .padding(.vertical, 2)
+        #if os(macOS)
+        .onHover { hovering in
+            isHoveringRow = hovering
+        }
+        #endif
         .contextMenu {
+            if let localPin {
+                Button {
+                    localPin.onToggle()
+                } label: {
+                    Label(
+                        localPin.isPinned ? "取消 Pin" : "Pin 会话",
+                        systemImage: localPin.isPinned ? "pin.slash" : "pin"
+                    )
+                }
+                Divider()
+            }
             let target = MulticaAppLinkBuilder.target(for: thread)
             Button {
                 openInMultica(target)
@@ -825,6 +899,335 @@ struct ThreadRowView: View {
                 Label("在浏览器中打开网页版", systemImage: "safari")
             }
         }
+    }
+
+    @ViewBuilder
+    private var localPinButton: some View {
+        #if os(macOS)
+        if let localPin, isHoveringRow || localPin.isPinned {
+            ThreadLocalPinButton(control: localPin)
+        }
+        #elseif os(iOS)
+        if let localPin {
+            ThreadLocalPinButton(control: localPin)
+        }
+        #endif
+    }
+}
+
+struct ThreadLocalPinButton: View {
+    let control: ThreadLocalPinControl
+
+    var body: some View {
+        Button(action: control.onToggle) {
+            Image(systemName: control.isPinned ? "pin.slash" : "pin")
+                .font(.caption)
+                .foregroundStyle(control.isPinned ? Color.accentColor : Color.secondary)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(control.isPinned ? "取消 Pin" : "Pin 会话")
+        #if os(macOS)
+        .help(control.isPinned ? "取消 Pin" : "Pin 会话")
+        #endif
+    }
+}
+
+/// Collapsible 「已 Pin」 block. Renders nothing when there are no pins and no stale prompt,
+/// so the sidebar header keeps its original spacing.
+struct PinnedSessionsHeaderSection: View {
+    let model: PinnedSessionSidebarModel
+
+    @State private var isExpanded = true
+
+    var body: some View {
+        let sessions = model.store.sessions
+        VStack(alignment: .leading, spacing: 4) {
+            if let stale = model.navigator.stalePin {
+                PinnedSessionStaleBanner(
+                    pin: stale,
+                    reason: model.navigator.staleReason ?? .sessionMissing,
+                    onUnpin: model.onUnpinStale,
+                    onDismiss: model.onDismissStale
+                )
+            }
+
+            if !sessions.isEmpty {
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 10)
+                        Text("已 Pin")
+                        Text("\(sessions.count)")
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "收起已 Pin" : "展开已 Pin")
+
+                if isExpanded {
+                    ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(Array(sessions.enumerated()), id: \.element.id) { index, pin in
+                            PinnedSessionRow(
+                                pin: pin,
+                                isActiveWorkspace: pin.workspaceId == model.activeWorkspaceId,
+                                isSelected: pin.workspaceId == model.activeWorkspaceId
+                                    && pin.sessionId == model.selectedThreadId,
+                                canMoveUp: index > 0,
+                                canMoveDown: index < sessions.count - 1,
+                                onOpen: { model.onOpen(pin) },
+                                onUnpin: { model.onUnpin(pin) },
+                                onMoveUp: {
+                                    model.store.moveUp(sessionId: pin.sessionId, workspaceId: pin.workspaceId)
+                                },
+                                onMoveDown: {
+                                    model.store.moveDown(sessionId: pin.sessionId, workspaceId: pin.workspaceId)
+                                },
+                                onDrop: { draggedID in
+                                    guard let from = model.store.sessions.firstIndex(where: { $0.id == draggedID }),
+                                          let to = model.store.sessions.firstIndex(where: { $0.id == pin.id }),
+                                          from != to else { return false }
+                                    model.store.move(
+                                        fromOffsets: IndexSet(integer: from),
+                                        toOffset: to > from ? to + 1 : to
+                                    )
+                                    return true
+                                }
+                            )
+                        }
+                    }
+                    }
+                    .frame(maxHeight: min(CGFloat(sessions.count) * 44, 220))
+                }
+            }
+        }
+    }
+}
+
+struct PinnedSessionRow: View {
+    let pin: PinnedSession
+    let isActiveWorkspace: Bool
+    var isSelected: Bool = false
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+    let onOpen: () -> Void
+    let onUnpin: () -> Void
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+    let onDrop: (String) -> Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onOpen) {
+                HStack(spacing: 8) {
+                    AgentAvatarView(
+                        symbol: pin.agent?.avatarSymbol ?? "sparkles",
+                        status: pin.agent?.status,
+                        size: 22,
+                        tint: .accentColor,
+                        avatarUrl: pin.agent?.avatarUrl,
+                        avatarEmoji: pin.agent?.avatarEmoji,
+                        agent: pin.agent?.asContact(),
+                        enableHoverCard: false
+                    )
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(pin.title)
+                            .font(.caption)
+                            .fontWeight(.medium)
+                            .lineLimit(1)
+                            .foregroundStyle(.primary)
+                        if !isActiveWorkspace {
+                            Text(pin.workspaceLabel)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .foregroundStyle(Color.accentColor)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                .accessibilityLabel("Workspace \(pin.workspaceLabel)")
+                        } else if let name = pin.agent?.name, !name.isEmpty {
+                            Text(name)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            inlineUnpin
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .draggable(pin.id)
+        .dropDestination(for: String.self) { items, _ in
+            guard let draggedID = items.first else { return false }
+            return onDrop(draggedID)
+        }
+        .contextMenu {
+            Button(action: onUnpin) {
+                Label("取消 Pin", systemImage: "pin.slash")
+            }
+            Divider()
+            Button(action: onMoveUp) {
+                Label("上移", systemImage: "arrow.up")
+            }
+            .disabled(!canMoveUp)
+            Button(action: onMoveDown) {
+                Label("下移", systemImage: "arrow.down")
+            }
+            .disabled(!canMoveDown)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private var accessibilityText: String {
+        if isActiveWorkspace {
+            return "已 Pin \(pin.title)"
+        }
+        return "已 Pin \(pin.title)，Workspace \(pin.workspaceLabel)"
+    }
+
+    private var inlineUnpin: some View {
+        Button(action: onUnpin) {
+            Image(systemName: "pin.slash")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("取消 Pin")
+        #if os(macOS)
+        .help("取消 Pin")
+        #endif
+    }
+}
+
+struct PinnedSessionStaleBanner: View {
+    let pin: PinnedSession
+    let reason: PinnedSessionStaleReason
+    let onUnpin: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                Button("取消 Pin", action: onUnpin)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button("关闭", action: onDismiss)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var message: String {
+        PinnedSessionStaleCopy.message(for: reason, pin: pin)
+    }
+}
+
+enum PinnedSessionStaleCopy {
+    static func message(for reason: PinnedSessionStaleReason, pin: PinnedSession) -> String {
+        switch reason {
+        case .sessionMissing:
+            return "已 Pin 的会话「\(pin.title)」不存在或已失效。"
+        case .workspaceUnavailable:
+            return "已 Pin 的会话「\(pin.title)」所属 Workspace「\(pin.workspaceLabel)」当前不可用。"
+        case .switchFailed:
+            return "切换到 Workspace「\(pin.workspaceLabel)」失败，无法打开已 Pin 的会话「\(pin.title)」。"
+        case .navigationExpired:
+            return "打开已 Pin 的会话「\(pin.title)」超时，未完成跳转。"
+        }
+    }
+}
+
+/// Detail-column fallback used when a pin open finishes with no selected thread.
+struct PinnedSessionUnavailablePrompt: View {
+    let pin: PinnedSession
+    let reason: PinnedSessionStaleReason
+    let onUnpin: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "pin.slash")
+                .font(.title2)
+                .foregroundStyle(.orange)
+            Text("无法打开已 Pin 的会话")
+                .font(.headline)
+            Text(PinnedSessionStaleCopy.message(for: reason, pin: pin))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("取消 Pin", action: onUnpin)
+                .buttonStyle(.borderedProminent)
+            Button("关闭", action: onDismiss)
+                .buttonStyle(.bordered)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// iOS swipe pin action. Kept off macOS so the sidebar row stays a plain selection row.
+struct ThreadPinSwipeModifier: ViewModifier {
+    var control: ThreadLocalPinControl?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if let control {
+            content.swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                Button(action: control.onToggle) {
+                    Label(control.isPinned ? "取消 Pin" : "Pin 会话", systemImage: control.isPinned ? "pin.slash" : "pin")
+                }
+                .tint(control.isPinned ? .gray : .accentColor)
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }
 

@@ -68,6 +68,10 @@ public final class ChatStore {
         }
     }
     public var selectedThreadId: String?
+    /// Thread the next `loadInitialData()` should select when that thread is in the fetched list.
+    /// Cross-workspace pin navigation sets this before the workspace reload so the target session
+    /// is chosen directly. The id is cleared as soon as that load applies it.
+    public var preferredSelectionThreadId: String?
     public private(set) var messagesByThread: [String: [ChatMessageItem]] {
         didSet {
             if !suppressNextLeadDispatchCacheInvalidation {
@@ -781,7 +785,14 @@ public final class ChatStore {
             guard generation == loadGeneration else { return }
             threads = fetchedThreads
 
-            if selectedThreadId == nil || !fetchedThreads.contains(where: { $0.id == selectedThreadId }) {
+            if let preferred = preferredSelectionThreadId {
+                preferredSelectionThreadId = nil
+                if fetchedThreads.contains(where: { $0.id == preferred }) {
+                    selectedThreadId = preferred
+                } else {
+                    selectedThreadId = nil
+                }
+            } else if selectedThreadId == nil || !fetchedThreads.contains(where: { $0.id == selectedThreadId }) {
                 selectedThreadId = fetchedThreads.first?.id
             }
             if let currentSelectedId = selectedThreadId,

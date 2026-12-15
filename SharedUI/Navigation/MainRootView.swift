@@ -22,6 +22,7 @@ public struct MainRootView: View {
     @State private var router = MainShellRouter()
     @State private var appLauncher = MulticaAppLauncher()
     @State private var fallbackWebhookStore = WebhookStore(persistence: InMemoryWebhookConfigStore(), allowsLocalServer: false)
+    @State private var handledPinResolutionID: UUID?
 
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -95,21 +96,27 @@ public struct MainRootView: View {
                     }
                 }
                 consumeDeepLink()
+                consumePinnedNavigation()
             }
             .onChange(of: ShellDeepLinkCenter.shared.pendingRequest) {
                 consumeDeepLink()
             }
             .onChange(of: chatStore.threads.count) {
                 consumeDeepLink()
+                consumePinnedNavigation()
             }
             .onChange(of: chatStore.summaryRevision) {
                 consumeDeepLink()
+                coordinator?.refreshPinnedSessionMetadata()
+                consumePinnedNavigation()
             }
             .onChange(of: chatStore.isHydratingBackgroundThreads) {
                 consumeDeepLink()
+                consumePinnedNavigation()
             }
             .onChange(of: chatStore.isSwitchingWorkspace) {
                 consumeDeepLink()
+                consumePinnedNavigation()
             }
             .environment(\.multicaImageRequestBuilder, imageRequestBuilder)
             .onOpenURL { url in
@@ -184,6 +191,52 @@ public struct MainRootView: View {
         }
     }
 
+    /// Finishes a pin open after workspace hydration. A stale pin stays on the fallback
+    /// banner instead of pushing a thread that is not loaded.
+    private func consumePinnedNavigation() {
+        guard let coordinator, !chatStore.isSwitchingWorkspace else { return }
+        Task { @MainActor in
+            await coordinator.continuePendingPinnedNavigation()
+            guard !chatStore.isSwitchingWorkspace,
+                  coordinator.pinnedSessionNavigator.stalePin == nil,
+                  let resolution = coordinator.pinnedSessionNavigator.lastResolution,
+                  handledPinResolutionID != resolution.id,
+                  chatStore.selectedThreadId == resolution.sessionId,
+                  chatStore.threads.contains(where: { $0.id == resolution.sessionId })
+            else { return }
+            handledPinResolutionID = resolution.id
+            router.openThread(resolution.sessionId, in: chatStore)
+        }
+    }
+
+    private var pinnedSidebarModel: PinnedSessionSidebarModel? {
+        guard let coordinator else { return nil }
+        return PinnedSessionSidebarModel(
+            store: coordinator.pinnedSessionStore,
+            navigator: coordinator.pinnedSessionNavigator,
+            activeWorkspaceId: coordinator.activeWorkspaceProfile?.workspaceId,
+            selectedThreadId: chatStore.selectedThreadId,
+            onOpen: { pin in
+                Task {
+                    await coordinator.openPinnedSession(pin)
+                    consumePinnedNavigation()
+                }
+            },
+            onToggleThread: { thread in
+                coordinator.togglePinnedSession(for: thread)
+            },
+            onUnpin: { pin in
+                coordinator.unpinSession(pin)
+            },
+            onUnpinStale: {
+                coordinator.unpinStalePinnedSession()
+            },
+            onDismissStale: {
+                coordinator.pinnedSessionNavigator.dismissStalePrompt()
+            }
+        )
+    }
+
     private var imageRequestBuilder: (@Sendable (String) async -> URLRequest?)? {
         guard let client = coordinator?.apiClient else { return nil }
         return { urlString in
@@ -244,7 +297,8 @@ public struct MainRootView: View {
             workspace: workspace,
             localRuntimeId: localRuntimeId,
             isCompact: horizontalSizeClass == .compact,
-            onProfilesChanged: onProfilesChanged
+            onProfilesChanged: onProfilesChanged,
+            pinnedSessions: pinnedSidebarModel
         )
         #elseif os(macOS)
         DesktopSplitShell(
@@ -253,7 +307,8 @@ public struct MainRootView: View {
             runtimeStore: runtimeStore,
             router: router,
             workspace: workspace,
-            localRuntimeId: localRuntimeId
+            localRuntimeId: localRuntimeId,
+            pinnedSessions: pinnedSidebarModel
         )
         #endif
     }

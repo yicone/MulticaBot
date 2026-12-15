@@ -16,6 +16,7 @@ struct MobileTabShell: View {
     let localRuntimeId: String?
     let isCompact: Bool
     var onProfilesChanged: (() -> Void)?
+    var pinnedSessions: PinnedSessionSidebarModel? = nil
 
     var body: some View {
         TabView(selection: $router.selectedTab) {
@@ -103,6 +104,7 @@ struct MobileTabShell: View {
                     chatStore: chatStore,
                     agentStore: agentStore,
                     workspace: workspaceWithSettings,
+                    pinnedSessions: pinnedSessions,
                     onDismissWorkspaceError: { coordinator?.clearWorkspaceSwitchError() },
                     onNewAgentSession: { router.presentNewSessionSheet() }
                 )
@@ -133,7 +135,8 @@ struct MobileTabShell: View {
                     },
                     onNewAgentSession: {
                         router.presentNewSessionSheet()
-                    }
+                    },
+                    pinnedSessions: pinnedSessions
                 )
                 .navigationTitle("消息")
                 .toolbar {
@@ -177,6 +180,13 @@ struct MobileTabShell: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if threadId == nil, let pinnedSessions, let stale = pinnedSessions.navigator.stalePin {
+            PinnedSessionUnavailablePrompt(
+                pin: stale,
+                reason: pinnedSessions.navigator.staleReason ?? .sessionMissing,
+                onUnpin: pinnedSessions.onUnpinStale,
+                onDismiss: pinnedSessions.onDismissStale
+            )
         } else {
             ContentUnavailableView("选择一个会话", systemImage: "bubble.left.and.bubble.right")
         }
@@ -226,6 +236,7 @@ private struct CompactChatListView: View {
     let chatStore: ChatStore
     let agentStore: AgentStore
     let workspace: WorkspaceSwitcherModel
+    var pinnedSessions: PinnedSessionSidebarModel? = nil
     let onDismissWorkspaceError: () -> Void
     let onNewAgentSession: () -> Void
 
@@ -293,6 +304,11 @@ private struct CompactChatListView: View {
                     .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                 }
 
+                if let pinnedSessions,
+                   !pinnedSessions.store.sessions.isEmpty || pinnedSessions.navigator.stalePin != nil {
+                    PinnedSessionsHeaderSection(model: pinnedSessions)
+                }
+
                 SidebarFilterBar(
                     selection: $filter,
                     totalCount: allGroups.totalCount,
@@ -318,6 +334,7 @@ private struct CompactChatListView: View {
                             if filter == .chats || isAgentsExpanded {
                                 ForEach(groups.agents) { thread in
                                     link(to: thread, isPinned: thread.isPinned)
+                                        .modifier(ThreadPinSwipeModifier(control: pinnedSessions?.localPinControl(for: thread)))
                                 }
                             }
                         } header: {
@@ -339,6 +356,7 @@ private struct CompactChatListView: View {
                             if filter == .issues || isIssuesExpanded {
                                 ForEach(groups.issues) { thread in
                                     link(to: thread)
+                                        .modifier(ThreadPinSwipeModifier(control: pinnedSessions?.localPinControl(for: thread)))
                                 }
                             }
                         } header: {
@@ -357,6 +375,7 @@ private struct CompactChatListView: View {
                             if filter == .chats || isSquadsExpanded {
                                 ForEach(groups.squads) { thread in
                                     link(to: thread, isPinned: thread.isPinned)
+                                        .modifier(ThreadPinSwipeModifier(control: pinnedSessions?.localPinControl(for: thread)))
                                 }
                             }
                         } header: {
@@ -396,7 +415,13 @@ private struct CompactChatListView: View {
 
     private func link(to thread: ChatThread, isPinned: Bool = false) -> some View {
         NavigationLink(value: thread.id) {
-            ThreadRowView(thread: thread, chatStore: chatStore, agentStore: agentStore, isPinned: isPinned)
+            ThreadRowView(
+                thread: thread,
+                chatStore: chatStore,
+                agentStore: agentStore,
+                isPinned: isPinned,
+                localPin: pinnedSessions?.localPinControl(for: thread)
+            )
         }
     }
 }

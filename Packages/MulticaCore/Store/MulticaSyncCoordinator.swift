@@ -53,6 +53,8 @@ public final class MulticaSyncCoordinator {
     public let agentStore: AgentStore
     public let runtimeStore: RuntimeStore
     public let webhookStore: WebhookStore
+    public let pinnedSessionStore: PinnedSessionStore
+    public let pinnedSessionNavigator: PinnedSessionNavigator
 
     public var onModeChanged: (@MainActor (MulticaDataSourceMode) -> Void)?
 
@@ -69,6 +71,8 @@ public final class MulticaSyncCoordinator {
     @ObservationIgnored
     private var didDisconnectForBackground = false
     @ObservationIgnored
+    private var isHandlingPinnedOpen = false
+    @ObservationIgnored
     internal var foregroundCatchUpTriggerCount: Int = 0
 
     public init(
@@ -78,7 +82,8 @@ public final class MulticaSyncCoordinator {
         mockService: MockMulticaService = MockMulticaService(),
         sseStream: (any SSEEventStreaming)? = nil,
         modePreferenceStore: MulticaModePreferenceStore? = nil,
-        webhookStore: WebhookStore? = nil
+        webhookStore: WebhookStore? = nil,
+        pinnedSessionStore: PinnedSessionStore? = nil
     ) {
         let resolvedClient = apiClient ?? MulticaAPIClient(authManager: authManager)
         let resolvedStream = sseStream ?? MulticaWebSocketStream(apiClient: resolvedClient)
@@ -99,6 +104,8 @@ public final class MulticaSyncCoordinator {
         self.agentStore = AgentStore(service: activeService, mode: mode)
         self.runtimeStore = RuntimeStore(service: activeService, mode: mode)
         self.webhookStore = webhookStore ?? WebhookStore()
+        self.pinnedSessionStore = pinnedSessionStore ?? PinnedSessionStore()
+        self.pinnedSessionNavigator = PinnedSessionNavigator()
 
         let agentStoreRef = self.agentStore
         self.chatStore.onAgentStatusChanged = { agentId, status in
@@ -240,6 +247,155 @@ public final class MulticaSyncCoordinator {
         workspaceSwitchError = nil
     }
 
+    public func pinnedWorkspaceSnapshot() -> PinnedSessionWorkspaceSnapshot {
+        PinnedSessionWorkspaceSnapshot(
+            activeWorkspaceId: activeWorkspaceProfile?.workspaceId,
+            availableWorkspaceIds: availableWorkspaces.map(\.workspaceId),
+            threadIds: chatStore.threads.map(\.id),
+            isSwitchingWorkspace: isSwitchingWorkspace || chatStore.isSwitchingWorkspace,
+            isLoadingThreads: chatStore.isLoadingThreads,
+            isLoading: chatStore.isLoading,
+            isHydratingBackgroundThreads: chatStore.isHydratingBackgroundThreads
+        )
+    }
+
+    /// Refreshes cached pin metadata for the active workspace only.
+    public func refreshPinnedSessionMetadata() {
+        guard let profile = activeWorkspaceProfile else { return }
+        pinnedSessionStore.refreshCachedMetadata(
+            threads: chatStore.threads,
+            workspaceId: profile.workspaceId,
+            workspaceLabel: PinnedSession.workspaceLabel(for: profile),
+            resolveAgent: { [agentStore] agentId in
+                agentStore.agent(withId: agentId)
+            }
+        )
+    }
+
+    public func unpinSession(_ pin: PinnedSession) {
+        pinnedSessionStore.unpin(sessionId: pin.sessionId, workspaceId: pin.workspaceId)
+        pinnedSessionNavigator.cancelIfMatches(sessionId: pin.sessionId, workspaceId: pin.workspaceId)
+        clearPreferredSelection(for: pin)
+    }
+
+    public func togglePinnedSession(for thread: ChatThread) {
+        guard let profile = activeWorkspaceProfile, !profile.workspaceId.isEmpty else { return }
+        let workspaceId = profile.workspaceId
+        if pinnedSessionStore.isPinned(sessionId: thread.id, workspaceId: workspaceId) {
+            unpinSession(
+                PinnedSession(
+                    sessionId: thread.id,
+                    workspaceId: workspaceId,
+                    workspaceLabel: PinnedSession.workspaceLabel(for: profile),
+                    title: thread.title
+                )
+            )
+        } else {
+            let resolved = thread.primaryAgent.flatMap { agentStore.agent(withId: $0.id) } ?? thread.primaryAgent
+            pinnedSessionStore.pin(
+                PinnedSession.capture(
+                    thread: thread,
+                    workspaceId: workspaceId,
+                    workspaceLabel: PinnedSession.workspaceLabel(for: profile),
+                    agent: resolved
+                )
+            )
+        }
+    }
+
+    /// Opens a pinned session, switching workspaces when the pin belongs elsewhere.
+    /// Selection waits until the workspace reload has settled. A missing session or
+    /// unavailable workspace becomes `pinnedSessionNavigator.stalePin` instead of a stuck load.
+    public func openPinnedSession(_ pin: PinnedSession) async {
+        if isHandlingPinnedOpen { return }
+        isHandlingPinnedOpen = true
+        defer { isHandlingPinnedOpen = false }
+
+        switch pinnedSessionNavigator.beginOpen(pin, snapshot: pinnedWorkspaceSnapshot()) {
+        case .select(let sessionId):
+            selectPinnedSession(sessionId)
+        case .wait:
+            break
+        case .stale:
+            clearPreferredSelection(for: pin)
+        case .switchWorkspace(let workspaceId):
+            await switchWorkspaceForPinnedSession(pin, workspaceId: workspaceId)
+        }
+    }
+
+    /// Continues a pin open that was waiting for workspace hydration.
+    public func continuePendingPinnedNavigation() async {
+        guard pinnedSessionNavigator.hasPending, !isHandlingPinnedOpen else { return }
+        guard let pin = pinnedSessionNavigator.activePin else { return }
+        switch pinnedSessionNavigator.reconcile(snapshot: pinnedWorkspaceSnapshot()) {
+        case .select(let sessionId):
+            selectPinnedSession(sessionId)
+        case .switchWorkspace:
+            await openPinnedSession(pin)
+        case .wait, .stale:
+            break
+        }
+    }
+
+    /// Removes the stale pin and clears any pending navigation so the shell cannot stay on a spinner.
+    public func unpinStalePinnedSession() {
+        guard let pin = pinnedSessionNavigator.takeStalePinForRemoval() else {
+            pinnedSessionNavigator.dismissStalePrompt()
+            return
+        }
+        pinnedSessionStore.unpin(sessionId: pin.sessionId, workspaceId: pin.workspaceId)
+        clearPreferredSelection(for: pin)
+    }
+
+    private func switchWorkspaceForPinnedSession(_ pin: PinnedSession, workspaceId: String) async {
+        guard let profile = availableWorkspaces.first(where: { $0.workspaceId == workspaceId }) else {
+            failPinnedOpen(pin, reason: .workspaceUnavailable)
+            return
+        }
+        chatStore.preferredSelectionThreadId = pin.sessionId
+        do {
+            clearWorkspaceSwitchError()
+            try await switchProfile(profile, switchToLive: false)
+        } catch {
+            failPinnedOpen(pin, reason: .switchFailed)
+            return
+        }
+        guard pinnedSessionStore.isPinned(sessionId: pin.sessionId, workspaceId: pin.workspaceId) else {
+            pinnedSessionNavigator.cancelIfMatches(sessionId: pin.sessionId, workspaceId: pin.workspaceId)
+            clearPreferredSelection(for: pin)
+            return
+        }
+        switch pinnedSessionNavigator.reconcile(snapshot: pinnedWorkspaceSnapshot()) {
+        case .select(let sessionId):
+            selectPinnedSession(sessionId)
+        case .switchWorkspace:
+            failPinnedOpen(pin, reason: .switchFailed)
+        case .wait:
+            break
+        case .stale:
+            clearPreferredSelection(for: pin)
+        }
+        refreshPinnedSessionMetadata()
+    }
+
+    private func selectPinnedSession(_ sessionId: String) {
+        if chatStore.selectedThreadId != sessionId {
+            chatStore.selectThread(sessionId)
+        }
+        pinnedSessionNavigator.noteResolved(sessionId: sessionId)
+    }
+
+    private func failPinnedOpen(_ pin: PinnedSession, reason: PinnedSessionStaleReason) {
+        clearPreferredSelection(for: pin)
+        pinnedSessionNavigator.noteStale(pin, reason: reason)
+    }
+
+    private func clearPreferredSelection(for pin: PinnedSession) {
+        if chatStore.preferredSelectionThreadId == pin.sessionId {
+            chatStore.preferredSelectionThreadId = nil
+        }
+    }
+
     public func loadAll() async {
         // Kick off secondary stores (agents + runtimes) concurrently without blocking the
         // primary thread/issue list & active conversation from becoming interactive immediately.
@@ -255,6 +411,8 @@ public final class MulticaSyncCoordinator {
         if mode == .mock {
             await auxTask.value
         }
+        refreshPinnedSessionMetadata()
+        await continuePendingPinnedNavigation()
     }
 
     /// Tests connectivity to a candidate Multica server URL and PAT token.

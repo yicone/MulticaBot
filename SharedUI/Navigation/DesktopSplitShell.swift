@@ -14,6 +14,7 @@ struct DesktopSplitShell: View {
     @Bindable var router: MainShellRouter
     let workspace: WorkspaceSwitcherModel
     let localRuntimeId: String?
+    var pinnedSessions: PinnedSessionSidebarModel? = nil
 
     @State private var inspectorTab: InspectorTab = .diff
 
@@ -34,7 +35,8 @@ struct DesktopSplitShell: View {
                 },
                 onNewAgentSession: {
                     router.presentNewSessionSheet()
-                }
+                },
+                pinnedSessions: pinnedSessions
             )
             .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 320)
         } detail: {
@@ -101,6 +103,13 @@ struct DesktopSplitShell: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let pinnedSessions, let stale = pinnedSessions.navigator.stalePin {
+            PinnedSessionUnavailablePrompt(
+                pin: stale,
+                reason: pinnedSessions.navigator.staleReason ?? .sessionMissing,
+                onUnpin: pinnedSessions.onUnpinStale,
+                onDismiss: pinnedSessions.onDismissStale
+            )
         } else {
             ContentUnavailableView("选择一个会话", systemImage: "bubble.left.and.bubble.right")
         }
