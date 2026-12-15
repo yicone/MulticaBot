@@ -1462,6 +1462,10 @@ private actor MulticaClientCache {
         cachedAgents
     }
 
+    func clearAgents() {
+        cachedAgents = [:]
+    }
+
     func setAgents(_ agents: [AgentContact]) {
         cachedAgents = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
     }
@@ -1693,6 +1697,24 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
 
     // MARK: - Dual-Track Threads (`Direct Chat` + `Active/In-Review Issues`)
 
+    private func participantsPreservingAgentId(agent: AgentContact?, agentId: String?) -> [AgentContact] {
+        if let agent { return [agent] }
+        if let id = AgentContact.normalizedAgentId(agentId) {
+            return [AgentContact.unresolvedPlaceholder(id: id)]
+        }
+        return []
+    }
+
+    /// Drops the in-memory agent dictionary so the next workspace cannot reuse another workspace's roster.
+    public func invalidateCachedAgents() async {
+        await cache.clearAgents()
+    }
+
+    /// Seeds the agent dictionary from a restored workspace snapshot before the next thread fetch.
+    public func primeCachedAgents(_ agents: [AgentContact]) async {
+        await cache.setAgents(agents)
+    }
+
     public func fetchThreads() async throws -> [ChatThread] {
         var agentLookup = await cache.agentsById()
         if agentLookup.isEmpty, let fetchedAgents = try? await fetchAgents() {
@@ -1721,12 +1743,20 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             let chatData = try await execute(chatRequest)
             let sessions: [WireChatSessionDTO] = try decodeCollection(from: chatData)
             var sessionAgents: [String: String] = [:]
+            var didRefreshAgents = false
             for session in sessions {
                 if let agentId = AgentContact.normalizedAgentId(session.agentId) {
                     sessionAgents[session.id] = agentId
+                    if agentLookup[agentId] == nil, !didRefreshAgents {
+                        didRefreshAgents = true
+                        if let fetchedAgents = try? await fetchAgents() {
+                            agentLookup = Dictionary(uniqueKeysWithValues: fetchedAgents.map { ($0.id, $0) })
+                        }
+                    }
                 }
                 let agent = session.agentId.flatMap { agentLookup[$0] }
                 let resolvedTitle = nonEmpty(session.title) ?? agent?.name ?? "Direct Chat"
+                let participants = participantsPreservingAgentId(agent: agent, agentId: session.agentId)
                 let lastActivity = session.lastMessage?.createdAt ?? session.lastMessageAt ?? session.updatedAt ?? session.createdAt ?? Date()
                 threads.append(
                     ChatThread(
@@ -1734,7 +1764,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                         title: resolvedTitle,
                         isGroup: false,
                         kind: .directChat,
-                        participants: agent.map { [$0] } ?? [],
+                        participants: participants,
                         activeIssueId: nil,
                         issueIdentifier: nil,
                         unreadCount: session.unreadCount ?? 0,
@@ -1768,7 +1798,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                         title: issue.title,
                         isGroup: false,
                         kind: .issue,
-                        participants: agent.map { [$0] } ?? [],
+                        participants: participantsPreservingAgentId(agent: agent, agentId: issue.assigneeId),
                         activeIssueId: issue.id,
                         issueIdentifier: issue.identifier,
                         unreadCount: 0,
@@ -1824,6 +1854,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         await cache.setSessionAgentIds([sessionDTO.id: resolvedAgentId])
 
         let agent = agentLookup[resolvedAgentId] ?? agentLookup[trimmedAgentId]
+        let participants = participantsPreservingAgentId(agent: agent, agentId: resolvedAgentId)
         let resolvedTitle = nonEmpty(sessionDTO.title) ?? trimmedTitle ?? agent?.name ?? "Direct Chat"
         let lastActivity = sessionDTO.lastMessage?.createdAt
             ?? sessionDTO.lastMessageAt
@@ -1836,7 +1867,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             title: resolvedTitle,
             isGroup: false,
             kind: .directChat,
-            participants: agent.map { [$0] } ?? [],
+            participants: participants,
             activeIssueId: nil,
             issueIdentifier: nil,
             unreadCount: sessionDTO.unreadCount ?? 0,

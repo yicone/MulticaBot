@@ -42,6 +42,12 @@ public final class RuntimeStore {
 
     public func clearForWorkspaceSwitch() {
         runtimes = []
+        isLoading = true
+        lastErrorMessage = nil
+    }
+
+    public func replaceAll(_ runtimes: [RuntimeNode]) {
+        self.runtimes = runtimes
         lastErrorMessage = nil
     }
 

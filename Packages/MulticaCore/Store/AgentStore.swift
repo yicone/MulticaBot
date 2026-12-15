@@ -56,6 +56,13 @@ public final class AgentStore {
 
     public func clearForWorkspaceSwitch() {
         agents = []
+        isLoading = true
+        lastErrorMessage = nil
+    }
+
+    /// Restores a workspace's agent list without passing through an empty dictionary.
+    public func replaceAll(_ agents: [AgentContact]) {
+        self.agents = agents
         lastErrorMessage = nil
     }
 

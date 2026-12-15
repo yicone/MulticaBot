@@ -140,14 +140,18 @@ enum InlineMarkdown {
     /// bubbles so intermediate growing prefixes do not bloat memory.
     static func attributedUncached(_ source: String) -> AttributedString {
         guard !source.isEmpty else { return AttributedString() }
+        let prepared = MarkdownInlineRepair.isolateFences(source)
+            .replacingOccurrences(of: "```", with: "")
+            .replacingOccurrences(of: "~~~", with: "")
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
         var resolved: AttributedString
-        if let parsed = try? AttributedString(markdown: source, options: options) {
+        if let parsed = try? AttributedString(markdown: prepared, options: options),
+           !MarkdownInlineRepair.containsRawTokens(String(parsed.characters)) {
             resolved = parsed
         } else {
-            resolved = AttributedString(MessageTextSanitizer.normalizeRedundantMailtoLinks(source))
+            resolved = MarkdownInlineRepair.attributedString(from: prepared)
         }
         styleCustomLinks(in: &resolved, onAccentBackground: false)
         return resolved

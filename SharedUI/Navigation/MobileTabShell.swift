@@ -157,7 +157,11 @@ struct MobileTabShell: View {
 
     @ViewBuilder
     private func conversation(for threadId: String?) -> some View {
-        if chatStore.isSwitchingWorkspace {
+        if WorkspaceSwitchPresentation.blocksDetail(
+            isSwitchingWorkspace: chatStore.isSwitchingWorkspace,
+            hasThreads: !chatStore.threads.isEmpty,
+            hasSelectedThread: chatStore.threads.contains(where: { $0.id == threadId })
+        ) {
             VStack(spacing: 10) {
                 ProgressView()
                 Text("正在切换 Workspace…")
@@ -268,8 +272,11 @@ private struct CompactChatListView: View {
             : allGroups
         let attentionIssueCount = allGroups.issues.filter(needsAttention).count
         let attentionAgentCount = allGroups.agents.filter(needsAttention).count
-        let showFullLoading = chatStore.isSwitchingWorkspace
-            || ((chatStore.isLoading || chatStore.isLoadingThreads) && chatStore.threads.isEmpty)
+        let showFullLoading = WorkspaceSwitchPresentation.blocksSidebar(
+            isSwitchingWorkspace: chatStore.isSwitchingWorkspace,
+            isLoadingThreads: chatStore.isLoading || chatStore.isLoadingThreads,
+            hasThreads: !chatStore.threads.isEmpty
+        )
 
         VStack(spacing: 0) {
             VStack(spacing: 8) {
@@ -306,7 +313,15 @@ private struct CompactChatListView: View {
 
                 if let pinnedSessions,
                    !pinnedSessions.store.sessions.isEmpty || pinnedSessions.navigator.stalePin != nil {
-                    PinnedSessionsHeaderSection(model: pinnedSessions)
+                    PinnedSessionsHeaderSection(model: pinnedSessions) { pin in
+                        let liveThread = chatStore.threads.first { $0.id == pin.sessionId }
+                        return PinnedSessionBadgeResolver.resolve(
+                            pin: pin,
+                            activeWorkspaceId: pinnedSessions.activeWorkspaceId,
+                            liveThread: liveThread,
+                            liveBadge: liveThread.map { chatStore.pinnedBadgeSnapshot(for: $0) }
+                        )
+                    }
                 }
 
                 SidebarFilterBar(
@@ -390,6 +405,8 @@ private struct CompactChatListView: View {
                     }
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .id(filter)
+                .contentMargins(.top, 8, for: .scrollContent)
                 .clipped()
                 .overlay {
                     let isEmptyFiltered: Bool = {

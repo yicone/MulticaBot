@@ -98,6 +98,16 @@ public final class ChatStore {
     /// observers cannot miss a synchronous `isSwitchingWorkspace` toggle.
     public private(set) var workspaceDataEpoch: UInt64 = 0
     public private(set) var loadingMessageThreadIds: Set<String> = []
+    /// Local read cursors. A later server payload cannot move these backwards.
+    public internal(set) var readWatermarks: [String: ThreadReadWatermark] = [:]
+    /// Threads marked read while their history request was still in flight.
+    public internal(set) var readsProtectedWhileLoading: Set<String> = []
+    /// Sidebar 「待决策」 count published for the current workspace.
+    public private(set) var settledPendingDecisionCount: Int = 0
+    /// While true, `pendingDecisionCount` stays on `settledPendingDecisionCount`.
+    public private(set) var isPendingDecisionPublicationHeld: Bool = false
+    @ObservationIgnored
+    var keepSettledPendingDecisionBaseline: Bool = false
     public internal(set) var lastErrorMessage: String?
     /// Parsed review diffs keyed by issue id, loaded on demand by `loadDiff`.
     public private(set) var diffStateByIssue: [String: DiffLoadState] = [:]
@@ -336,6 +346,14 @@ public final class ChatStore {
 
     public func isLoadingMessages(for threadId: String) -> Bool {
         loadingMessageThreadIds.contains(threadId)
+    }
+
+    func setThreadHistoryLoad(_ threadId: String, isLoading: Bool) {
+        if isLoading {
+            loadingMessageThreadIds.insert(threadId)
+        } else {
+            loadingMessageThreadIds.remove(threadId)
+        }
     }
 
     public func pendingChangeRequest(for threadId: String) -> PendingChangeRequest? {
@@ -651,13 +669,163 @@ public final class ChatStore {
             if pendingChangeRequestByThread[previousThreadId] != nil {
                 cancelRequestChanges(in: previousThreadId, clearDraft: true)
             }
+            if loadingMessageThreadIds.contains(previousThreadId) {
+                readsProtectedWhileLoading.insert(previousThreadId)
+                zeroUnread(previousThreadId)
+            }
         }
         if activeNewSessionDraft != nil {
             cancelNewSessionDraft()
         }
         selectedThreadId = threadId
-        if let index = threads.firstIndex(where: { $0.id == threadId }) {
-            threads[index].unreadCount = 0
+        if loadingMessageThreadIds.contains(threadId) {
+            readsProtectedWhileLoading.insert(threadId)
+        }
+        markThreadRead(threadId)
+    }
+
+    public func readWatermark(for threadId: String) -> ThreadReadWatermark? {
+        readWatermarks[threadId]
+    }
+
+    /// Clears read cursors. Used when entering a workspace that has no saved snapshot.
+    public func clearReadWatermarks() {
+        readWatermarks = [:]
+        readsProtectedWhileLoading = []
+    }
+
+    /// Optimistically marks `threadId` read and moves its watermark forward.
+    public func markThreadRead(_ threadId: String, now: Date = Date()) {
+        let latest = messagesByThread[threadId]?.last
+        advanceReadWatermark(
+            for: threadId,
+            messageId: latest?.id.uuidString,
+            messageAt: latest?.createdAt,
+            now: now
+        )
+        zeroUnread(threadId)
+    }
+
+    func advanceReadWatermark(
+        for threadId: String,
+        messageId: String?,
+        messageAt: Date?,
+        now: Date = Date()
+    ) {
+        let existing = readWatermarks[threadId]
+        readWatermarks[threadId] = ThreadReadWatermark(
+            lastReadMessageId: messageId ?? existing?.lastReadMessageId,
+            lastReadAt: ReadWatermarkMerger.advancedReadAt(
+                local: existing?.lastReadAt,
+                messageAt: messageAt,
+                now: now
+            )
+        )
+    }
+
+    func zeroUnread(_ threadId: String) {
+        guard let index = threads.firstIndex(where: { $0.id == threadId }),
+              threads[index].unreadCount != 0 else { return }
+        threads[index].unreadCount = 0
+    }
+
+    /// Merges a server thread list with local read watermarks and any participants we already have.
+    func replaceThreadsFromServer(_ fetched: [ChatThread], agents: [AgentContact] = []) {
+        let previous = Dictionary(uniqueKeysWithValues: threads.map { ($0.id, $0) })
+        var merged = fetched.map { server -> ChatThread in
+            var copy = server
+            if copy.participants.isEmpty,
+               let prior = previous[copy.id],
+               !prior.participants.isEmpty {
+                copy.participants = prior.participants
+            }
+            copy.unreadCount = ReadWatermarkMerger.mergedUnreadCount(
+                serverUnreadCount: server.unreadCount,
+                serverLastActivityAt: server.lastActivityAt,
+                local: readWatermarks[server.id],
+                isViewing: server.id == selectedThreadId,
+                leftWhileMessagesLoading: readsProtectedWhileLoading.contains(server.id)
+            )
+            return copy
+        }
+        if !agents.isEmpty {
+            merged = AgentParticipantRebinder.rebind(threads: merged, agents: agents)
+        }
+        threads = merged
+    }
+
+    public func beginPendingDecisionPublicationHold() {
+        if !keepSettledPendingDecisionBaseline {
+            settledPendingDecisionCount = livePendingDecisionCount()
+        }
+        isPendingDecisionPublicationHeld = true
+    }
+
+    public func endPendingDecisionPublicationHold() {
+        guard isPendingDecisionPublicationHeld else { return }
+        isPendingDecisionPublicationHeld = false
+        keepSettledPendingDecisionBaseline = false
+        settledPendingDecisionCount = livePendingDecisionCount()
+    }
+
+    func livePendingDecisionCount() -> Int {
+        leadDispatchSnapshot().pendingItems.count
+    }
+
+    public func pinnedBadgeSnapshot(for thread: ChatThread) -> PinnedSessionBadgeSnapshot {
+        PinnedSessionBadgeSnapshot(
+            unreadCount: thread.unreadCount,
+            signalCategory: primarySignalCategory(for: thread.id),
+            hasPendingReview: hasPendingReview(in: thread.id),
+            hasOpenBlocker: hasOpenBlocker(in: thread.id)
+        )
+    }
+
+    public func rebindAgentParticipants(using agents: [AgentContact]) {
+        let rebound = AgentParticipantRebinder.rebind(threads: threads, agents: agents)
+        guard rebound != threads else { return }
+        threads = rebound
+    }
+
+    /// Messages worth keeping for the next visit: the open thread, plus a few recent ones.
+    public func messagesForWorkspaceSnapshot() -> [String: [ChatMessageItem]] {
+        var result: [String: [ChatMessageItem]] = [:]
+        if let selectedThreadId, let list = messagesByThread[selectedThreadId], !list.isEmpty {
+            result[selectedThreadId] = Array(list.suffix(Self.maxInMemoryMessagesPerThread))
+        }
+        let others = threads
+            .map(\.id)
+            .filter { $0 != selectedThreadId }
+            .sorted { lhs, rhs in
+                let left = threads.first(where: { $0.id == lhs })?.lastActivityAt ?? .distantPast
+                let right = threads.first(where: { $0.id == rhs })?.lastActivityAt ?? .distantPast
+                return left > right
+            }
+        for threadId in others.prefix(8) {
+            guard let list = messagesByThread[threadId], !list.isEmpty else { continue }
+            result[threadId] = Array(list.suffix(Self.maxInactiveThreadMessages))
+        }
+        return result
+    }
+
+    public func restoreDesktopSnapshot(_ snapshot: WorkspaceDesktopSnapshot) {
+        threads = snapshot.threads
+        messagesByThread = snapshot.messagesByThread
+        projects = snapshot.projects
+        readWatermarks = snapshot.readWatermarks
+        readsProtectedWhileLoading = snapshot.readsProtectedWhileLoading
+        settledPendingDecisionCount = snapshot.settledPendingDecisionCount
+        keepSettledPendingDecisionBaseline = true
+        isPendingDecisionPublicationHeld = false
+        if let preferred = preferredSelectionThreadId,
+           snapshot.threads.contains(where: { $0.id == preferred }) {
+            selectedThreadId = preferred
+            markThreadRead(preferred)
+        } else if let selected = snapshot.selectedThreadId,
+                  snapshot.threads.contains(where: { $0.id == selected }) {
+            selectedThreadId = selected
+        } else {
+            selectedThreadId = snapshot.threads.first?.id
         }
     }
 
@@ -773,17 +941,21 @@ public final class ChatStore {
         isLoading = true
         isLoadingThreads = true
         lastErrorMessage = nil
+        beginPendingDecisionPublicationHold()
         defer {
             if generation == loadGeneration {
                 isLoadingThreads = false
                 isLoading = isSwitchingWorkspace
+                if !isHydratingBackgroundThreads {
+                    endPendingDecisionPublicationHold()
+                }
             }
         }
 
         do {
             let fetchedThreads = try await service.fetchThreads()
             guard generation == loadGeneration else { return }
-            threads = fetchedThreads
+            replaceThreadsFromServer(fetchedThreads)
 
             if let preferred = preferredSelectionThreadId {
                 preferredSelectionThreadId = nil
@@ -795,10 +967,8 @@ public final class ChatStore {
             } else if selectedThreadId == nil || !fetchedThreads.contains(where: { $0.id == selectedThreadId }) {
                 selectedThreadId = fetchedThreads.first?.id
             }
-            if let currentSelectedId = selectedThreadId,
-               let idx = threads.firstIndex(where: { $0.id == currentSelectedId }),
-               threads[idx].unreadCount != 0 {
-                threads[idx].unreadCount = 0
+            if let currentSelectedId = selectedThreadId {
+                markThreadRead(currentSelectedId)
             }
 
             let validThreadIds = Set(fetchedThreads.map(\.id))
@@ -875,6 +1045,7 @@ public final class ChatStore {
                 defer {
                     if let self, self.loadGeneration == generation {
                         self.isHydratingBackgroundThreads = false
+                        self.endPendingDecisionPublicationHold()
                     }
                 }
                 guard let self, self.loadGeneration == generation, !Task.isCancelled else { return }
@@ -952,10 +1123,10 @@ public final class ChatStore {
         guard !loadingMessageThreadIds.contains(threadId) else { return }
 
         let generation = loadGeneration
-        loadingMessageThreadIds.insert(threadId)
+        setThreadHistoryLoad(threadId, isLoading: true)
         defer {
             if generation == loadGeneration {
-                loadingMessageThreadIds.remove(threadId)
+                setThreadHistoryLoad(threadId, isLoading: false)
             }
         }
 
@@ -2186,7 +2357,7 @@ public final class ChatStore {
 
     /// Replaces a thread's timeline from REST while ensuring historical messages never show
     /// a stuck streaming cursor, carry deduplicated canonical IDs, and resolve real agent names.
-    private func applyRestMessages(_ rawMessages: [ChatMessageItem], for threadId: String) {
+    func applyRestMessages(_ rawMessages: [ChatMessageItem], for threadId: String) {
         cancelBufferedStreamingDelta(for: threadId)
         var sanitized: [ChatMessageItem] = []
         var indexById: [UUID: Int] = [:]
@@ -2232,6 +2403,16 @@ public final class ChatStore {
             pendingReplyStartedAtByThread.removeValue(forKey: threadId)
         }
         syncActiveStreamingThreads(for: threadId)
+        if threadId == selectedThreadId || readsProtectedWhileLoading.contains(threadId) {
+            let latest = sanitized.last
+            advanceReadWatermark(
+                for: threadId,
+                messageId: latest?.id.uuidString,
+                messageAt: latest?.createdAt
+            )
+            zeroUnread(threadId)
+            readsProtectedWhileLoading.remove(threadId)
+        }
         if isDirectChatThread(threadId) {
             scanAndBindReferencedIssues(in: threadId)
         } else if isIssueThread(threadId) {
@@ -2668,8 +2849,17 @@ public final class ChatStore {
     }
 
     private func incrementUnreadIfUnselected(_ threadId: String) {
-        guard threadId != selectedThreadId,
-              let index = threads.firstIndex(where: { $0.id == threadId }) else {
+        if threadId == selectedThreadId {
+            let latest = messagesByThread[threadId]?.last
+            advanceReadWatermark(
+                for: threadId,
+                messageId: latest?.id.uuidString,
+                messageAt: latest?.createdAt
+            )
+            zeroUnread(threadId)
+            return
+        }
+        guard let index = threads.firstIndex(where: { $0.id == threadId }) else {
             return
         }
         threads[index].unreadCount += 1

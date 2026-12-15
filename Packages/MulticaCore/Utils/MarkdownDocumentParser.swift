@@ -146,9 +146,7 @@ public enum MarkdownDocumentParser {
 
     /// Parses `markdown` into an ordered array of block-level `MarkdownBlock` nodes.
     public static func parse(_ markdown: String) -> [MarkdownBlock] {
-        let normalized = markdown
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        let normalized = MarkdownInlineRepair.isolateFences(markdown)
         let lines = normalized.components(separatedBy: "\n")
         return parseLines(lines)
     }
@@ -368,13 +366,7 @@ public enum MarkdownDocumentParser {
         let indent = ns.substring(with: match.range(at: 1)).count / 2
         let marker = ns.substring(with: match.range(at: 2))
         let rawText = ns.substring(with: match.range(at: 3))
-        let extracted = extractImages(from: rawText)
-        return MarkdownListItem(
-            marker: marker,
-            indentLevel: min(indent, 4),
-            text: extracted.remainingText,
-            images: extracted.images
-        )
+        return peeledListItem(marker: marker, indent: indent, rawText: rawText)
     }
 
     private static func parseOrderedListLine(_ line: String) -> MarkdownListItem? {
@@ -386,13 +378,47 @@ public enum MarkdownDocumentParser {
         let indent = ns.substring(with: match.range(at: 1)).count / 2
         let marker = ns.substring(with: match.range(at: 2))
         let rawText = ns.substring(with: match.range(at: 3))
-        let extracted = extractImages(from: rawText)
+        return peeledListItem(marker: marker, indent: indent, rawText: rawText)
+    }
+
+    /// A line like `- - **child**` captures the inner marker as text. Peel those so nested
+    /// markers are structure, and bold / inline code stay in the item text for inline rendering.
+    private static func peeledListItem(marker: String, indent: Int, rawText: String) -> MarkdownListItem {
+        var level = indent
+        var text = rawText
+        var images: [MarkdownImageNode] = []
+        while level < 6 {
+            let candidate = text
+            if let inner = matchListMarker(in: candidate) {
+                level += 1
+                text = inner
+                continue
+            }
+            break
+        }
+        let extracted = extractImages(from: text)
+        images.append(contentsOf: extracted.images)
         return MarkdownListItem(
             marker: marker,
-            indentLevel: min(indent, 4),
+            indentLevel: min(level, 6),
             text: extracted.remainingText,
-            images: extracted.images
+            images: images
         )
+    }
+
+    private static func matchListMarker(in text: String) -> String? {
+        let trimmed = text
+        guard let unordered = unorderedListRegex,
+              let ordered = orderedListRegex else { return nil }
+        let ns = trimmed as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        if let match = unordered.firstMatch(in: trimmed, range: range) {
+            return ns.substring(with: match.range(at: 3))
+        }
+        if let match = ordered.firstMatch(in: trimmed, range: range) {
+            return ns.substring(with: match.range(at: 3))
+        }
+        return nil
     }
 
     private static func parseTableRow(_ line: String) -> [String]? {

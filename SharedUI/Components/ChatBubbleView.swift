@@ -141,6 +141,8 @@ private struct UserPromptBubble: View, Equatable {
                             isUserBubble: true
                         )
                         .equatable()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .tint(.white)
                     }
 
@@ -890,6 +892,8 @@ private struct ProseText: View, Equatable {
                 .font(font)
                 .fontWeight(fontWeight)
                 .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: isUserBubble ? .infinity : nil, alignment: .leading)
         }
     }
 
@@ -951,11 +955,20 @@ private struct CodeBlockText: View, Equatable {
                     .padding(.horizontal, 8)
                     .padding(.top, 5)
             }
-            ScrollView(.horizontal, showsIndicators: false) {
+            if isUserBubble {
                 Text(renderedCode)
                     .font(.system(.callout, design: .monospaced))
                     .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(renderedCode)
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(8)
+                }
             }
         }
         .background(

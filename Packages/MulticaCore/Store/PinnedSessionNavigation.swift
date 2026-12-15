@@ -123,15 +123,15 @@ public struct PinnedSessionNavigation: Equatable, Sendable {
             return .switchWorkspace(workspaceId: pin.workspaceId)
         }
 
-        if !snapshot.isSettled || (!snapshot.threadIds.contains(pin.sessionId) && !snapshot.canDeclareSessionMissing) {
-            buffer.enqueue(target, now: now)
-            return .wait
-        }
-
         if snapshot.threadIds.contains(pin.sessionId) {
             buffer.clear()
             activePin = nil
             return .select(sessionId: pin.sessionId)
+        }
+
+        if !snapshot.isSettled || !snapshot.canDeclareSessionMissing {
+            buffer.enqueue(target, now: now)
+            return .wait
         }
 
         return markStale(pin, reason: .sessionMissing)
@@ -167,7 +167,7 @@ public struct PinnedSessionNavigation: Equatable, Sendable {
             return .switchWorkspace(workspaceId: pin.workspaceId)
         }
 
-        if snapshot.threadIds.contains(pin.sessionId) && snapshot.isSettled {
+        if snapshot.threadIds.contains(pin.sessionId) {
             buffer.markConsumed(id: request.id)
             activePin = nil
             return .select(sessionId: pin.sessionId)

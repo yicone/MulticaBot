@@ -55,6 +55,7 @@ public final class MulticaSyncCoordinator {
     public let webhookStore: WebhookStore
     public let pinnedSessionStore: PinnedSessionStore
     public let pinnedSessionNavigator: PinnedSessionNavigator
+    public let workspaceSnapshotCache: WorkspaceSnapshotCache
 
     public var onModeChanged: (@MainActor (MulticaDataSourceMode) -> Void)?
 
@@ -106,6 +107,7 @@ public final class MulticaSyncCoordinator {
         self.webhookStore = webhookStore ?? WebhookStore()
         self.pinnedSessionStore = pinnedSessionStore ?? PinnedSessionStore()
         self.pinnedSessionNavigator = PinnedSessionNavigator()
+        self.workspaceSnapshotCache = WorkspaceSnapshotCache()
 
         let agentStoreRef = self.agentStore
         self.chatStore.onAgentStatusChanged = { agentId, status in
@@ -268,6 +270,9 @@ public final class MulticaSyncCoordinator {
             workspaceLabel: PinnedSession.workspaceLabel(for: profile),
             resolveAgent: { [agentStore] agentId in
                 agentStore.agent(withId: agentId)
+            },
+            badgeForThread: { [chatStore] thread in
+                chatStore.pinnedBadgeSnapshot(for: thread)
             }
         )
     }
@@ -405,6 +410,10 @@ public final class MulticaSyncCoordinator {
             async let agentsTask: Void = self.agentStore.loadAgents()
             async let runtimesTask: Void = self.runtimeStore.loadRuntimes()
             _ = await (agentsTask, runtimesTask)
+            guard !Task.isCancelled else { return }
+            self.chatStore.rebindAgentParticipants(using: self.agentStore.agents)
+            await self.apiClient.primeCachedAgents(self.agentStore.agents)
+            self.refreshPinnedSessionMetadata()
         }
         auxiliaryLoadTask = auxTask
         await chatStore.loadInitialData()
@@ -470,6 +479,54 @@ public final class MulticaSyncCoordinator {
         }
     }
 
+    private func makeDesktopSnapshot(workspaceId: String) -> WorkspaceDesktopSnapshot {
+        WorkspaceDesktopSnapshot(
+            workspaceId: workspaceId,
+            threads: chatStore.threads,
+            messagesByThread: chatStore.messagesForWorkspaceSnapshot(),
+            selectedThreadId: chatStore.selectedThreadId,
+            agents: agentStore.agents,
+            runtimes: runtimeStore.runtimes,
+            projects: chatStore.projects,
+            settledPendingDecisionCount: chatStore.pendingDecisionCount,
+            readWatermarks: chatStore.readWatermarks,
+            readsProtectedWhileLoading: chatStore.readsProtectedWhileLoading
+        )
+    }
+
+    /// Saves the workspace being left and restores the target immediately when a snapshot exists.
+    private func prepareWorkspaceContent(from leavingWorkspaceId: String?, to targetWorkspaceId: String) async {
+        guard leavingWorkspaceId != targetWorkspaceId else { return }
+        if let leavingWorkspaceId, !leavingWorkspaceId.isEmpty, !chatStore.threads.isEmpty {
+            let label = availableWorkspaces.first(where: { $0.workspaceId == leavingWorkspaceId })
+                .map { PinnedSession.workspaceLabel(for: $0) } ?? leavingWorkspaceId
+            pinnedSessionStore.refreshCachedMetadata(
+                threads: chatStore.threads,
+                workspaceId: leavingWorkspaceId,
+                workspaceLabel: label,
+                resolveAgent: { [agentStore] agentId in
+                    agentStore.agent(withId: agentId)
+                },
+                badgeForThread: { [chatStore] thread in
+                    chatStore.pinnedBadgeSnapshot(for: thread)
+                }
+            )
+            workspaceSnapshotCache.save(makeDesktopSnapshot(workspaceId: leavingWorkspaceId))
+        }
+        if let cached = workspaceSnapshotCache.snapshot(for: targetWorkspaceId) {
+            chatStore.restoreDesktopSnapshot(cached)
+            agentStore.replaceAll(cached.agents)
+            runtimeStore.replaceAll(cached.runtimes)
+            await apiClient.primeCachedAgents(cached.agents)
+        } else {
+            chatStore.setSwitchingWorkspace(true, clearCachedData: true)
+            chatStore.clearReadWatermarks()
+            agentStore.clearForWorkspaceSwitch()
+            runtimeStore.clearForWorkspaceSwitch()
+            await apiClient.invalidateCachedAgents()
+        }
+    }
+
     /// Switches the active Cloud or Self-hosted `ServerProfile`, optionally entering `.live` mode.
     /// Works seamlessly in both `.live` (updates Keychain/AuthManager active profile, API headers,
     /// WebSocket connection, and reloads all stores) and `.mock` (switches demo workspace dataset
@@ -482,13 +539,12 @@ public final class MulticaSyncCoordinator {
         autoConnectStream: Bool = true
     ) async throws {
         workspaceSwitchError = nil
+        let leavingWorkspaceId = activeWorkspaceProfile?.workspaceId
         let targetWillBeLive = switchToLive || mode == .live
         let shouldShowSwitchLoading = reload
         if shouldShowSwitchLoading {
             isSwitchingWorkspace = true
-            chatStore.setSwitchingWorkspace(true, clearCachedData: true)
-            agentStore.clearForWorkspaceSwitch()
-            runtimeStore.clearForWorkspaceSwitch()
+            chatStore.setSwitchingWorkspace(true, clearCachedData: false)
         }
         defer {
             if shouldShowSwitchLoading {
@@ -532,6 +588,10 @@ public final class MulticaSyncCoordinator {
                 saved = try await authManager.upsertProfile(profile, token: resolvedToken)
                 _ = try await authManager.selectActiveProfile(id: saved.id)
                 activeWorkspaceProfile = saved
+            }
+
+            if reload {
+                await prepareWorkspaceContent(from: leavingWorkspaceId, to: saved.workspaceId)
             }
 
             if switchToLive {

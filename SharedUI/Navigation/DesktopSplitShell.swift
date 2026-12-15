@@ -80,7 +80,11 @@ struct DesktopSplitShell: View {
 
     @ViewBuilder
     private var chatColumn: some View {
-        if chatStore.isSwitchingWorkspace {
+        if WorkspaceSwitchPresentation.blocksDetail(
+            isSwitchingWorkspace: chatStore.isSwitchingWorkspace,
+            hasThreads: !chatStore.threads.isEmpty,
+            hasSelectedThread: chatStore.selectedThread != nil
+        ) {
             VStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.regular)

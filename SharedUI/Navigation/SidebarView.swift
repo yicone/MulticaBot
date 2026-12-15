@@ -238,8 +238,11 @@ struct SidebarView: View {
         let attentionIssueCount = allGroups.issues.filter(needsAttention).count
         let attentionAgentCount = allGroups.agents.filter(needsAttention).count
         let pendingDecisionCount = chatStore.pendingDecisionCount
-        let showFullLoading = chatStore.isSwitchingWorkspace
-            || (chatStore.isLoadingThreads && chatStore.threads.isEmpty)
+        let showFullLoading = WorkspaceSwitchPresentation.blocksSidebar(
+            isSwitchingWorkspace: chatStore.isSwitchingWorkspace,
+            isLoadingThreads: chatStore.isLoadingThreads,
+            hasThreads: !chatStore.threads.isEmpty
+        )
 
         VStack(spacing: 0) {
             VStack(spacing: 8) {
@@ -258,7 +261,15 @@ struct SidebarView: View {
                 }
 
                 if let pinnedSessions, showsPinnedSection(pinnedSessions) {
-                    PinnedSessionsHeaderSection(model: pinnedSessions)
+                    PinnedSessionsHeaderSection(model: pinnedSessions) { pin in
+                        let liveThread = chatStore.threads.first { $0.id == pin.sessionId }
+                        return PinnedSessionBadgeResolver.resolve(
+                            pin: pin,
+                            activeWorkspaceId: pinnedSessions.activeWorkspaceId,
+                            liveThread: liveThread,
+                            liveBadge: liveThread.map { chatStore.pinnedBadgeSnapshot(for: $0) }
+                        )
+                    }
                 }
 
                 SidebarFilterBar(
@@ -389,6 +400,8 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .id(filter)
+        .contentMargins(.top, 8, for: .scrollContent)
         .overlay {
             if isEmptyFiltered {
                 SidebarEmptyFilterState(
@@ -785,7 +798,16 @@ struct ThreadRowView: View {
         } else {
             self.resolvedPrimaryAgent = nil
         }
-        let rawPreview = chatStore.messages(for: thread.id).last?.previewText ?? thread.activeIssueId ?? ""
+        let messagePreview = chatStore.messages(for: thread.id).last?.previewText ?? ""
+        let rawPreview: String = thread.kind == .issue
+            ? IssueRowSubtitlePolicy.displayText(
+                preview: messagePreview,
+                activeIssueId: thread.activeIssueId,
+                isHydrating: chatStore.isLoadingMessages(for: thread.id)
+                    || chatStore.isHydratingBackgroundThreads
+                    || chatStore.isLoadingThreads
+            )
+            : messagePreview
         let normalizedPreview = MessageTextSanitizer.normalizeRedundantMailtoLinks(rawPreview)
         let resolvedSignal = chatStore.primarySignalCategory(for: thread.id)
         let showsRightSignalPill = resolvedSignal.map { $0 != .general && $0 != .milestone } ?? false
@@ -860,7 +882,8 @@ struct ThreadRowView: View {
             localPinButton
 
             ThreadRowBadges(
-                thread: thread,
+                unreadCount: thread.unreadCount,
+                kind: thread.kind,
                 hasPendingReview: hasPendingReview,
                 hasOpenBlocker: hasOpenBlocker,
                 signalCategory: signalCategory,
@@ -938,6 +961,7 @@ struct ThreadLocalPinButton: View {
 /// so the sidebar header keeps its original spacing.
 struct PinnedSessionsHeaderSection: View {
     let model: PinnedSessionSidebarModel
+    var badgeForPin: (PinnedSession) -> PinnedSessionBadgeSnapshot = { $0.badge ?? .empty }
 
     @State private var isExpanded = true
 
@@ -984,6 +1008,7 @@ struct PinnedSessionsHeaderSection: View {
                         ForEach(Array(sessions.enumerated()), id: \.element.id) { index, pin in
                             PinnedSessionRow(
                                 pin: pin,
+                                badge: badgeForPin(pin),
                                 isActiveWorkspace: pin.workspaceId == model.activeWorkspaceId,
                                 isSelected: pin.workspaceId == model.activeWorkspaceId
                                     && pin.sessionId == model.selectedThreadId,
@@ -1020,6 +1045,7 @@ struct PinnedSessionsHeaderSection: View {
 
 struct PinnedSessionRow: View {
     let pin: PinnedSession
+    var badge: PinnedSessionBadgeSnapshot = .empty
     let isActiveWorkspace: Bool
     var isSelected: Bool = false
     let canMoveUp: Bool
@@ -1055,6 +1081,7 @@ struct PinnedSessionRow: View {
                             Text(pin.workspaceLabel)
                                 .font(.caption2.weight(.semibold))
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1)
                                 .foregroundStyle(Color.accentColor)
@@ -1072,8 +1099,22 @@ struct PinnedSessionRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            ThreadRowBadges(
+                unreadCount: badge.unreadCount,
+                kind: .directChat,
+                hasPendingReview: badge.hasPendingReview,
+                hasOpenBlocker: badge.hasOpenBlocker,
+                signalCategory: badge.signalCategory,
+                isSelected: isSelected
+            )
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
 
             inlineUnpin
+                .fixedSize()
+                .layoutPriority(1)
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
@@ -1106,10 +1147,21 @@ struct PinnedSessionRow: View {
     }
 
     private var accessibilityText: String {
-        if isActiveWorkspace {
-            return "已 Pin \(pin.title)"
+        var parts = ["已 Pin \(pin.title)"]
+        if !isActiveWorkspace {
+            parts.append("Workspace \(pin.workspaceLabel)")
         }
-        return "已 Pin \(pin.title)，Workspace \(pin.workspaceLabel)"
+        if let signal = badge.signalCategory, signal != .general, signal != .milestone {
+            parts.append(signal.shortLabel)
+        } else if badge.hasPendingReview {
+            parts.append("待审查")
+        } else if badge.hasOpenBlocker {
+            parts.append("阻塞")
+        }
+        if badge.unreadCount > 0 && !isSelected {
+            parts.append("\(badge.unreadCount) 条未读")
+        }
+        return parts.joined(separator: "，")
     }
 
     private var inlineUnpin: some View {
@@ -1232,7 +1284,8 @@ struct ThreadPinSwipeModifier: ViewModifier {
 }
 
 private struct ThreadRowBadges: View {
-    let thread: ChatThread
+    let unreadCount: Int
+    let kind: ChatThreadKind
     let hasPendingReview: Bool
     let hasOpenBlocker: Bool
     let signalCategory: MessageSignalCategory?
@@ -1265,11 +1318,12 @@ private struct ThreadRowBadges: View {
             }
 
             if SidebarRowBadgePolicy.shouldShowUnreadBadge(
-                for: thread,
+                unreadCount: unreadCount,
+                kind: kind,
                 isSelected: isSelected || isOnEmphasizedSelection,
                 signalCategory: signalCategory
             ) {
-                Text("\(thread.unreadCount)")
+                Text("\(unreadCount)")
                     .font(.caption2)
                     .fontWeight(.semibold)
                     .monospacedDigit()
@@ -1280,7 +1334,7 @@ private struct ThreadRowBadges: View {
                         isOnEmphasizedSelection ? Color.white.opacity(0.25) : Color.accentColor,
                         in: Capsule()
                     )
-                    .accessibilityLabel("\(thread.unreadCount) 条未读")
+                    .accessibilityLabel("\(unreadCount) 条未读")
             }
         }
     }
@@ -1427,7 +1481,7 @@ struct WorkspaceSwitcherView: View {
 
     private var subtitle: String {
         if isSyncing {
-            return "正在同步工作区…"
+            return "同步中"
         }
         let workspaceLabel = workspace.activeProfile?.workspaceDisplayLabel ?? "未配置"
         return "\(workspaceLabel) · \(mode.displayLabel)"

@@ -142,7 +142,8 @@ public final class PinnedSessionStore {
         threads: [ChatThread],
         workspaceId: String,
         workspaceLabel: String,
-        resolveAgent: (@MainActor (String) -> AgentContact?)? = nil
+        resolveAgent: (@MainActor (String) -> AgentContact?)? = nil,
+        badgeForThread: (@MainActor (ChatThread) -> PinnedSessionBadgeSnapshot)? = nil
     ) {
         guard !workspaceId.isEmpty else { return }
         var changed = false
@@ -154,7 +155,8 @@ public final class PinnedSessionStore {
             let updated = sessions[index].refreshing(
                 from: thread,
                 workspaceLabel: workspaceLabel,
-                agent: resolved
+                agent: resolved,
+                badge: badgeForThread?(thread)
             )
             guard updated != sessions[index] else { continue }
             sessions[index] = updated

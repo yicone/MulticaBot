@@ -559,8 +559,22 @@ public enum SidebarRowBadgePolicy: Sendable {
         isSelected: Bool,
         signalCategory: MessageSignalCategory?
     ) -> Bool {
-        guard thread.unreadCount > 0, !isSelected else { return false }
-        if thread.kind == .issue,
+        shouldShowUnreadBadge(
+            unreadCount: thread.unreadCount,
+            kind: thread.kind,
+            isSelected: isSelected,
+            signalCategory: signalCategory
+        )
+    }
+
+    public static func shouldShowUnreadBadge(
+        unreadCount: Int,
+        kind: ChatThreadKind,
+        isSelected: Bool,
+        signalCategory: MessageSignalCategory?
+    ) -> Bool {
+        guard unreadCount > 0, !isSelected else { return false }
+        if kind == .issue,
            let signalCategory,
            signalCategory != .general,
            signalCategory != .milestone {

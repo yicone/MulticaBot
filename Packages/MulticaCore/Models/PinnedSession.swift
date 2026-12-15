@@ -70,6 +70,8 @@ public struct PinnedSession: Identifiable, Codable, Sendable, Equatable, Hashabl
     public var title: String
     public var agent: PinnedSessionAgent?
     public var pinnedAt: Date
+    /// Last unread count and status badge known for this pin's workspace.
+    public var badge: PinnedSessionBadgeSnapshot?
 
     public var id: String {
         Self.compositeID(workspaceId: workspaceId, sessionId: sessionId)
@@ -85,7 +87,8 @@ public struct PinnedSession: Identifiable, Codable, Sendable, Equatable, Hashabl
         workspaceLabel: String,
         title: String,
         agent: PinnedSessionAgent? = nil,
-        pinnedAt: Date = Date()
+        pinnedAt: Date = Date(),
+        badge: PinnedSessionBadgeSnapshot? = nil
     ) {
         self.sessionId = sessionId
         self.workspaceId = workspaceId
@@ -93,6 +96,7 @@ public struct PinnedSession: Identifiable, Codable, Sendable, Equatable, Hashabl
         self.title = title
         self.agent = agent
         self.pinnedAt = pinnedAt
+        self.badge = badge
     }
 
     public static func workspaceLabel(for profile: ServerProfile) -> String {
@@ -106,7 +110,8 @@ public struct PinnedSession: Identifiable, Codable, Sendable, Equatable, Hashabl
         workspaceId: String,
         workspaceLabel: String,
         agent: AgentContact? = nil,
-        pinnedAt: Date = Date()
+        pinnedAt: Date = Date(),
+        badge: PinnedSessionBadgeSnapshot? = nil
     ) -> PinnedSession {
         let resolved = agent ?? thread.primaryAgent
         return PinnedSession(
@@ -115,15 +120,18 @@ public struct PinnedSession: Identifiable, Codable, Sendable, Equatable, Hashabl
             workspaceLabel: workspaceLabel,
             title: thread.title,
             agent: resolved.map(PinnedSessionAgent.init(agent:)),
-            pinnedAt: pinnedAt
+            pinnedAt: pinnedAt,
+            badge: badge
         )
     }
 
-    /// Returns a copy with cached title, label, and agent refreshed. `pinnedAt` is preserved.
+    /// Returns a copy with cached title, label, agent, and badge refreshed. `pinnedAt` is preserved.
+    /// A nil `badge` keeps the snapshot already stored on the pin.
     public func refreshing(
         from thread: ChatThread,
         workspaceLabel: String,
-        agent: AgentContact?
+        agent: AgentContact?,
+        badge: PinnedSessionBadgeSnapshot? = nil
     ) -> PinnedSession {
         var copy = self
         copy.title = thread.title
@@ -131,6 +139,9 @@ public struct PinnedSession: Identifiable, Codable, Sendable, Equatable, Hashabl
         let resolved = agent ?? thread.primaryAgent
         if let resolved {
             copy.agent = PinnedSessionAgent(agent: resolved)
+        }
+        if let badge {
+            copy.badge = badge
         }
         return copy
     }

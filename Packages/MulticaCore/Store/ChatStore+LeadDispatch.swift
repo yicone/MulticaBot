@@ -148,7 +148,10 @@ public extension ChatStore {
 
     /// Total count of actionable pending decisions across all active threads/issues in the workspace.
     var pendingDecisionCount: Int {
-        leadDispatchSnapshot().pendingItems.count
+        if isPendingDecisionPublicationHeld {
+            return settledPendingDecisionCount
+        }
+        return leadDispatchSnapshot().pendingItems.count
     }
 
     /// Categories currently present in the workspace 「待决策」 panel (or explicitly selected),

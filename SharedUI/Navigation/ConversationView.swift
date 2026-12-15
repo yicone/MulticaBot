@@ -224,6 +224,19 @@ struct ConversationView: View {
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                         .zIndex(30)
                     }
+
+                    OutlineOutsideClickCatcher(
+                        isActive: isOutlineOverlayExpanded,
+                        isHoveringMinimap: isHoveringOutlineMinimap,
+                        isHoveringCard: isHoveringOutlineCard,
+                        onDismiss: {
+                            outlineHoverTask?.cancel()
+                            withAnimation(.snappy(duration: 0.18)) {
+                                isOutlinePinnedOpen = false
+                                isOutlineOverlayExpanded = false
+                            }
+                        }
+                    )
                 }
                 #endif
             }
@@ -598,7 +611,13 @@ private struct ConversationStatusHeader: View {
         if isRunning { return .running }
         if hasPendingReview { return .waitingReview }
         if thread.isGroup { return .idle }
-        return primaryAgent?.status ?? .offline
+        if let agent = primaryAgent {
+            if agent.isUnresolvedPlaceholder || (agent.status == .offline && agentStore.isLoading) {
+                return .idle
+            }
+            return agent.status
+        }
+        return agentStore.isLoading ? .idle : .offline
     }
 
     private var detail: String {
@@ -2524,58 +2543,123 @@ private struct LinkedDerivedIssuesBar: View {
     let linkedIssues: [DerivedIssueLink]
     let onJumpToIssue: (String) -> Void
 
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    Image(systemName: "link")
-                        .font(.caption2)
-                    Text("已追踪 \(linkedIssues.count) 个关联 Issue")
-                        .font(.caption2.weight(.medium))
-                        .monospacedDigit()
-                }
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: true, vertical: false)
+    @State private var isExpanded = false
 
-                ForEach(linkedIssues) { link in
-                    Button {
-                        onJumpToIssue(link.issueThreadId)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(link.issueIdentifier ?? link.issueTitle)
-                                .font(.caption2.monospaced().weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "arrow.up.forward")
-                                .font(.system(size: 8, weight: .semibold))
-                        }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if isExpanded {
+                WrappingActionFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    summaryLabel
+                    ForEach(linkedIssues) { link in
+                        issuePill(link)
+                    }
+                    collapseButton
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    collapsedRow(visibleLimit: linkedIssues.count)
+                    collapsedRow(visibleLimit: 12)
+                    collapsedRow(visibleLimit: 8)
+                    collapsedRow(visibleLimit: 4)
+                    collapsedRow(visibleLimit: 2)
+                    collapsedRow(visibleLimit: 1)
+                }
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 14)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.025))
+    }
+
+    private var summaryLabel: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "link")
+                .font(.caption2)
+            Text("已追踪 \(linkedIssues.count) 个关联 Issue")
+                .font(.caption2.weight(.medium))
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func collapsedRow(visibleLimit: Int) -> some View {
+        let visible = Array(linkedIssues.prefix(max(0, visibleLimit)))
+        let overflow = LinkedIssuePillLayout.overflowCount(total: linkedIssues.count, visibleLimit: visible.count)
+        return HStack(spacing: 6) {
+            summaryLabel
+            ForEach(visible) { link in
+                issuePill(link)
+            }
+            if overflow > 0 {
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        isExpanded = true
+                    }
+                } label: {
+                    Text("+\(overflow)")
+                        .font(.caption2.monospaced().weight(.semibold))
                         .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(Color.accentColor)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Color.accentColor.opacity(0.1), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help(link.issueTitle)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("展开全部，还有 \(overflow) 个关联 Issue")
             }
-            .padding(.leading, 4)
-            .padding(.trailing, 20)
-            .padding(.vertical, 6)
         }
-        .mask(
-            HStack(spacing: 0) {
-                Color.black
-                LinearGradient(
-                    colors: [.black, .clear],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: 22)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var collapseButton: some View {
+        Button {
+            withAnimation(.snappy(duration: 0.18)) {
+                isExpanded = false
             }
-        )
-        .padding(.leading, 12)
-        .padding(.trailing, 14)
-        .background(Color.primary.opacity(0.025))
+        } label: {
+            Text("收起")
+                .font(.caption2.weight(.semibold))
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("收起关联 Issue")
+    }
+
+    private func issuePill(_ link: DerivedIssueLink) -> some View {
+        Button {
+            onJumpToIssue(link.issueThreadId)
+        } label: {
+            HStack(spacing: 3) {
+                Text(pillTitle(for: link))
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "arrow.up.forward")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Color.accentColor.opacity(0.1), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(link.issueTitle)
+    }
+
+    private func pillTitle(for link: DerivedIssueLink) -> String {
+        let identifier = link.issueIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !identifier.isEmpty { return identifier }
+        let title = link.issueTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { return title }
+        return "Issue"
     }
 }
 
@@ -3880,20 +3964,108 @@ private struct ConversationOutlineTreeView: View {
                     .padding(.vertical, 10)
                 }
                 .onAppear {
-                    if let activeNodeId {
-                        proxy.scrollTo(activeNodeId, anchor: .center)
-                    }
+                    scrollOutline(proxy, to: activeNodeId)
                 }
                 .onChange(of: activeNodeId) { _, newId in
-                    guard let newId else { return }
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        proxy.scrollTo(newId, anchor: .center)
-                    }
+                    scrollOutline(proxy, to: newId)
+                }
+                .task(id: activeNodeId) {
+                    try? await Task.sleep(for: .milliseconds(60))
+                    scrollOutline(proxy, to: activeNodeId)
                 }
             }
         }
     }
 }
+
+private func scrollOutline(_ proxy: ScrollViewProxy, to messageId: UUID?) {
+    guard let messageId else { return }
+    withAnimation(.easeInOut(duration: 0.18)) {
+        proxy.scrollTo(messageId, anchor: .center)
+    }
+}
+
+#if os(macOS)
+/// Dismisses the outline popover on a click that is not over the minimap or the card,
+/// including clicks on the sidebar and the conversation canvas.
+private struct OutlineOutsideClickCatcher: View {
+    let isActive: Bool
+    let isHoveringMinimap: Bool
+    let isHoveringCard: Bool
+    let onDismiss: () -> Void
+
+    var body: some View {
+        OutlineOutsideClickMonitor(
+            isActive: isActive,
+            isHoveringMinimap: isHoveringMinimap,
+            isHoveringCard: isHoveringCard,
+            onDismiss: onDismiss
+        )
+        .frame(width: 0, height: 0)
+    }
+}
+
+private struct OutlineOutsideClickMonitor: NSViewRepresentable {
+    var isActive: Bool
+    var isHoveringMinimap: Bool
+    var isHoveringCard: Bool
+    var onDismiss: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        context.coordinator.install()
+        return NSView(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.isActive = isActive
+        context.coordinator.isHoveringMinimap = isHoveringMinimap
+        context.coordinator.isHoveringCard = isHoveringCard
+        context.coordinator.onDismiss = onDismiss
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    final class Coordinator {
+        var monitor: Any?
+        var isActive = false
+        var isHoveringMinimap = false
+        var isHoveringCard = false
+        var onDismiss: () -> Void = {}
+
+        func install() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+                // Local monitors for AppKit mouse events are delivered on the main thread.
+                guard let self, self.isActive else { return event }
+                if ConversationOutlineHoverPolicy.shouldDismissForOutsideClick(
+                    isHoveringMinimap: self.isHoveringMinimap,
+                    isHoveringCard: self.isHoveringCard
+                ) {
+                    self.onDismiss()
+                }
+                return event
+            }
+        }
+
+        func stop() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+            monitor = nil
+        }
+
+        deinit {
+            stop()
+        }
+    }
+}
+#endif
 
 private struct ConversationOutlineParentSection: View {
     let parent: ConversationOutlineParentNode
