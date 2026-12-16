@@ -127,7 +127,9 @@ private struct UserPromptBubble: View, Equatable {
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 0) {
-            Spacer(minLength: 48)
+            Color.clear
+                .frame(width: 48)
+                .accessibilityHidden(true)
 
             VStack(alignment: .trailing, spacing: 3) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -141,8 +143,6 @@ private struct UserPromptBubble: View, Equatable {
                             isUserBubble: true
                         )
                         .equatable()
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         .tint(.white)
                     }
 
@@ -182,6 +182,7 @@ private struct UserPromptBubble: View, Equatable {
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .accessibilityElement(children: .combine)
     }
@@ -277,7 +278,6 @@ private struct AgentReplyBubble: View {
                     activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
                 )
                 .equatable()
-                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(bubbleFill, in: RoundedRectangle(cornerRadius: 14))
@@ -293,8 +293,8 @@ private struct AgentReplyBubble: View {
                         )
                 )
             }
-
-            Spacer(minLength: 32)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.trailing, 32)
         }
         .trackScrollViewportVisibility(when: isStreaming, isVisible: $isVisibleInViewport)
     }
@@ -316,6 +316,108 @@ private struct StreamingBadge: View {
         .padding(.vertical, 2)
         .background(Color.accentColor.opacity(0.12), in: Capsule())
         .accessibilityLabel("Agent 正在输入")
+    }
+}
+
+/// Proposes one column width to every block and refuses to grow past it.
+/// A wide table or an unwrapped paragraph cannot push later lines past the clip.
+private struct MarkdownColumnLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let wrap = resolvedWrap(proposal, subviews: subviews)
+        let stacked = stack(subviews: subviews, width: wrap)
+        guard let proposed = ProseColumnMetrics.quantizedProposal(proposal.width) else {
+            return CGSize(width: stacked.width, height: stacked.height)
+        }
+        return CGSize(width: min(proposed, max(stacked.width, 1)), height: stacked.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        let width = max(bounds.width, 1)
+        for (index, subview) in subviews.enumerated() {
+            let size = subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            subview.place(
+                at: CGPoint(x: bounds.minX, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: width, height: size.height)
+            )
+            y += size.height
+            if index < subviews.count - 1 {
+                y += spacing
+            }
+        }
+    }
+
+    private func resolvedWrap(_ proposal: ProposedViewSize, subviews: Subviews) -> CGFloat {
+        if let width = ProseColumnMetrics.quantizedProposal(proposal.width) {
+            return width
+        }
+        let ideal = subviews.map { subview in
+            subview.sizeThatFits(
+                ProposedViewSize(width: ProseColumnMetrics.unboundedMeasureWidth, height: nil)
+            ).width
+        }.max() ?? 40
+        return max(ideal, 1)
+    }
+
+    private func stack(subviews: Subviews, width: CGFloat) -> CGSize {
+        var contentWidth: CGFloat = 0
+        var height: CGFloat = 0
+        for (index, subview) in subviews.enumerated() {
+            let size = subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            contentWidth = max(contentWidth, min(size.width, width))
+            height += size.height
+            if index > 0 {
+                height += spacing
+            }
+        }
+        return CGSize(width: max(contentWidth, 1), height: height)
+    }
+}
+
+/// Marker column plus wrapping text. The text is proposed only the leftover width,
+/// so a bullet cannot make the line lay out wider than the row and then clip.
+private struct MarkerAndTextLayout: Layout {
+    var markerWidth: CGFloat
+    var spacing: CGFloat = ProseColumnMetrics.markerSpacing
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let marker = subviews.first else { return .zero }
+        let column = ProseColumnMetrics.quantizedProposal(proposal.width)
+        let textWidth = column.map {
+            ProseColumnMetrics.listTextWidth(columnWidth: $0, indentLevel: 0, markerWidth: markerWidth)
+        }
+        let markerSize = marker.sizeThatFits(ProposedViewSize(width: markerWidth, height: nil))
+        let textSize = subviews.dropFirst().first?.sizeThatFits(
+            ProposedViewSize(width: textWidth, height: nil)
+        ) ?? .zero
+        let natural = markerWidth + spacing + textSize.width
+        let width = column.map { min($0, max(natural, 1)) } ?? natural
+        return CGSize(width: width, height: max(markerSize.height, textSize.height, 1))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let marker = subviews.first else { return }
+        let textWidth = ProseColumnMetrics.listTextWidth(
+            columnWidth: max(bounds.width, 1),
+            indentLevel: 0,
+            markerWidth: markerWidth
+        )
+        let markerSize = marker.sizeThatFits(ProposedViewSize(width: markerWidth, height: nil))
+        marker.place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: markerWidth, height: markerSize.height)
+        )
+        guard let text = subviews.dropFirst().first else { return }
+        let textSize = text.sizeThatFits(ProposedViewSize(width: textWidth, height: nil))
+        text.place(
+            at: CGPoint(x: bounds.minX + markerWidth + spacing, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: textWidth, height: textSize.height)
+        )
     }
 }
 
@@ -342,7 +444,7 @@ private struct MarkdownMessageBody: View, Equatable {
             let tailBlocks = MarkdownDocumentParser.parse(activeTail)
             return prefixBlocks + tailBlocks
         }()
-        VStack(alignment: .leading, spacing: 6) {
+        MarkdownColumnLayout(spacing: 6) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
                 let isLast = index == blocks.count - 1
                 MarkdownBlockView(
@@ -417,7 +519,7 @@ private struct MarkdownBlockView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                     let isLastItem = showsCaret && idx == items.count - 1
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        MarkerAndTextLayout(markerWidth: ProseColumnMetrics.unorderedMarkerWidth) {
                             Text(item.indentLevel > 0 ? "◦" : "•")
                                 .font(.body)
                                 .foregroundStyle(isUserBubble ? Color.white.opacity(0.85) : Color.secondary)
@@ -447,7 +549,7 @@ private struct MarkdownBlockView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                     let isLastItem = showsCaret && idx == items.count - 1
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        MarkerAndTextLayout(markerWidth: ProseColumnMetrics.orderedMarkerWidth) {
                             Text(item.marker)
                                 .font(.body.monospacedDigit())
                                 .foregroundStyle(isUserBubble ? Color.white.opacity(0.85) : Color.secondary)
@@ -477,7 +579,7 @@ private struct MarkdownBlockView: View {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(isUserBubble ? Color.white.opacity(0.55) : Color.accentColor.opacity(0.55))
                     .frame(width: 3)
-                VStack(alignment: .leading, spacing: 4) {
+                MarkdownColumnLayout(spacing: 4) {
                     ForEach(Array(innerBlocks.enumerated()), id: \.offset) { idx, inner in
                         MarkdownBlockView(
                             block: inner,
@@ -489,6 +591,7 @@ private struct MarkdownBlockView: View {
                         )
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .opacity(0.92)
             }
             .padding(.vertical, 2)
@@ -546,49 +649,85 @@ private struct MarkdownTableView: View {
     let rows: [[String]]
     let isUserBubble: Bool
 
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
-                    ForEach(Array(headers.enumerated()), id: \.offset) { col, header in
-                        Text(isUserBubble ? InlineMarkdown.attributedForUserBubble(header) : InlineMarkdown.attributed(header))
-                            .font(.caption.weight(.semibold))
-                            .multilineTextAlignment(textAlignment(for: col))
-                            .frame(maxWidth: .infinity, alignment: frameAlignment(for: col))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(isUserBubble ? Color.white.opacity(0.14) : Color.primary.opacity(0.06))
-                    }
-                }
+    private var columnCount: Int {
+        max(headers.count, rows.map(\.count).max() ?? 0, 1)
+    }
 
-                ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
-                    Divider()
-                    GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
-                            Text(isUserBubble ? InlineMarkdown.attributedForUserBubble(cell) : InlineMarkdown.attributed(cell))
-                                .font(.caption)
-                                .multilineTextAlignment(textAlignment(for: col))
-                                .frame(maxWidth: .infinity, alignment: frameAlignment(for: col))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(
-                                    rowIdx.isMultiple(of: 2)
-                                        ? Color.clear
-                                        : (isUserBubble ? Color.white.opacity(0.05) : Color.primary.opacity(0.025))
-                                )
-                        }
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            tableGrid(columnWidth: MarkdownTableLayout.maximumColumnWidth)
+                .fixedSize(horizontal: true, vertical: true)
+            ScrollView(.horizontal, showsIndicators: true) {
+                tableGrid(columnWidth: MarkdownTableLayout.minimumColumnWidth)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func tableGrid(columnWidth: CGFloat) -> some View {
+        let border = isUserBubble ? Color.white.opacity(0.25) : Color.primary.opacity(0.12)
+        let headerFill = isUserBubble ? Color.white.opacity(0.14) : Color.primary.opacity(0.06)
+        let zebra = isUserBubble ? Color.white.opacity(0.05) : Color.primary.opacity(0.025)
+        return Grid(alignment: .top, horizontalSpacing: 0, verticalSpacing: 0) {
+            GridRow {
+                ForEach(0..<columnCount, id: \.self) { col in
+                    cell(
+                        col < headers.count ? headers[col] : "",
+                        column: col,
+                        columnWidth: columnWidth,
+                        isHeader: true,
+                        fill: headerFill
+                    )
+                }
+            }
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                GridRow {
+                    Rectangle()
+                        .fill(border)
+                        .frame(height: 1)
+                        .gridCellColumns(columnCount)
+                }
+                GridRow {
+                    ForEach(0..<columnCount, id: \.self) { col in
+                        cell(
+                            col < row.count ? row[col] : "",
+                            column: col,
+                            columnWidth: columnWidth,
+                            isHeader: false,
+                            fill: rowIdx.isMultiple(of: 2) ? Color.clear : zebra
+                        )
                     }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(
-                        isUserBubble ? Color.white.opacity(0.25) : Color.primary.opacity(0.12),
-                        lineWidth: 1
-                    )
-            )
         }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(border, lineWidth: 1)
+        )
+    }
+
+    private func cell(
+        _ text: String,
+        column: Int,
+        columnWidth: CGFloat,
+        isHeader: Bool,
+        fill: Color
+    ) -> some View {
+        let source = ProseSoftBreak.insertingOpportunities(in: text)
+        let attributed = isUserBubble
+            ? InlineMarkdown.attributedForUserBubble(source)
+            : InlineMarkdown.attributed(source)
+        return Text(attributed)
+            .font(isHeader ? .caption.weight(.semibold) : .caption)
+            .multilineTextAlignment(textAlignment(for: column))
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 8)
+            .padding(.vertical, isHeader ? 6 : 5)
+            .frame(width: columnWidth, alignment: frameAlignment(for: column))
+            .background(fill)
     }
 
     private func textAlignment(for col: Int) -> TextAlignment {
@@ -877,12 +1016,15 @@ private struct MarkdownImageLightboxSheet: View {
 }
 
 #if os(macOS)
-/// Read-only AppKit text. Selection stays inside this view.
+/// Read-only TextKit 1 text. Selection stays inside this view.
 ///
-/// Heights come from a detached TextKit 1 measurer. `sizeThatFits` must not
-/// call `ensureLayout` on the live text view: that resizes the view
-/// (`widthTracksTextView` + `isVerticallyResizable`) and re-enters SwiftUI
-/// layout on the main thread.
+/// `sizeThatFits` only reads a detached measurer. It must not call
+/// `ensureLayout` on this view or write a size back into it: that resized the
+/// view (`widthTracksTextView` + `isVerticallyResizable`) and re-entered
+/// SwiftUI on the main thread. Tracking stays off, and `setFrameSize` copies
+/// the real bounds onto the container. A container width of 0 is unlimited in
+/// TextKit, so an unsynced container draws one long line and `clipsToBounds`
+/// cuts it off mid-sentence.
 private struct SelectableProseBlock: NSViewRepresentable {
     let attributed: AttributedString
     let cacheKey: String
@@ -892,18 +1034,25 @@ private struct SelectableProseBlock: NSViewRepresentable {
     var monospaced: Bool = false
 
     func makeNSView(context: Context) -> SelectableProseNSTextView {
-        let textView = SelectableProseNSTextView()
-        // Touching `layoutManager` opts into TextKit 1, matching the measurer.
-        _ = textView.layoutManager
+        let container = NSTextContainer(size: NSSize(width: 1, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        container.lineBreakMode = monospaced ? .byCharWrapping : .byWordWrapping
+        container.maximumNumberOfLines = 0
+        let layoutManager = NSLayoutManager()
+        layoutManager.usesFontLeading = true
+        layoutManager.allowsNonContiguousLayout = false
+        let storage = NSTextStorage()
+        storage.addLayoutManager(layoutManager)
+        layoutManager.addTextContainer(container)
+        let textView = SelectableProseNSTextView(frame: .zero, textContainer: container)
         textView.isEditable = false
         textView.isSelectable = true
         textView.isRichText = true
         textView.drawsBackground = false
         textView.backgroundColor = .clear
         textView.textContainerInset = .zero
-        textView.textContainer?.lineFragmentPadding = 0
-        textView.textContainer?.widthTracksTextView = false
-        textView.textContainer?.heightTracksTextView = false
         textView.isVerticallyResizable = false
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = []
@@ -916,39 +1065,46 @@ private struct SelectableProseBlock: NSViewRepresentable {
         textView.isAutomaticLinkDetectionEnabled = false
         textView.focusRingType = .none
         textView.clipsToBounds = true
+        textView.prefersCharacterWrap = monospaced
         return textView
     }
 
     func updateNSView(_ textView: SelectableProseNSTextView, context: Context) {
-        let width = textView.measuredSize.width > 1
-            ? textView.measuredSize.width
-            : SelectableProseMeasurer.quantizedWidth(nil)
-        let needsText = textView.renderedKey != cacheKey
-        let needsWidth = abs(textView.appliedWidth - width) > 0.5
-        guard needsText || needsWidth else { return }
-        if needsText {
+        textView.prefersCharacterWrap = monospaced
+        if textView.renderedKey != cacheKey {
             textView.renderedKey = cacheKey
             textView.textStorage?.setAttributedString(styledText)
         }
-        guard needsWidth, let container = textView.textContainer else { return }
-        container.lineFragmentPadding = 0
-        container.widthTracksTextView = false
-        container.heightTracksTextView = false
-        container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
-        textView.appliedWidth = width
+        textView.applyContainerWidth(textView.bounds.width)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SelectableProseNSTextView, context: Context) -> CGSize? {
-        let width = SelectableProseMeasurer.quantizedWidth(proposal.width)
-        let text = styledText
-        let height = SelectableProseMeasurer.height(
+        // Side-effect free: do not read or write the live text view.
+        _ = nsView
+        let styled = styledText
+        let minimum = ceil(pointSize + 4)
+        let proposed = ProseColumnMetrics.quantizedProposal(proposal.width)
+        let wrap = proposed ?? ProseColumnMetrics.unboundedMeasureWidth
+        let constrained = SelectableProseMeasuring.measure(
+            styled,
+            width: wrap,
+            minimumHeight: minimum,
             cacheKey: measureCacheKey,
-            width: width,
-            text: text,
-            minimumHeight: ceil(pointSize + 4)
+            characterWrap: monospaced
         )
-        nsView.measuredSize = NSSize(width: width, height: height)
-        return CGSize(width: width, height: height)
+        let natural = SelectableProseMeasuring.measure(
+            styled,
+            width: ProseColumnMetrics.unboundedMeasureWidth,
+            minimumHeight: minimum,
+            cacheKey: measureCacheKey,
+            characterWrap: monospaced
+        )
+        let width = ProseColumnMetrics.viewWidth(
+            proposed: proposal.width,
+            measured: constrained,
+            naturalLineCount: natural.lineCount
+        )
+        return CGSize(width: max(width, 1), height: constrained.height)
     }
 
     private var measureCacheKey: String {
@@ -956,107 +1112,69 @@ private struct SelectableProseBlock: NSViewRepresentable {
     }
 
     private var styledText: NSAttributedString {
-        let base = NSMutableAttributedString(attributedString: NSAttributedString(attributed))
-        let range = NSRange(location: 0, length: base.length)
-        guard range.length > 0 else { return base }
-        let weight: NSFont.Weight = emphasized ? .semibold : .regular
-        let font = monospaced
-            ? NSFont.monospacedSystemFont(ofSize: pointSize, weight: weight)
-            : NSFont.systemFont(ofSize: pointSize, weight: weight)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = monospaced ? .byCharWrapping : .byWordWrapping
-        paragraph.lineSpacing = 2
-        let lineBox = ceil(font.ascender - font.descender + max(font.leading, 0))
-        paragraph.minimumLineHeight = lineBox
-        paragraph.maximumLineHeight = 0
-        base.addAttribute(.paragraphStyle, value: paragraph, range: range)
-        base.enumerateAttribute(.font, in: range) { value, subrange, _ in
-            if value == nil {
-                base.addAttribute(.font, value: font, range: subrange)
-            }
-        }
-        if isLightText {
-            base.enumerateAttribute(.foregroundColor, in: range) { value, subrange, _ in
-                if value == nil {
-                    base.addAttribute(.foregroundColor, value: NSColor.white, range: subrange)
-                }
-            }
-        }
-        return base
-    }
-}
-
-/// TextKit 1 measurement that never touches a view in the SwiftUI hierarchy.
-/// Layout runs on the main thread only; SwiftUI calls `sizeThatFits` there.
-@MainActor
-private enum SelectableProseMeasurer {
-    private static let storage: NSTextStorage = {
-        let storage = NSTextStorage()
-        let layout = NSLayoutManager()
-        let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        container.widthTracksTextView = false
-        container.heightTracksTextView = false
-        layout.addTextContainer(container)
-        storage.addLayoutManager(layout)
-        return storage
-    }()
-
-    private static var heights: [String: CGFloat] = [:]
-    private static var measuring = false
-
-    static func quantizedWidth(_ proposed: CGFloat?) -> CGFloat {
-        let raw = proposed ?? 360
-        guard raw.isFinite, raw > 0 else { return 360 }
-        return max(floor(raw), 40)
-    }
-
-    static func height(cacheKey: String, width: CGFloat, text: NSAttributedString, minimumHeight: CGFloat) -> CGFloat {
-        let bucket = Int(quantizedWidth(width))
-        let key = "\(bucket)\u{1f}\(cacheKey)"
-        if let cached = heights[key] {
-            return cached
-        }
-        if measuring {
-            return minimumHeight
-        }
-        measuring = true
-        defer { measuring = false }
-        guard let layout = storage.layoutManagers.first,
-              let container = layout.textContainers.first else {
-            return minimumHeight
-        }
-        container.lineFragmentPadding = 0
-        container.widthTracksTextView = false
-        container.containerSize = NSSize(width: CGFloat(bucket), height: CGFloat.greatestFiniteMagnitude)
-        storage.setAttributedString(text)
-        layout.ensureLayout(for: container)
-        let used = layout.usedRect(for: container)
-        let measured = ceil(used.height + abs(min(used.origin.y, 0))) + 1
-        let height = max(measured, minimumHeight)
-        if heights.count > 600 {
-            heights.removeAll(keepingCapacity: true)
-        }
-        heights[key] = height
-        return height
+        SelectableProseMeasuring.styled(
+            NSAttributedString(attributed),
+            pointSize: pointSize,
+            emphasized: emphasized,
+            monospaced: monospaced,
+            isLightText: isLightText,
+            softBreaks: !monospaced
+        )
     }
 }
 
 private final class SelectableProseNSTextView: NSTextView {
     var renderedKey: String?
-    var appliedWidth: CGFloat = -1
-    var measuredSize: NSSize = .zero
+    var prefersCharacterWrap = false
+    private var isApplyingContainerWidth = false
 
     override var intrinsicContentSize: NSSize {
-        guard measuredSize.height > 0 else {
-            return NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
-        }
-        return measuredSize
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
 
-    /// SwiftUI owns the frame. Invalidating intrinsic size here re-enters
-    /// `sizeThatFits` and pegs the main thread.
+    /// SwiftUI owns the frame. Invalidating intrinsic size re-enters `sizeThatFits`.
     override func invalidateIntrinsicContentSize() {}
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        applyContainerWidth(newSize.width)
+    }
+
+    override func layout() {
+        super.layout()
+        applyContainerWidth(bounds.width)
+    }
+
+    override func copy(_ sender: Any?) {
+        let range = selectedRange()
+        let utf16Count = (string as NSString).length
+        guard range.location != NSNotFound, range.length > 0, NSMaxRange(range) <= utf16Count else {
+            super.copy(sender)
+            return
+        }
+        let raw = (string as NSString).substring(with: range)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(ProseSoftBreak.stripping(raw), forType: .string)
+    }
+
+    func applyContainerWidth(_ raw: CGFloat) {
+        guard !isApplyingContainerWidth, let container = textContainer else { return }
+        guard let width = ProseColumnMetrics.quantizedProposal(raw) else { return }
+        let mode: NSLineBreakMode = prefersCharacterWrap ? .byCharWrapping : .byWordWrapping
+        guard abs(container.size.width - width) > 0.5
+                || container.lineFragmentPadding != 0
+                || container.widthTracksTextView
+                || container.lineBreakMode != mode else { return }
+        isApplyingContainerWidth = true
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        container.maximumNumberOfLines = 0
+        container.lineBreakMode = mode
+        textContainerInset = .zero
+        container.size = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        isApplyingContainerWidth = false
+    }
 }
 #endif
 
@@ -1083,6 +1201,8 @@ private struct ProseText: View, Equatable {
                 (Text(base) + Text(" ▍").foregroundStyle(Color.accentColor.opacity(isVisible ? 1 : 0)))
                     .font(font)
                     .fontWeight(fontWeight)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         } else {
             #if os(macOS)
@@ -1183,12 +1303,13 @@ private struct CodeBlockText: View, Equatable {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal, showsIndicators: true) {
                     Text(renderedCode)
                         .font(.system(.callout, design: .monospaced))
                         .textSelection(.enabled)
                         .padding(8)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             #endif
         }
