@@ -18,8 +18,8 @@ enum ChatLayoutMetrics {
 /// One thread: status header, dense message flow, and the composer.
 ///
 /// Focuses strictly on this session's own conversation: messages, Webhook trigger dividers,
-/// Wakeup status strips, derived task progress cards, and inline option prompt cards
-/// (including Follow-up `quick_actions` fallback). Workspace-wide pending decisions live in
+/// Wakeup status strips, derived task progress cards, and server Follow-up questions
+/// (`quick_actions` / 「建议下一步」). Workspace-wide pending decisions live in
 /// the workspace-level 「待决策」 panel.
 struct ConversationView: View {
     let thread: ChatThread
@@ -1650,6 +1650,8 @@ struct ChatMessageRow: View, Equatable {
                         onPreviewVisibilityChanged: onOptionPreviewVisibilityChanged
                     )
                     .padding(.leading, 34)
+                    .padding(.top, 4)
+                    .fixedSize(horizontal: false, vertical: true)
                     .zIndex(10)
                 }
 
@@ -2671,13 +2673,12 @@ private struct LinkedDerivedIssuesBar: View {
     }
 }
 
-/// Minimal inline option prompt card rendered beneath any completed Agent reply that offers
-/// explicit choices or server-provided follow-up `quick_actions`.
+/// Server Follow-up questions (`quick_actions` / 「建议下一步」) rendered beneath the Agent bubble.
 ///
 /// - Single-select semantics: clicking a chip sends its full prompt immediately.
-/// - macOS: hovering a chip reveals a floating preview card above it with full prompt text + `Edit` / `Send ↑`.
-/// - iOS: long-pressing a chip opens a `.contextMenu` preview with `Edit` and `Send` actions.
-/// - Historical & already-answered messages retain their chips so alternate branches stay accessible.
+/// - macOS: hovering a chip reveals a floating preview card with full prompt text + `Edit` / `Send ↑` / `Append`.
+/// - iOS: long-pressing a chip opens a `.contextMenu` preview with `Edit`, `Send`, and `Append`.
+/// - Historical and already-answered messages keep their server chips so alternate branches stay accessible.
 private struct AgentOptionPromptCard: View {
     let prompt: AgentOptionPrompt
     let selectedChoice: AgentOptionChoice?
@@ -2739,14 +2740,12 @@ private struct AgentOptionPromptCard: View {
     private var headerRow: some View {
         HStack(alignment: .center, spacing: 6) {
             HStack(spacing: 5) {
-                if prompt.source == .serverQuickActions {
-                    Image(systemName: "sparkles")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Image(systemName: "sparkles")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 Text(prompt.question)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(prompt.source == .serverQuickActions ? .secondary : .primary)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 

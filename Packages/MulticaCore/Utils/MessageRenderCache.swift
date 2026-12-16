@@ -8,7 +8,7 @@ public enum CachedMarkdownSegment: Equatable, Hashable, Sendable {
 
 /// Pure, bounded, thread-safe in-memory cache for expensive message rendering and text processing
 /// work (fenced code splitting, plain-text sidebar previews, inline Markdown stripping, and
-/// per-message classification / option-prompt / webhook-envelope lookups).
+/// per-message classification / webhook-envelope lookups).
 ///
 /// Backed by `NSCache` so memory automatically stays bounded under iOS memory pressure without
 /// ever doing synchronous work on unchanged rows during scrolling or streaming deltas.
@@ -38,11 +38,6 @@ public final class MessageRenderCache: @unchecked Sendable {
     private final class ClassificationBox {
         let classification: MessageSignalClassification
         init(_ classification: MessageSignalClassification) { self.classification = classification }
-    }
-
-    private final class OptionPromptBox {
-        let prompt: AgentOptionPrompt?
-        init(_ prompt: AgentOptionPrompt?) { self.prompt = prompt }
     }
 
     private final class OutlineBox {
@@ -85,13 +80,6 @@ public final class MessageRenderCache: @unchecked Sendable {
         return cache
     }()
 
-    private let optionPromptCache: NSCache<NSString, OptionPromptBox> = {
-        let cache = NSCache<NSString, OptionPromptBox>()
-        cache.countLimit = 400
-        cache.totalCostLimit = 1 * 1024 * 1024
-        return cache
-    }()
-
     private let plainInlineMarkdownCache: NSCache<NSString, PreviewBox> = {
         let cache = NSCache<NSString, PreviewBox>()
         cache.countLimit = 400
@@ -119,7 +107,6 @@ public final class MessageRenderCache: @unchecked Sendable {
         previewCache.removeAllObjects()
         webhookCache.removeAllObjects()
         classificationCache.removeAllObjects()
-        optionPromptCache.removeAllObjects()
         plainInlineMarkdownCache.removeAllObjects()
         outlineCache.removeAllObjects()
     }
@@ -313,21 +300,6 @@ public final class MessageRenderCache: @unchecked Sendable {
         }
         let computed = MessageSignalClassifier.classify(item, in: thread)
         classificationCache.setObject(ClassificationBox(computed), forKey: key, cost: 128)
-        return computed
-    }
-
-    // MARK: - Extracted Option Prompt Cache
-
-    public func extractedOptionPrompt(for item: ChatMessageItem) -> AgentOptionPrompt? {
-        guard case .agentText(_, false) = item.content else {
-            return nil
-        }
-        let key = Self.cacheKey(for: item, salt: "opt") as NSString
-        if let cached = optionPromptCache.object(forKey: key) {
-            return cached.prompt
-        }
-        let computed = AgentOptionPromptExtractor.extract(from: item)
-        optionPromptCache.setObject(OptionPromptBox(computed), forKey: key, cost: 256)
         return computed
     }
 

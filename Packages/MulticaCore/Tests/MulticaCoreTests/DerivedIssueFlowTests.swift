@@ -3,11 +3,20 @@ import XCTest
 @testable import MulticaCore
 
 final class DerivedIssueFlowTests: XCTestCase {
-    // MARK: - 1. Lightweight Agent Option Prompt Extraction, Clean Labels & Anti-Noise Guards
+    // MARK: - 1. Server quick_actions only — numbered/lettered prose never synthesizes chips
 
-    func testOptionPromptExtractorRecognizesLetteredNumberedAndBinaryPromptsAndCleansDuplicateKeys() throws {
-        // 1. Real Mika screenshot format: `请选一个：` + long comma-separated options.
-        let mikaScreenshotMsg = ChatMessageItem.agentText(
+    @MainActor
+    func testNumberedAndLetteredAgentTextWithoutQuickActionsProducesNoPrompt() throws {
+        let thread = ChatThread(
+            id: "chat:no-local-extract",
+            title: "Mika",
+            isGroup: false,
+            kind: .directChat,
+            participants: [],
+            isPinned: true
+        )
+
+        let lettered = ChatMessageItem.agentText(
             senderAgentId: "agent-mika",
             senderName: "Mika",
             markdown: """
@@ -20,17 +29,7 @@ final class DerivedIssueFlowTests: XCTestCase {
             """,
             isStreaming: false
         )
-        let mikaPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: mikaScreenshotMsg))
-        XCTAssertEqual(mikaPrompt.question, "请选一个")
-        XCTAssertEqual(mikaPrompt.choices.count, 2)
-        XCTAssertEqual(mikaPrompt.choices[0].key, "A")
-        XCTAssertEqual(mikaPrompt.choices[0].label, "两单都确认通过并标完成")
-        XCTAssertEqual(mikaPrompt.choices[0].replyText, "选择 A：两单都确认通过并标完成")
-        XCTAssertEqual(mikaPrompt.choices[1].key, "B")
-        XCTAssertEqual(mikaPrompt.choices[1].label, "只把 AA-38 标完成")
-
-        // 2. Duplicate letter prefix inside option body (e.g. `A. A. ...`) is stripped cleanly.
-        let duplicateKeyMsg = ChatMessageItem.agentText(
+        let duplicateKey = ChatMessageItem.agentText(
             markdown: """
             AA-33 及可并行单如何开工？
             - **A.** A. 三单并行开工（推荐） — 同时启动 AA-33、AA-38、AA-16
@@ -38,42 +37,20 @@ final class DerivedIssueFlowTests: XCTestCase {
             """,
             isStreaming: false
         )
-        let dupPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: duplicateKeyMsg))
-        XCTAssertEqual(dupPrompt.question, "AA-33 及可并行单如何开工？")
-        XCTAssertEqual(dupPrompt.choices[0].key, "A")
-        XCTAssertEqual(dupPrompt.choices[0].label, "三单并行开工")
-        XCTAssertFalse(dupPrompt.choices[0].label.hasPrefix("A"))
-        XCTAssertTrue(dupPrompt.choices[0].isRecommended)
-        XCTAssertEqual(dupPrompt.choices[1].key, "B")
-        XCTAssertEqual(dupPrompt.choices[1].label, "先做 AA-33")
-        XCTAssertFalse(dupPrompt.choices[1].label.hasPrefix("B"))
-
-        // 3. Numbered options paired with an explicit decision question.
-        let numberedDecisionMsg = ChatMessageItem.agentText(
-            markdown: """
-            这两个迁移方案你倾向哪种？
-            1. 增量兼容方案（推荐）
-            2. 一次性重写表结构
-            """,
+        let numberedDecisionMarkdown = """
+        这两个迁移方案你倾向哪种？
+        1. 增量兼容方案（推荐）
+        2. 一次性重写表结构
+        """
+        let numberedDecision = ChatMessageItem.agentText(
+            markdown: numberedDecisionMarkdown,
             isStreaming: false
         )
-        let numberedPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: numberedDecisionMsg))
-        XCTAssertEqual(numberedPrompt.choices.count, 2)
-        XCTAssertEqual(numberedPrompt.choices[0].key, "1")
-        XCTAssertTrue(numberedPrompt.choices[0].isRecommended)
-
-        // 4. Explicit binary confirmation question at the tail.
-        let binaryConfirmMsg = ChatMessageItem.agentText(
+        let binaryConfirm = ChatMessageItem.agentText(
             markdown: "我已经整理好任务拆解与指派人选。\n是否确认按此方案建单并开工？",
             isStreaming: false
         )
-        let binaryPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: binaryConfirmMsg))
-        XCTAssertEqual(binaryPrompt.choices.count, 2)
-        XCTAssertEqual(binaryPrompt.choices[0].label, "确认建单并开工")
-        XCTAssertTrue(binaryPrompt.choices[0].isRecommended)
-
-        // 5. Ordinary numbered summary, code blocks, and streaming messages MUST NOT trigger.
-        let summaryMsg = ChatMessageItem.agentText(
+        let summary = ChatMessageItem.agentText(
             markdown: """
             我已完成以下 3 项改动：
             1. 优化了侧边栏布局
@@ -82,9 +59,7 @@ final class DerivedIssueFlowTests: XCTestCase {
             """,
             isStreaming: false
         )
-        XCTAssertNil(AgentOptionPromptExtractor.extract(from: summaryMsg))
-
-        let codeBlockMsg = ChatMessageItem.agentText(
+        let codeBlock = ChatMessageItem.agentText(
             markdown: """
             示例输出如下？
             ```
@@ -94,13 +69,68 @@ final class DerivedIssueFlowTests: XCTestCase {
             """,
             isStreaming: false
         )
-        XCTAssertNil(AgentOptionPromptExtractor.extract(from: codeBlockMsg))
-
-        let streamingMsg = ChatMessageItem.agentText(
+        let circled = ChatMessageItem.agentText(
+            markdown: """
+            接下来怎么走？
+            ① 保持本地提交不 push
+            ② 直接推送并触发 CI
+            """,
+            isStreaming: false
+        )
+        let threeChoice = ChatMessageItem.agentText(
+            markdown: """
+            \u{200B}请选一条路线：
+            （A）只修 Turnstile 过滤
+            - 不改迁移脚本
+            （B）两单一起收尾
+            - 先补复核记录
+            （C）先暂缓，稍后再定
+            - 保持当前分支不变
+            """,
+            isStreaming: false
+        )
+        let streaming = ChatMessageItem.agentText(
             markdown: "如何开工？\nA. 并行\nB. 串行",
             isStreaming: true
         )
-        XCTAssertNil(AgentOptionPromptExtractor.extract(from: streamingMsg))
+        let numberedWithServerActions = ChatMessageItem.agentText(
+            id: MulticaIdentifierNormalizer.uuid(from: "msg-server-only"),
+            markdown: numberedDecisionMarkdown,
+            isStreaming: false,
+            quickActions: [
+                ChatQuickAction(label: "走增量兼容", prompt: "请按增量兼容方案执行", primary: true),
+                ChatQuickAction(label: "先别改表", prompt: "先不要重写表结构"),
+            ]
+        )
+
+        let proseOnly = [
+            lettered, duplicateKey, numberedDecision, binaryConfirm, summary, codeBlock, circled, threeChoice,
+        ]
+        let store = ChatStore(
+            service: MockMulticaService(stepDelayNanoseconds: 0),
+            mode: .mock,
+            initialThreads: [thread],
+            initialMessagesByThread: [thread.id: proseOnly + [numberedWithServerActions]]
+        )
+
+        for message in proseOnly {
+            XCTAssertNil(
+                store.agentOptionPrompt(for: message, in: thread.id),
+                "Agent prose without server quick_actions must not synthesize follow-up chips"
+            )
+            XCTAssertTrue(store.quickActions(forMessageId: message.id).isEmpty)
+        }
+        XCTAssertNil(store.agentOptionPrompt(for: streaming, in: thread.id))
+        XCTAssertTrue(store.hasActiveAgentOptionPrompt(in: thread.id))
+
+        let serverPrompt = try XCTUnwrap(store.agentOptionPrompt(for: numberedWithServerActions, in: thread.id))
+        XCTAssertEqual(serverPrompt.source, .serverQuickActions)
+        XCTAssertEqual(serverPrompt.question, "建议下一步")
+        XCTAssertEqual(serverPrompt.choices.map(\.label), ["走增量兼容", "先别改表"])
+        XCTAssertEqual(serverPrompt.choices[0].replyText, "请按增量兼容方案执行")
+        XCTAssertTrue(serverPrompt.choices[0].isRecommended)
+        XCTAssertNil(serverPrompt.choices[0].key)
+        XCTAssertFalse(serverPrompt.choices.contains { $0.label.contains("增量兼容方案") })
     }
 
     // MARK: - 2. Single Bottom Option Surface: Hides QuickActionsBar When Option Prompt Is Active
@@ -183,14 +213,13 @@ final class DerivedIssueFlowTests: XCTestCase {
             )
         )
 
-        // Because the latest Agent message renders an active AgentOptionPromptCard,
-        // `hasActiveAgentOptionPrompt` is `true` so `QuickActionsBar` hides to avoid two competing rows.
+        // Latest Agent reply carries server quick_actions, so the follow-up card is active.
         XCTAssertTrue(store.hasActiveAgentOptionPrompt(in: leadHub.id))
         XCTAssertFalse(store.quickActions(for: leadHub.id).isEmpty)
 
-        // Historical prompt retains its option chips so users can revisit/edit alternate branches;
-        // Issue threads never show option prompts.
-        XCTAssertNotNil(store.agentOptionPrompt(for: olderPromptMsg, in: leadHub.id))
+        // Lettered prose without server quick_actions renders nothing.
+        // Issue threads never show follow-up cards, even when the message id has actions.
+        XCTAssertNil(store.agentOptionPrompt(for: olderPromptMsg, in: leadHub.id))
         let activePrompt = try XCTUnwrap(store.agentOptionPrompt(for: latestPromptMsg, in: leadHub.id))
         XCTAssertEqual(activePrompt.source, .serverQuickActions)
         XCTAssertNotNil(store.agentOptionPrompt(for: latestPromptMsg, in: workerChat.id))
@@ -486,8 +515,8 @@ final class DerivedIssueFlowTests: XCTestCase {
         )
         XCTAssertEqual(store.quickActions(for: leadHub.id).count, 3)
 
-        // When Mika sends a new reply ending with a plain non-multi-choice confirmation question,
-        // stale quick actions from the earlier turn are cleared and no inline option prompt is extracted.
+        // When Mika sends a new reply without quick_actions, stale thread-level actions clear
+        // and the numbered/question prose does not synthesize a follow-up card.
         let reply = ChatMessageItem.agentText(
             senderAgentId: mika.id,
             senderName: mika.name,
@@ -497,7 +526,7 @@ final class DerivedIssueFlowTests: XCTestCase {
         store.applySSEEvent(.messageUpserted(threadId: leadHub.id, message: reply))
 
         XCTAssertTrue(store.quickActions(for: leadHub.id).isEmpty)
-        XCTAssertNil(AgentOptionPromptExtractor.extract(from: reply))
+        XCTAssertNil(store.agentOptionPrompt(for: reply, in: leadHub.id))
         XCTAssertFalse(store.hasActiveAgentOptionPrompt(in: leadHub.id))
     }
 
@@ -556,10 +585,10 @@ final class DerivedIssueFlowTests: XCTestCase {
         )
     }
 
-    // MARK: - 6. App Restart & REST History Reload Preserves Unclicked Last Option Prompt
+    // MARK: - 6. App Restart & REST History Reload Preserves Server quick_actions
 
     @MainActor
-    func testUnclickedLastOptionPromptPersistsAcrossRestartAndRESTHistoryReload() async throws {
+    func testServerQuickActionsPersistAcrossRestartWithoutExtractingNumberedLists() async throws {
         let profile = ServerProfile.cloud(workspaceId: "ws-restart", workspaceSlug: "eng")
         let auth = AuthManager.inMemory()
         try await auth.upsertProfile(profile, token: "mul_restart")
@@ -597,7 +626,7 @@ final class DerivedIssueFlowTests: XCTestCase {
                 json = """
                 [
                   {"id":"msg-u1","role":"user","content":"两单怎么推进？","created_at":"2026-12-06T16:59:00Z"},
-                  {"id":"msg-a1","role":"assistant","agent_id":"agent-mika","content":"\(escaped)","created_at":"2026-12-06T17:00:00Z"}
+                  {"id":"msg-a1","role":"assistant","agent_id":"agent-mika","content":"\(escaped)","quick_actions":[{"label":"只记决断","prompt":"请只记录决断，不要改代码","primary":true},{"label":"两单一起收尾","prompt":"请把两单一起收尾并归档"}],"created_at":"2026-12-06T17:00:00Z"}
                 ]
                 """
             case "/api/chat/sessions/sess-mika/pending-task":
@@ -628,14 +657,15 @@ final class DerivedIssueFlowTests: XCTestCase {
         let lastAgentMsg = try XCTUnwrap(loadedMessages.last)
         let prompt = try XCTUnwrap(
             restartedStore.agentOptionPrompt(for: lastAgentMsg, in: threadId),
-            "Unclicked option-bearing reply at the end of REST history must render AgentOptionPromptCard after restart."
+            "Server quick_actions on the latest REST reply must render after restart."
         )
-        XCTAssertEqual(prompt.choices.count, 2)
-        XCTAssertEqual(prompt.choices[0].key, "1")
-        XCTAssertEqual(prompt.choices[0].label, "只修 Turnstile 精确过滤")
+        XCTAssertEqual(prompt.source, .serverQuickActions)
+        XCTAssertEqual(prompt.question, "建议下一步")
+        XCTAssertEqual(prompt.choices.map(\.label), ["只记决断", "两单一起收尾"])
+        XCTAssertEqual(prompt.choices[0].replyText, "请只记录决断，不要改代码")
         XCTAssertTrue(prompt.choices[0].isRecommended)
-        XCTAssertEqual(prompt.choices[1].key, "2")
-        XCTAssertEqual(prompt.choices[1].label, "两单一起收尾并归档")
+        XCTAssertNil(prompt.choices[0].key)
+        XCTAssertFalse(prompt.choices.contains { $0.label.contains("Turnstile") })
         XCTAssertTrue(restartedStore.hasActiveAgentOptionPrompt(in: threadId))
 
         // Trailing non-conversational run status or empty artifact must NOT hide the last option card.
@@ -668,50 +698,8 @@ final class DerivedIssueFlowTests: XCTestCase {
         XCTAssertFalse(restartedStore.hasActiveAgentOptionPrompt(in: threadId))
     }
 
-    func testExtractorHandlesMultiLineLetteredWrappedAndCircledOptionFormatsWithoutFalsePositives() throws {
-        // 1. Multi-line 3-option lettered reply (A / B / C) with sub-bullets & zero-width space.
-        let threeChoiceLettered = ChatMessageItem.agentText(
-            markdown: """
-            \u{200B}请选一条路线：
-            （A）只修 Turnstile 过滤
-            - 不改迁移脚本
-            （B）两单一起收尾
-            - 先补复核记录
-            （C）先暂缓，稍后再定
-            - 保持当前分支不变
-            """,
-            isStreaming: false
-        )
-        let letteredPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: threeChoiceLettered))
-        XCTAssertEqual(letteredPrompt.choices.map(\.key), ["A", "B", "C"])
-
-        // 2. Circled numbers ① ② with explicit decision cue.
-        let circledMsg = ChatMessageItem.agentText(
-            markdown: """
-            接下来怎么走？
-            ① 保持本地提交不 push
-            ② 直接推送并触发 CI
-            """,
-            isStreaming: false
-        )
-        let circledPrompt = try XCTUnwrap(AgentOptionPromptExtractor.extract(from: circledMsg))
-        XCTAssertEqual(circledPrompt.choices.map(\.key), ["1", "2"])
-
-        // 3. Ordinary numbered summary still MUST NOT trigger.
-        let plainSummary = ChatMessageItem.agentText(
-            markdown: """
-            我已完成以下 3 项改动：
-            1. 优化了侧边栏布局
-            2. 修复了取消请求的错误横幅
-            3. 运行了 macOS 和 iOS 双端构建
-            """,
-            isStreaming: false
-        )
-        XCTAssertNil(AgentOptionPromptExtractor.extract(from: plainSummary))
-    }
-
     @MainActor
-    func testServerQuickActionsFallbackPriorityCrossTurnSafetyAndRestartPersistence() async throws {
+    func testServerQuickActionsRenderIndependentlyOfMessageProse() async throws {
         let mika = AgentContact(
             id: "agent-mika",
             name: "Mika",
@@ -773,7 +761,7 @@ final class DerivedIssueFlowTests: XCTestCase {
             quickActions: [ChatQuickAction(label: "不应展示", prompt: "不应展示")]
         )
 
-        // 1. Server `quick_actions` MUST take priority over local regex extraction when non-empty.
+        // 1. Server `quick_actions` render on their own, even when the body also contains lettered options.
         let priorityStore = ChatStore(
             service: MockMulticaService(stepDelayNanoseconds: 0),
             mode: .mock,
@@ -785,7 +773,7 @@ final class DerivedIssueFlowTests: XCTestCase {
         XCTAssertEqual(prioritizedPrompt.question, "建议下一步")
         XCTAssertEqual(prioritizedPrompt.choices.map(\.label), ["服务端建议1"])
 
-        // 2. Restart + REST reload restores persisted `quick_actions` fallback on plain latest reply.
+        // 2. Restart + REST reload restores persisted `quick_actions` on the latest plain reply.
         final class RestartQuickActionsService: MulticaServiceProtocol, @unchecked Sendable {
             let scriptedThreads: [ChatThread]
             let scriptedMessages: [ChatMessageItem]
@@ -814,7 +802,7 @@ final class DerivedIssueFlowTests: XCTestCase {
         let restartedStore = ChatStore(service: restartService, mode: .live)
         await restartedStore.loadInitialData()
 
-        // Both historical explicit-option replies and latest persisted quick_actions replies render chips.
+        // Historical and latest messages render only the quick_actions persisted on each message.
         XCTAssertNotNil(restartedStore.agentOptionPrompt(for: explicitOptionsMsg, in: threadId))
         let fallbackPrompt = try XCTUnwrap(restartedStore.agentOptionPrompt(for: plainReplyMsg, in: threadId))
         XCTAssertEqual(fallbackPrompt.source, .serverQuickActions)
@@ -874,7 +862,7 @@ final class DerivedIssueFlowTests: XCTestCase {
             "Historical message quick_actions must never flip hasActiveAgentOptionPrompt to true"
         )
 
-        // 5. Clicking a fallback suggestion converges into a compact answered receipt.
+        // 5. Clicking a server suggestion records the selected receipt and sends the prompt.
         restartedStore.applySSEEvent(
             .quickActionsUpdated(
                 threadId: threadId,
@@ -889,7 +877,7 @@ final class DerivedIssueFlowTests: XCTestCase {
         XCTAssertEqual(restartedStore.selectedOptionChoice(for: newerPlainMsg.id)?.label, "补充日志")
         XCTAssertNotNil(restartedStore.agentOptionPrompt(for: newerPlainMsg, in: threadId))
 
-        // 6. `no_response` messages never render fallback cards.
+        // 6. `no_response` messages never render follow-up cards, even with quick_actions attached.
         let noRespStore = ChatStore(
             service: MockMulticaService(stepDelayNanoseconds: 0),
             mode: .mock,

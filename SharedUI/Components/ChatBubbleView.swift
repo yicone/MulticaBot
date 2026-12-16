@@ -277,6 +277,7 @@ private struct AgentReplyBubble: View {
                     activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
                 )
                 .equatable()
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(bubbleFill, in: RoundedRectangle(cornerRadius: 14))

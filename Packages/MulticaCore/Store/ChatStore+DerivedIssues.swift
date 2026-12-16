@@ -3,14 +3,14 @@ import Foundation
 public extension ChatStore {
     // MARK: - Lightweight Agent Option Prompt Cards
 
-    /// Returns a lightweight confirmation/choice prompt for `message` when:
+    /// Returns server Follow-up questions (`quick_actions` / 「建议下一步」) for `message` when:
     /// - `threadId` is a conversational chat (Lead hub or Agent chat, not an Issue thread),
     /// - `message` is a completed non-empty `.agentText` (excluding `no_response` / `onboarding_opening`), AND
-    /// - either the message has server-provided `quick_actions` persisted/pushed for `message.id` (priority 1),
-    ///   or local `AgentOptionPromptExtractor` parses explicit options/confirmation (priority 2 fallback).
+    /// - the message has non-empty server `quick_actions` persisted on the message or pushed for `message.id`.
     ///
-    /// Historical messages retain their option chips even after newer messages arrive so users can
-    /// hover-preview, edit, or revisit alternate branches at any time.
+    /// Numbered lists, lettered plans, and confirmation questions in the Agent body never synthesize
+    /// a prompt. Historical messages keep their own server chips after newer messages arrive so users
+    /// can hover-preview, edit, or revisit alternate branches.
     func agentOptionPrompt(
         for message: ChatMessageItem,
         in threadId: String
@@ -25,26 +25,24 @@ public extension ChatStore {
         }
 
         let serverActions = quickActionsByMessageId[message.id] ?? message.quickActions ?? []
-        if !serverActions.isEmpty {
-            let choices = serverActions.enumerated().map { idx, action in
-                AgentOptionChoice(
-                    id: "\(message.id.uuidString):qa:\(idx)",
-                    key: nil,
-                    label: action.label,
-                    detail: action.prompt == action.label ? nil : action.prompt,
-                    replyText: action.prompt,
-                    isRecommended: action.primary
-                )
-            }
-            return AgentOptionPrompt(
-                sourceMessageId: message.id,
-                question: "建议下一步",
-                choices: choices,
-                source: .serverQuickActions
+        guard !serverActions.isEmpty else { return nil }
+
+        let choices = serverActions.enumerated().map { idx, action in
+            AgentOptionChoice(
+                id: "\(message.id.uuidString):qa:\(idx)",
+                key: nil,
+                label: action.label,
+                detail: action.prompt == action.label ? nil : action.prompt,
+                replyText: action.prompt,
+                isRecommended: action.primary
             )
         }
-
-        return MessageRenderCache.shared.extractedOptionPrompt(for: message)
+        return AgentOptionPrompt(
+            sourceMessageId: message.id,
+            question: "建议下一步",
+            choices: choices,
+            source: .serverQuickActions
+        )
     }
 
     func selectedOptionChoice(for messageId: UUID) -> AgentOptionChoice? {
@@ -52,7 +50,8 @@ public extension ChatStore {
     }
 
     /// Returns `true` ONLY when the latest conversational message in `threadId` is an unanswered
-    /// completed Agent reply with an option prompt. Historical option cards never trigger this flag.
+    /// completed Agent reply that carries server `quick_actions`. Historical follow-up cards never
+    /// trigger this flag, and Agent prose without `quick_actions` never does either.
     func hasActiveAgentOptionPrompt(in threadId: String) -> Bool {
         guard !isIssueThread(threadId) else { return false }
         let threadMessages = messages(for: threadId)

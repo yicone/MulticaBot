@@ -304,9 +304,9 @@ final class WorkspaceSwitchingAndRenderCacheTests: XCTestCase {
         XCTAssertGreaterThan(chatStore.summaryRevision, revisionDuringStream)
     }
 
-    // MARK: - Server Quick Actions Priority & Async Upgrade
+    // MARK: - Server Quick Actions Attach Independently of Numbered Markdown
 
-    func testServerQuickActionsPrioritizedOverLocalNumberedConfirmationAndUpgradesAsynchronously() throws {
+    func testServerQuickActionsAttachIndependentlyOfNumberedMarkdown() throws {
         let agent = AgentContact(
             id: "agent-mika",
             name: "Mika",
@@ -350,12 +350,11 @@ final class WorkspaceSwitchingAndRenderCacheTests: XCTestCase {
             initialMessagesByThread: [threadId: [numberedReply]]
         )
 
-        // Before server `quick_actions` arrive, local regex extractor serves as fallback.
-        let initialFallback = try XCTUnwrap(store.agentOptionPrompt(for: numberedReply, in: threadId))
-        XCTAssertEqual(initialFallback.source, .extractedOptions)
-        XCTAssertEqual(initialFallback.choices.map(\.key), ["1", "2"])
+        // Numbered confirmation prose alone produces no follow-up card.
+        XCTAssertNil(store.agentOptionPrompt(for: numberedReply, in: threadId))
+        XCTAssertTrue(store.quickActions(forMessageId: numberedReply.id).isEmpty)
 
-        // When async `chat:quick_actions` arrives after `chat:done`, server suggestions immediately take priority.
+        // When async `chat:quick_actions` arrives after `chat:done`, only those server suggestions render.
         store.applySSEEvent(
             .quickActionsUpdated(
                 threadId: threadId,
