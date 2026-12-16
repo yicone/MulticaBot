@@ -876,8 +876,12 @@ private struct MarkdownImageLightboxSheet: View {
 }
 
 #if os(macOS)
-/// Read-only AppKit text. Selection stays inside this view, so a drag does not
-/// rebuild SwiftUI or walk every other bubble's text tree.
+/// Read-only AppKit text. Selection stays inside this view.
+///
+/// Heights come from a detached TextKit 1 measurer. `sizeThatFits` must not
+/// call `ensureLayout` on the live text view: that resizes the view
+/// (`widthTracksTextView` + `isVerticallyResizable`) and re-enters SwiftUI
+/// layout on the main thread.
 private struct SelectableProseBlock: NSViewRepresentable {
     let attributed: AttributedString
     let cacheKey: String
@@ -888,6 +892,8 @@ private struct SelectableProseBlock: NSViewRepresentable {
 
     func makeNSView(context: Context) -> SelectableProseNSTextView {
         let textView = SelectableProseNSTextView()
+        // Touching `layoutManager` opts into TextKit 1, matching the measurer.
+        _ = textView.layoutManager
         textView.isEditable = false
         textView.isSelectable = true
         textView.isRichText = true
@@ -895,33 +901,57 @@ private struct SelectableProseBlock: NSViewRepresentable {
         textView.backgroundColor = .clear
         textView.textContainerInset = .zero
         textView.textContainer?.lineFragmentPadding = 0
-        textView.textContainer?.widthTracksTextView = true
-        textView.isVerticallyResizable = true
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.heightTracksTextView = false
+        textView.isVerticallyResizable = false
         textView.isHorizontallyResizable = false
+        textView.autoresizingMask = []
         textView.isAutomaticTextCompletionEnabled = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticLinkDetectionEnabled = false
         textView.focusRingType = .none
+        textView.clipsToBounds = true
         return textView
     }
 
     func updateNSView(_ textView: SelectableProseNSTextView, context: Context) {
-        guard textView.renderedKey != cacheKey else { return }
-        textView.renderedKey = cacheKey
-        textView.textStorage?.setAttributedString(styledText)
+        let width = textView.measuredSize.width > 1
+            ? textView.measuredSize.width
+            : SelectableProseMeasurer.quantizedWidth(nil)
+        let needsText = textView.renderedKey != cacheKey
+        let needsWidth = abs(textView.appliedWidth - width) > 0.5
+        guard needsText || needsWidth else { return }
+        if needsText {
+            textView.renderedKey = cacheKey
+            textView.textStorage?.setAttributedString(styledText)
+        }
+        guard needsWidth, let container = textView.textContainer else { return }
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        textView.appliedWidth = width
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SelectableProseNSTextView, context: Context) -> CGSize? {
-        let width = max(proposal.width ?? 360, 40)
-        guard let container = nsView.textContainer, let layout = nsView.layoutManager else {
-            return CGSize(width: width, height: pointSize + 4)
-        }
-        container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
-        container.widthTracksTextView = true
-        layout.ensureLayout(for: container)
-        let used = layout.usedRect(for: container)
-        return CGSize(width: width, height: max(ceil(used.height), pointSize + 4))
+        let width = SelectableProseMeasurer.quantizedWidth(proposal.width)
+        let text = styledText
+        let height = SelectableProseMeasurer.height(
+            cacheKey: measureCacheKey,
+            width: width,
+            text: text,
+            minimumHeight: ceil(pointSize + 4)
+        )
+        nsView.measuredSize = NSSize(width: width, height: height)
+        return CGSize(width: width, height: height)
+    }
+
+    private var measureCacheKey: String {
+        "\(cacheKey)\u{1e}\(pointSize)\u{1e}\(emphasized)\u{1e}\(monospaced)\u{1e}\(isLightText)"
     }
 
     private var styledText: NSAttributedString {
@@ -932,6 +962,13 @@ private struct SelectableProseBlock: NSViewRepresentable {
         let font = monospaced
             ? NSFont.monospacedSystemFont(ofSize: pointSize, weight: weight)
             : NSFont.systemFont(ofSize: pointSize, weight: weight)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = monospaced ? .byCharWrapping : .byWordWrapping
+        paragraph.lineSpacing = 2
+        let lineBox = ceil(font.ascender - font.descender + max(font.leading, 0))
+        paragraph.minimumLineHeight = lineBox
+        paragraph.maximumLineHeight = 0
+        base.addAttribute(.paragraphStyle, value: paragraph, range: range)
         base.enumerateAttribute(.font, in: range) { value, subrange, _ in
             if value == nil {
                 base.addAttribute(.font, value: font, range: subrange)
@@ -948,8 +985,77 @@ private struct SelectableProseBlock: NSViewRepresentable {
     }
 }
 
+/// TextKit 1 measurement that never touches a view in the SwiftUI hierarchy.
+/// Layout runs on the main thread only; SwiftUI calls `sizeThatFits` there.
+@MainActor
+private enum SelectableProseMeasurer {
+    private static let storage: NSTextStorage = {
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        container.heightTracksTextView = false
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        return storage
+    }()
+
+    private static var heights: [String: CGFloat] = [:]
+    private static var measuring = false
+
+    static func quantizedWidth(_ proposed: CGFloat?) -> CGFloat {
+        let raw = proposed ?? 360
+        guard raw.isFinite, raw > 0 else { return 360 }
+        return max(floor(raw), 40)
+    }
+
+    static func height(cacheKey: String, width: CGFloat, text: NSAttributedString, minimumHeight: CGFloat) -> CGFloat {
+        let bucket = Int(quantizedWidth(width))
+        let key = "\(bucket)\u{1f}\(cacheKey)"
+        if let cached = heights[key] {
+            return cached
+        }
+        if measuring {
+            return minimumHeight
+        }
+        measuring = true
+        defer { measuring = false }
+        guard let layout = storage.layoutManagers.first,
+              let container = layout.textContainers.first else {
+            return minimumHeight
+        }
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        container.containerSize = NSSize(width: CGFloat(bucket), height: CGFloat.greatestFiniteMagnitude)
+        storage.setAttributedString(text)
+        layout.ensureLayout(for: container)
+        let used = layout.usedRect(for: container)
+        let measured = ceil(used.height + abs(min(used.origin.y, 0))) + 1
+        let height = max(measured, minimumHeight)
+        if heights.count > 600 {
+            heights.removeAll(keepingCapacity: true)
+        }
+        heights[key] = height
+        return height
+    }
+}
+
 private final class SelectableProseNSTextView: NSTextView {
     var renderedKey: String?
+    var appliedWidth: CGFloat = -1
+    var measuredSize: NSSize = .zero
+
+    override var intrinsicContentSize: NSSize {
+        guard measuredSize.height > 0 else {
+            return NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+        }
+        return measuredSize
+    }
+
+    /// SwiftUI owns the frame. Invalidating intrinsic size here re-enters
+    /// `sizeThatFits` and pegs the main thread.
+    override func invalidateIntrinsicContentSize() {}
 }
 #endif
 
@@ -986,6 +1092,7 @@ private struct ProseText: View, Equatable {
                 emphasized: emphasized || fontWeight == .semibold || fontWeight == .bold,
                 isLightText: isUserBubble
             )
+            .fixedSize(horizontal: false, vertical: true)
             #else
             Text(renderedAttributed)
                 .font(font)
@@ -1064,6 +1171,7 @@ private struct CodeBlockText: View, Equatable {
                 isLightText: isUserBubble,
                 monospaced: true
             )
+            .fixedSize(horizontal: false, vertical: true)
             .padding(8)
             #else
             if isUserBubble {
