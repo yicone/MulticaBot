@@ -66,8 +66,18 @@ struct MulticaBotApp: App {
             rootView
                 .environment(platform.daemonMonitor)
                 .environment(coordinator.webhookStore)
+                .frame(
+                    minWidth: WindowFrameClampPolicy.minWidth,
+                    minHeight: WindowFrameClampPolicy.minHeight
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(MainWindowFrameClampView())
         }
-        .defaultSize(width: 1200, height: 800)
+        .defaultSize(
+            width: WindowFrameClampPolicy.defaultWidth,
+            height: WindowFrameClampPolicy.defaultHeight
+        )
+        .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("新建 Agent 会话") {

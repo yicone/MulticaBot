@@ -286,28 +286,13 @@ struct SidebarView: View {
                     chatCount: allGroups.chatCount
                 )
 
-                SidebarSearchField(text: $searchText)
-
-                #if os(macOS)
-                HStack {
-                    Spacer(minLength: 0)
-                    Button {
+                SidebarSearchField(
+                    text: $searchText,
+                    isRefreshing: isManualRefreshing,
+                    onRefresh: {
                         Task { await runManualRefresh() }
-                    } label: {
-                        if isManualRefreshing {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else {
-                            Label("刷新", systemImage: "arrow.clockwise")
-                                .font(.caption)
-                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isManualRefreshing)
-                    .help("刷新会话列表 (⌘R)")
-                    .accessibilityLabel("刷新会话列表")
-                }
-                #endif
+                )
             }
             .padding(.horizontal, 10)
             .padding(.top, 8)
@@ -609,6 +594,8 @@ struct SidebarFilterBar: View {
 
 struct SidebarSearchField: View {
     @Binding var text: String
+    var isRefreshing: Bool = false
+    var onRefresh: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 6) {
@@ -639,6 +626,25 @@ struct SidebarSearchField: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除搜索")
             }
+
+            #if os(macOS)
+            if let onRefresh {
+                Button(action: onRefresh) {
+                    if isRefreshing {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(isRefreshing)
+                .help("刷新会话列表 (⌘R)")
+                .accessibilityLabel("刷新会话列表")
+            }
+            #endif
         }
         .padding(.horizontal, 10)
         #if os(iOS)

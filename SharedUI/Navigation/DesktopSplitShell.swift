@@ -66,6 +66,7 @@ struct DesktopSplitShell: View {
                     }
                 }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: router.inspectRequestCount) {
             switch router.inspectorTarget {
             case .run:

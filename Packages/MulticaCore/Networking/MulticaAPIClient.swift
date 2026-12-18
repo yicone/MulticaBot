@@ -1823,12 +1823,14 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                 )
             }
         } catch {
-            if firstError == nil && threads.isEmpty {
+            if firstError == nil {
                 firstError = error
             }
         }
 
-        if threads.isEmpty, let firstError {
+        // Sessions and Issues must both succeed. Returning only one side would drop
+        // 「待决策」 items that live on the missing track until the next full fetch.
+        if let firstError {
             throw firstError
         }
 

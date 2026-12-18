@@ -225,14 +225,59 @@ public enum SelectableProseMeasuring {
                 base.addAttribute(.font, value: font, range: subrange)
             }
         }
-        if isLightText {
-            base.enumerateAttribute(.foregroundColor, in: range) { value, subrange, _ in
-                if value == nil {
-                    base.addAttribute(.foregroundColor, value: NSColor.white, range: subrange)
+        applyDynamicForegroundColors(to: base, range: range, isLightText: isLightText)
+        return base
+    }
+
+    /// TextKit 1 `NSTextView(frame:textContainer:)` leaves `textColor` nil, and SwiftUI
+    /// `AttributedString` conversion does not bake a foreground. Missing colors then draw
+    /// as black, which disappears on Dark Mode message cards. Catalog colors stay dynamic.
+    public static func applyDynamicForegroundColors(
+        to base: NSMutableAttributedString,
+        range: NSRange,
+        isLightText: Bool
+    ) {
+        let bodyColor: NSColor = isLightText ? .white : .labelColor
+        let linkColor: NSColor = isLightText ? .white : .linkColor
+        let codeColor: NSColor = isLightText ? .white : .labelColor
+        base.enumerateAttributes(in: range) { attributes, subrange, _ in
+            if attributes[.link] != nil {
+                base.addAttribute(.foregroundColor, value: linkColor, range: subrange)
+                if !isLightText {
+                    base.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: subrange)
                 }
+                return
+            }
+            if Self.isInlineCode(attributes[.inlinePresentationIntent]) {
+                if attributes[.foregroundColor] == nil {
+                    base.addAttribute(.foregroundColor, value: codeColor, range: subrange)
+                }
+                if attributes[.backgroundColor] == nil {
+                    let codeBackground: NSColor = isLightText
+                        ? NSColor.white.withAlphaComponent(0.18)
+                        : NSColor.quaternaryLabelColor
+                    base.addAttribute(.backgroundColor, value: codeBackground, range: subrange)
+                }
+                return
+            }
+            if attributes[.foregroundColor] == nil {
+                base.addAttribute(.foregroundColor, value: bodyColor, range: subrange)
             }
         }
-        return base
+    }
+
+    private static func isInlineCode(_ value: Any?) -> Bool {
+        let raw: UInt
+        if let intent = value as? UInt {
+            raw = intent
+        } else if let number = value as? NSNumber {
+            raw = number.uintValue
+        } else if let intent = value as? InlinePresentationIntent {
+            raw = intent.rawValue
+        } else {
+            return false
+        }
+        return raw & InlinePresentationIntent.code.rawValue != 0
     }
 
     public static func measure(

@@ -1103,6 +1103,7 @@ private struct SelectableProseBlock: NSViewRepresentable {
     var isLightText: Bool
     var monospaced: Bool = false
     @Environment(\.quoteComposerText) private var quoteComposerText
+    @Environment(\.colorScheme) private var colorScheme
 
     func makeNSView(context: Context) -> SelectableProseNSTextView {
         let container = NSTextContainer(size: NSSize(width: 1, height: CGFloat.greatestFiniteMagnitude))
@@ -1138,15 +1139,25 @@ private struct SelectableProseBlock: NSViewRepresentable {
         textView.clipsToBounds = true
         textView.prefersCharacterWrap = monospaced
         textView.quoteSelectionHandler = quoteComposerText
+        textView.isLightText = isLightText
+        textView.applyDynamicTextColors()
         return textView
     }
 
     func updateNSView(_ textView: SelectableProseNSTextView, context: Context) {
         textView.prefersCharacterWrap = monospaced
         textView.quoteSelectionHandler = quoteComposerText
-        if textView.renderedKey != cacheKey {
-            textView.renderedKey = cacheKey
+        textView.isLightText = isLightText
+        let appearance = ProseAppearanceToken(isDark: colorScheme == .dark)
+        let renderKey = ProseRenderCacheKey.make(sourceKey: cacheKey, appearance: appearance)
+        let appearanceChanged = textView.renderedAppearance != appearance
+        textView.renderedAppearance = appearance
+        if textView.renderedKey != renderKey {
+            textView.renderedKey = renderKey
             textView.textStorage?.setAttributedString(styledText)
+            textView.applyDynamicTextColors()
+        } else if appearanceChanged {
+            textView.applyDynamicTextColors()
         }
         textView.applyContainerWidth(textView.bounds.width)
     }
@@ -1181,7 +1192,11 @@ private struct SelectableProseBlock: NSViewRepresentable {
     }
 
     private var measureCacheKey: String {
-        "\(cacheKey)\u{1e}\(pointSize)\u{1e}\(emphasized)\u{1e}\(monospaced)\u{1e}\(isLightText)"
+        let appearance = ProseAppearanceToken(isDark: colorScheme == .dark)
+        return ProseRenderCacheKey.make(
+            sourceKey: "\(cacheKey)\u{1e}\(pointSize)\u{1e}\(emphasized)\u{1e}\(monospaced)\u{1e}\(isLightText)",
+            appearance: appearance
+        )
     }
 
     private var styledText: NSAttributedString {
@@ -1198,7 +1213,9 @@ private struct SelectableProseBlock: NSViewRepresentable {
 
 private final class SelectableProseNSTextView: NSTextView {
     var renderedKey: String?
+    var renderedAppearance: ProseAppearanceToken?
     var prefersCharacterWrap = false
+    var isLightText = false
     var quoteSelectionHandler: (@MainActor (String) -> Void)?
     private var isApplyingContainerWidth = false
 
@@ -1217,6 +1234,50 @@ private final class SelectableProseNSTextView: NSTextView {
     override func layout() {
         super.layout()
         applyContainerWidth(bounds.width)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyDynamicTextColors()
+        needsDisplay = true
+    }
+
+    /// Read-only prose must not swallow wheel / trackpad events; the timeline ScrollView owns scrolling.
+    override func scrollWheel(with event: NSEvent) {
+        var ancestor: NSView? = superview
+        while let current = ancestor {
+            if let scrollView = current as? NSScrollView {
+                scrollView.scrollWheel(with: event)
+                return
+            }
+            ancestor = current.superview
+        }
+        nextResponder?.scrollWheel(with: event)
+    }
+
+    func applyDynamicTextColors() {
+        let body: NSColor = isLightText ? .white : .labelColor
+        textColor = body
+        insertionPointColor = body
+        linkTextAttributes = [
+            .foregroundColor: isLightText ? NSColor.white : NSColor.linkColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue
+        ]
+        guard let storage = textStorage, storage.length > 0 else { return }
+        let restyled = NSMutableAttributedString(attributedString: storage)
+        SelectableProseMeasuring.applyDynamicForegroundColors(
+            to: restyled,
+            range: NSRange(location: 0, length: restyled.length),
+            isLightText: isLightText
+        )
+        if !storage.isEqual(to: restyled) {
+            let selected = selectedRange()
+            storage.setAttributedString(restyled)
+            let utf16Count = storage.length
+            if selected.location != NSNotFound, NSMaxRange(selected) <= utf16Count {
+                setSelectedRange(selected)
+            }
+        }
     }
 
     override func copy(_ sender: Any?) {
@@ -1313,6 +1374,7 @@ private struct ProseText: View, Equatable {
                 isLightText: isUserBubble
             )
             .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
             #else
             Text(renderedAttributed)
                 .font(font)
@@ -1424,6 +1486,7 @@ private struct CodeBlockText: View, Equatable {
                 monospaced: true
             )
             .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)
             #else
             if isUserBubble {
@@ -1447,6 +1510,13 @@ private struct CodeBlockText: View, Equatable {
         .background(
             isUserBubble ? Color.black.opacity(0.18) : Color.primary.opacity(0.06),
             in: RoundedRectangle(cornerRadius: 8)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(
+                    isUserBubble ? Color.white.opacity(0.22) : Color.primary.opacity(0.14),
+                    lineWidth: 0.75
+                )
         )
     }
 }

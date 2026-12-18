@@ -331,10 +331,8 @@ struct LocalDaemonSidebarFooter: View {
                 .font(.caption2)
                 .monospacedDigit()
                 .foregroundStyle(hasError ? Color.red : Color.secondary)
-                .lineLimit(hasError ? nil : 1)
+                .lineLimit(hasError ? 2 : 1)
                 .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
                 .help(tooltipText)
 
             Spacer(minLength: 4)

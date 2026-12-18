@@ -257,6 +257,7 @@ struct ConversationView: View {
             )
             #endif
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         #if os(iOS)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomComposerDock(

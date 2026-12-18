@@ -435,6 +435,7 @@ public final class MulticaSyncCoordinator {
 
     /// Manual / pull-to-refresh of the current workspace list. Keeps the visible rows,
     /// active selection, and in-memory messages while chats, issues, and badges update.
+    /// 「待决策」 stays frozen until both sessions and issues finish fetching.
     public func refreshCurrentWorkspaceLists() async {
         await chatStore.refreshThreadListPreservingSelection()
         refreshPinnedSessionMetadata()

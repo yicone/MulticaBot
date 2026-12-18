@@ -176,6 +176,9 @@ public final class ChatStore {
     internal var leadDispatchDataRevision: UInt64 = 0
     @ObservationIgnored
     internal var cachedLeadDispatchSnapshot: LeadDispatchSnapshot?
+    /// Snapshot frozen for the sidebar 「待决策」 count and list while publication is held.
+    @ObservationIgnored
+    internal var frozenLeadDispatchSnapshot: LeadDispatchSnapshot?
     @ObservationIgnored
     internal var cachedRunActivitySnapshots: (revision: UInt64, items: [RunActivitySnapshot])?
     @ObservationIgnored
@@ -705,15 +708,25 @@ public final class ChatStore {
     /// Incremental list sync that keeps the current rows, selection, and in-memory messages.
     /// Does not flip `isLoadingThreads` when the list is already populated, so the sidebar
     /// never blanks out during a manual refresh.
+    ///
+    /// 「待决策」 stays on the pre-refresh snapshot until `fetchThreads` returns both
+    /// Direct Chat sessions and Issues, then publishes the new count and list together.
     public func refreshThreadListPreservingSelection() async {
         let preservedSelection = selectedThreadId
         let hadThreads = !threads.isEmpty
         if !hadThreads {
             isLoadingThreads = true
         }
+        let startedHold = !isPendingDecisionPublicationHeld
+        if startedHold {
+            beginPendingDecisionPublicationHold()
+        }
         defer {
             if !hadThreads {
                 isLoadingThreads = false
+            }
+            if startedHold {
+                endPendingDecisionPublicationHold()
             }
         }
 
@@ -825,7 +838,11 @@ public final class ChatStore {
 
     public func beginPendingDecisionPublicationHold() {
         if !keepSettledPendingDecisionBaseline {
-            settledPendingDecisionCount = livePendingDecisionCount()
+            let snapshot = leadDispatchSnapshot()
+            frozenLeadDispatchSnapshot = snapshot
+            settledPendingDecisionCount = snapshot.pendingItems.count
+        } else if frozenLeadDispatchSnapshot == nil {
+            frozenLeadDispatchSnapshot = leadDispatchSnapshot()
         }
         isPendingDecisionPublicationHeld = true
     }
@@ -834,6 +851,7 @@ public final class ChatStore {
         guard isPendingDecisionPublicationHeld else { return }
         isPendingDecisionPublicationHeld = false
         keepSettledPendingDecisionBaseline = false
+        frozenLeadDispatchSnapshot = nil
         settledPendingDecisionCount = livePendingDecisionCount()
     }
 

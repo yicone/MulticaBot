@@ -69,6 +69,10 @@ public extension ChatStore {
             acknowledgedLeadItemIds.count
         )
 
+        if isPendingDecisionPublicationHeld, let frozen = frozenLeadDispatchSnapshot {
+            return frozen
+        }
+
         if let cached = cachedLeadDispatchSnapshot, cached.revision == leadDispatchDataRevision {
             return cached
         }
