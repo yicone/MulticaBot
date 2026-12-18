@@ -81,6 +81,12 @@ struct MulticaBotApp: App {
                 }
                 .keyboardShortcut("f", modifiers: .command)
             }
+            CommandGroup(after: .toolbar) {
+                Button("刷新会话列表") {
+                    NotificationCenter.default.post(name: .multicaRefreshThreadList, object: nil)
+                }
+                .keyboardShortcut("r", modifiers: .command)
+            }
         }
 
         MenuBarExtra {

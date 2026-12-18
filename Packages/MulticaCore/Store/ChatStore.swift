@@ -610,6 +610,12 @@ public final class ChatStore {
         composerDraftByThread[threadId] = text
     }
 
+    /// Appends a Markdown blockquote to the composer draft without sending.
+    public func insertMarkdownQuote(_ source: String, for threadId: String) {
+        let next = MarkdownQuoteFormatter.appendingQuote(source, toDraft: composerDraft(for: threadId))
+        setComposerDraft(next, for: threadId)
+    }
+
     /// Loads workspace projects (`GET /api/projects`) for the Project Context picker.
     public func loadProjects() async {
         if let fetched = try? await service.fetchProjects() {
@@ -652,6 +658,74 @@ public final class ChatStore {
             }
             recordErrorIfNeeded(error)
             return false
+        }
+    }
+
+    /// Optimistically renames a Direct Chat session and persists it via
+    /// `PATCH /api/chat/sessions/{id}` `{ "title": "..." }`. Rolls the previous title
+    /// back on the thread list when the request fails. Callers also update
+    /// `PinnedSessionStore` so the 「已 Pin」 row stays in sync.
+    @discardableResult
+    public func renameChatSession(
+        title: String,
+        for threadId: String,
+        pinnedStore: PinnedSessionStore? = nil,
+        workspaceId: String? = nil
+    ) async -> Bool {
+        guard let normalized = ChatSessionRenamePolicy.normalizedTitle(title) else {
+            lastErrorMessage = "标题不能为空"
+            return false
+        }
+        guard let index = threads.firstIndex(where: { $0.id == threadId }),
+              threads[index].kind == .directChat else {
+            return false
+        }
+        let previousTitle = threads[index].title
+        guard previousTitle != normalized else { return true }
+
+        threads[index].title = normalized
+        pinnedStore?.updateTitle(sessionId: threadId, title: normalized, workspaceId: workspaceId)
+
+        do {
+            try await service.updateChatSessionTitle(
+                sessionId: ChatThread.extractResourceId(from: threadId),
+                title: normalized
+            )
+            return true
+        } catch {
+            if let revertIndex = threads.firstIndex(where: { $0.id == threadId }) {
+                threads[revertIndex].title = previousTitle
+            }
+            pinnedStore?.updateTitle(sessionId: threadId, title: previousTitle, workspaceId: workspaceId)
+            recordErrorIfNeeded(error)
+            return false
+        }
+    }
+
+    /// Incremental list sync that keeps the current rows, selection, and in-memory messages.
+    /// Does not flip `isLoadingThreads` when the list is already populated, so the sidebar
+    /// never blanks out during a manual refresh.
+    public func refreshThreadListPreservingSelection() async {
+        let preservedSelection = selectedThreadId
+        let hadThreads = !threads.isEmpty
+        if !hadThreads {
+            isLoadingThreads = true
+        }
+        defer {
+            if !hadThreads {
+                isLoadingThreads = false
+            }
+        }
+
+        do {
+            let fetchedThreads = try await service.fetchThreads()
+            replaceThreadsFromServer(fetchedThreads)
+            selectedThreadId = ManualThreadListRefreshPolicy.preservedSelection(
+                currentSelection: preservedSelection,
+                refreshedThreadIds: fetchedThreads.map(\.id)
+            )
+        } catch {
+            recordErrorIfNeeded(error)
         }
     }
 

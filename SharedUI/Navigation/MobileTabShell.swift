@@ -249,6 +249,7 @@ private struct CompactChatListView: View {
     @State private var isAgentsExpanded: Bool = true
     @State private var isIssuesExpanded: Bool = true
     @State private var isSquadsExpanded: Bool = true
+    @Environment(\.manualThreadListRefresh) private var manualThreadListRefresh
 
     private func needsAttention(_ thread: ChatThread) -> Bool {
         chatStore.threadRequiresDecision(thread.id)
@@ -313,7 +314,12 @@ private struct CompactChatListView: View {
 
                 if let pinnedSessions,
                    !pinnedSessions.store.sessions.isEmpty || pinnedSessions.navigator.stalePin != nil {
-                    PinnedSessionsHeaderSection(model: pinnedSessions) { pin in
+                    PinnedSessionsHeaderSection(
+                        model: pinnedSessions,
+                        liveThreadForPin: { pin in
+                            chatStore.threads.first { $0.id == pin.sessionId }
+                        }
+                    ) { pin in
                         let liveThread = chatStore.threads.first { $0.id == pin.sessionId }
                         return PinnedSessionBadgeResolver.resolve(
                             pin: pin,
@@ -405,6 +411,11 @@ private struct CompactChatListView: View {
                     }
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    if let refresh = manualThreadListRefresh {
+                        await refresh()
+                    }
+                }
                 .id(filter)
                 .contentMargins(.top, 8, for: .scrollContent)
                 .clipped()

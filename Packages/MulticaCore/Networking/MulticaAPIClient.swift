@@ -148,6 +148,8 @@ public protocol MulticaServiceProtocol: Sendable {
     func fetchProjects() async throws -> [MulticaProject]
     /// Binds or clears the `project_id` on a Direct Chat session (`PATCH /api/chat/sessions/{id}`).
     func updateChatSessionProject(sessionId: String, projectId: String?) async throws
+    /// Renames a Direct Chat session (`PATCH /api/chat/sessions/{id}` with `{ "title": "..." }`).
+    func updateChatSessionTitle(sessionId: String, title: String) async throws
     /// Uploads a local image or file attachment (`POST /api/upload`), returning its remote URL if supported.
     func uploadAttachment(_ fileURL: URL) async throws -> String?
 }
@@ -164,6 +166,11 @@ public extension MulticaServiceProtocol {
 
     func updateChatSessionProject(sessionId: String, projectId: String?) async throws {
         _ = (sessionId, projectId)
+    }
+
+    func updateChatSessionTitle(sessionId: String, title: String) async throws {
+        _ = (sessionId, title)
+        throw MulticaAPIError.notImplemented
     }
 
     func uploadAttachment(_ fileURL: URL) async throws -> String? {
@@ -3181,6 +3188,35 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         let resourceId = ChatThread.extractResourceId(from: sessionId)
         let encodedId = encodePathSegment(resourceId)
         let payloadObject: [String: Any] = ["project_id": projectId as Any? ?? NSNull()]
+        let bodyData = try JSONSerialization.data(withJSONObject: payloadObject, options: [])
+        let profile = try await resolveActiveProfile()
+        let request = try makeJSONRequest(
+            profile: profile,
+            method: "PATCH",
+            relativePath: "chat/sessions/\(encodedId)",
+            extraQueryItems: [],
+            bodyData: bodyData,
+            includeWorkspaceHeaders: true
+        )
+        _ = try await execute(request)
+    }
+
+    /// Renames a Direct Chat session (`PATCH /api/chat/sessions/{id}`).
+    ///
+    /// Official Multica handler `UpdateChatSession` accepts exactly one of `title` or
+    /// `project_id`. Title is trimmed; empty titles and titles longer than 200 runes
+    /// are rejected by the server.
+    public func updateChatSessionTitle(sessionId: String, title: String) async throws {
+        let resourceId = ChatThread.extractResourceId(from: sessionId)
+        let encodedId = encodePathSegment(resourceId)
+        guard let normalized = ChatSessionRenamePolicy.normalizedTitle(title) else {
+            throw MulticaAPIError.httpError(
+                statusCode: 400,
+                code: "invalid_title",
+                message: "标题不能为空"
+            )
+        }
+        let payloadObject: [String: Any] = ["title": normalized]
         let bodyData = try JSONSerialization.data(withJSONObject: payloadObject, options: [])
         let profile = try await resolveActiveProfile()
         let request = try makeJSONRequest(

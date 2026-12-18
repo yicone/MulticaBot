@@ -7,6 +7,28 @@ import AppKit
 import UIKit
 #endif
 
+struct QuoteComposerTextKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (String) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var quoteComposerText: (@MainActor (String) -> Void)? {
+        get { self[QuoteComposerTextKey.self] }
+        set { self[QuoteComposerTextKey.self] = newValue }
+    }
+}
+
+enum SystemPasteboardCopy {
+    static func copy(_ string: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = string
+        #endif
+    }
+}
+
 /// User prompt and agent reply bubbles (SPEC.md §2.2).
 public struct ChatBubbleView: View, Equatable {
     public enum Role: Sendable, Equatable {
@@ -25,6 +47,11 @@ public struct ChatBubbleView: View, Equatable {
     public let searchQuery: String
     public let activeSearchOccurrenceIndex: Int?
     public let attachments: [URL]
+
+    @Environment(\.quoteComposerText) private var quoteComposerText
+    #if os(iOS)
+    @State private var isSelectingText = false
+    #endif
 
     public init(
         role: Role,
@@ -67,7 +94,50 @@ public struct ChatBubbleView: View, Equatable {
             && lhs.attachments == rhs.attachments
     }
 
+    private var readableText: String {
+        switch role {
+        case .user(let text, _):
+            return MarkdownQuoteFormatter.strippingSoftBreaks(text)
+        case .agent(_, let markdown, _):
+            return MarkdownQuoteFormatter.strippingSoftBreaks(markdown)
+        }
+    }
+
     public var body: some View {
+        bubbleContent
+            .contextMenu {
+                Button {
+                    quoteComposerText?(readableText)
+                } label: {
+                    Label("引用消息", systemImage: "text.quote")
+                }
+                Button {
+                    SystemPasteboardCopy.copy(readableText)
+                } label: {
+                    Label("复制", systemImage: "doc.on.doc")
+                }
+                #if os(iOS)
+                Button {
+                    isSelectingText = true
+                } label: {
+                    Label("选择文本", systemImage: "selection.pin.in.out")
+                }
+                #endif
+            }
+            #if os(iOS)
+            .sheet(isPresented: $isSelectingText) {
+                MessageTextSelectionSheet(
+                    text: readableText,
+                    onQuoteSelection: { selected in
+                        quoteComposerText?(selected)
+                    }
+                )
+            }
+            #endif
+    }
+
+    @ViewBuilder
+    private var bubbleContent: some View {
         switch role {
         case .user(let text, let attachmentCount):
             UserPromptBubble(
@@ -1032,6 +1102,7 @@ private struct SelectableProseBlock: NSViewRepresentable {
     var emphasized: Bool
     var isLightText: Bool
     var monospaced: Bool = false
+    @Environment(\.quoteComposerText) private var quoteComposerText
 
     func makeNSView(context: Context) -> SelectableProseNSTextView {
         let container = NSTextContainer(size: NSSize(width: 1, height: CGFloat.greatestFiniteMagnitude))
@@ -1066,11 +1137,13 @@ private struct SelectableProseBlock: NSViewRepresentable {
         textView.focusRingType = .none
         textView.clipsToBounds = true
         textView.prefersCharacterWrap = monospaced
+        textView.quoteSelectionHandler = quoteComposerText
         return textView
     }
 
     func updateNSView(_ textView: SelectableProseNSTextView, context: Context) {
         textView.prefersCharacterWrap = monospaced
+        textView.quoteSelectionHandler = quoteComposerText
         if textView.renderedKey != cacheKey {
             textView.renderedKey = cacheKey
             textView.textStorage?.setAttributedString(styledText)
@@ -1126,6 +1199,7 @@ private struct SelectableProseBlock: NSViewRepresentable {
 private final class SelectableProseNSTextView: NSTextView {
     var renderedKey: String?
     var prefersCharacterWrap = false
+    var quoteSelectionHandler: (@MainActor (String) -> Void)?
     private var isApplyingContainerWidth = false
 
     override var intrinsicContentSize: NSSize {
@@ -1155,6 +1229,31 @@ private final class SelectableProseNSTextView: NSTextView {
         let raw = (string as NSString).substring(with: range)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(ProseSoftBreak.stripping(raw), forType: .string)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        let range = selectedRange()
+        guard range.length > 0, quoteSelectionHandler != nil else { return menu }
+        let item = NSMenuItem(
+            title: "引用选中",
+            action: #selector(quoteCurrentSelection(_:)),
+            keyEquivalent: ""
+        )
+        item.target = self
+        menu.insertItem(item, at: 0)
+        menu.insertItem(.separator(), at: 1)
+        return menu
+    }
+
+    @objc private func quoteCurrentSelection(_ sender: Any?) {
+        let range = selectedRange()
+        let utf16Count = (string as NSString).length
+        guard range.location != NSNotFound, range.length > 0, NSMaxRange(range) <= utf16Count else { return }
+        let raw = (string as NSString).substring(with: range)
+        let stripped = ProseSoftBreak.stripping(raw)
+        guard !stripped.isEmpty else { return }
+        quoteSelectionHandler?(stripped)
     }
 
     func applyContainerWidth(_ raw: CGFloat) {
@@ -1262,6 +1361,22 @@ private struct CodeBlockText: View, Equatable {
     let occurrenceOffset: Int
     var isUserBubble: Bool = false
 
+    @State private var didCopy = false
+
+    nonisolated static func == (lhs: CodeBlockText, rhs: CodeBlockText) -> Bool {
+        lhs.language == rhs.language
+            && lhs.code == rhs.code
+            && lhs.searchQuery == rhs.searchQuery
+            && lhs.activeSearchOccurrenceIndex == rhs.activeSearchOccurrenceIndex
+            && lhs.occurrenceOffset == rhs.occurrenceOffset
+            && lhs.isUserBubble == rhs.isUserBubble
+    }
+
+    private var languageLabel: String {
+        let trimmed = language?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "code" : trimmed
+    }
+
     private var renderedCode: AttributedString {
         let base = AttributedString(code)
         guard !searchQuery.isEmpty else { return base }
@@ -1276,13 +1391,29 @@ private struct CodeBlockText: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let language, !language.isEmpty {
-                Text(language)
+            HStack(spacing: 8) {
+                Text(languageLabel)
                     .font(.caption2.monospaced())
                     .foregroundStyle(isUserBubble ? Color.white.opacity(0.75) : Color.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.top, 5)
+                Spacer(minLength: 8)
+                Button {
+                    SystemPasteboardCopy.copy(code)
+                    didCopy = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(1500))
+                        didCopy = false
+                    }
+                } label: {
+                    Label(didCopy ? "已复制 ✓" : "复制", systemImage: didCopy ? "checkmark" : "doc.on.doc")
+                        .font(.caption2)
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(isUserBubble ? Color.white.opacity(0.85) : Color.secondary)
             }
+            .padding(.horizontal, 8)
+            .padding(.top, 5)
+            .padding(.bottom, 2)
             #if os(macOS)
             SelectableProseBlock(
                 attributed: renderedCode,
@@ -1352,3 +1483,129 @@ private struct CodeBlockText: View, Equatable {
     }
     .frame(minWidth: 360, minHeight: 360)
 }
+
+#if os(iOS)
+/// Dedicated partial-selection sheet. The main timeline stays on lightweight `Text`
+/// selection; this sheet hosts a selectable `UITextView` with Share and quote actions.
+private struct MessageTextSelectionSheet: View {
+    let text: String
+    let onQuoteSelection: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedText = ""
+    @State private var sharePayload: SharePayload?
+    @State private var showEmptySelectionAlert = false
+
+    var body: some View {
+        NavigationStack {
+            SelectableMessageTextView(text: text, selectedText: $selectedText)
+                .padding(.horizontal, 12)
+                .navigationTitle("选择文本")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { dismiss() }
+                    }
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button("引用选中") {
+                            quoteSelection()
+                        }
+                        Button("分享") {
+                            shareCurrentText()
+                        }
+                    }
+                }
+                .alert("未选中文本", isPresented: $showEmptySelectionAlert) {
+                    Button("好", role: .cancel) {}
+                } message: {
+                    Text("请先选择要引用的文本。")
+                }
+                .sheet(item: $sharePayload) { payload in
+                    ActivityShareSheet(items: [payload.text])
+                }
+        }
+    }
+
+    private func quoteSelection() {
+        let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showEmptySelectionAlert = true
+            return
+        }
+        onQuoteSelection(MarkdownQuoteFormatter.strippingSoftBreaks(selectedText))
+        dismiss()
+    }
+
+    private func shareCurrentText() {
+        let chosen = selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? text
+            : MarkdownQuoteFormatter.strippingSoftBreaks(selectedText)
+        sharePayload = SharePayload(text: chosen)
+    }
+}
+
+private struct SharePayload: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
+private struct SelectableMessageTextView: UIViewRepresentable {
+    let text: String
+    @Binding var selectedText: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(selectedText: $selectedText)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.backgroundColor = .clear
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.delegate = context.coordinator
+        view.text = text
+        return view
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        if uiView.text != text {
+            uiView.text = text
+        }
+        context.coordinator.selectedText = $selectedText
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var selectedText: Binding<String>
+
+        init(selectedText: Binding<String>) {
+            self.selectedText = selectedText
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            let range = textView.selectedRange
+            guard range.length > 0, let text = textView.text else {
+                selectedText.wrappedValue = ""
+                return
+            }
+            let ns = text as NSString
+            guard NSMaxRange(range) <= ns.length else {
+                selectedText.wrappedValue = ""
+                return
+            }
+            selectedText.wrappedValue = ns.substring(with: range)
+        }
+    }
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#endif

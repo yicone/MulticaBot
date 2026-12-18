@@ -202,6 +202,8 @@ struct SidebarView: View {
     @State private var isAgentsExpanded: Bool = true
     @State private var isIssuesExpanded: Bool = true
     @State private var isSquadsExpanded: Bool = true
+    @State private var isManualRefreshing = false
+    @Environment(\.manualThreadListRefresh) private var manualThreadListRefresh
 
     private var selection: Binding<String?> {
         Binding(
@@ -261,7 +263,12 @@ struct SidebarView: View {
                 }
 
                 if let pinnedSessions, showsPinnedSection(pinnedSessions) {
-                    PinnedSessionsHeaderSection(model: pinnedSessions) { pin in
+                    PinnedSessionsHeaderSection(
+                        model: pinnedSessions,
+                        liveThreadForPin: { pin in
+                            chatStore.threads.first { $0.id == pin.sessionId }
+                        }
+                    ) { pin in
                         let liveThread = chatStore.threads.first { $0.id == pin.sessionId }
                         return PinnedSessionBadgeResolver.resolve(
                             pin: pin,
@@ -280,6 +287,27 @@ struct SidebarView: View {
                 )
 
                 SidebarSearchField(text: $searchText)
+
+                #if os(macOS)
+                HStack {
+                    Spacer(minLength: 0)
+                    Button {
+                        Task { await runManualRefresh() }
+                    } label: {
+                        if isManualRefreshing {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Label("刷新", systemImage: "arrow.clockwise")
+                                .font(.caption)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isManualRefreshing)
+                    .help("刷新会话列表 (⌘R)")
+                    .accessibilityLabel("刷新会话列表")
+                }
+                #endif
             }
             .padding(.horizontal, 10)
             .padding(.top, 8)
@@ -303,6 +331,11 @@ struct SidebarView: View {
                         attentionAgentCount: attentionAgentCount,
                         attentionIssueCount: attentionIssueCount
                     )
+                    #if os(iOS)
+                    .refreshable {
+                        await runManualRefresh()
+                    }
+                    #endif
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -432,6 +465,13 @@ struct SidebarView: View {
 
     private func showsPinnedSection(_ model: PinnedSessionSidebarModel) -> Bool {
         !model.store.sessions.isEmpty || model.navigator.stalePin != nil
+    }
+
+    private func runManualRefresh() async {
+        guard let manualThreadListRefresh else { return }
+        isManualRefreshing = true
+        defer { isManualRefreshing = false }
+        await manualThreadListRefresh()
     }
 }
 
@@ -780,6 +820,12 @@ struct ThreadRowView: View {
     var localPin: ThreadLocalPinControl? = nil
 
     @Environment(\.multicaOpenAction) private var openInMultica
+    @Environment(\.multicaActiveProfile) private var activeProfile
+    @Environment(\.presentCopiedLinkToast) private var presentCopiedLinkToast
+    @Environment(\.renameChatSessionAction) private var renameChatSessionAction
+    @State private var isRenaming = false
+    @State private var renameDraft = ""
+    @State private var renameErrorMessage: String?
     private let sessionIsRunning: Bool
     #if os(macOS)
     @State private var isHoveringRow = false
@@ -934,6 +980,57 @@ struct ThreadRowView: View {
             } label: {
                 Label("在浏览器中打开网页版", systemImage: "safari")
             }
+            Button {
+                copyThreadLink()
+            } label: {
+                Label("复制链接", systemImage: "link")
+            }
+            if thread.kind == .directChat {
+                Button {
+                    renameDraft = thread.title
+                    isRenaming = true
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
+            }
+        }
+        .alert("重命名会话", isPresented: $isRenaming) {
+            TextField("会话标题", text: $renameDraft)
+            Button("取消", role: .cancel) {}
+            Button("确认") { submitRename() }
+        }
+        .alert("重命名失败", isPresented: Binding(
+            get: { renameErrorMessage != nil },
+            set: { if !$0 { renameErrorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { renameErrorMessage = nil }
+        } message: {
+            Text(renameErrorMessage ?? "")
+        }
+    }
+
+    private func copyThreadLink() {
+        guard let url = MulticaWebLinkCopy.webURLString(for: thread, profile: activeProfile) else { return }
+        SystemPasteboardCopy.copy(url)
+        presentCopiedLinkToast?()
+    }
+
+    private func submitRename() {
+        guard ChatSessionRenamePolicy.normalizedTitle(renameDraft) != nil else {
+            renameErrorMessage = "标题不能为空"
+            return
+        }
+        let draft = renameDraft
+        Task {
+            let ok: Bool
+            if let renameChatSessionAction {
+                ok = await renameChatSessionAction(thread.id, draft)
+            } else {
+                ok = false
+            }
+            if !ok {
+                renameErrorMessage = "重命名失败"
+            }
         }
     }
 
@@ -974,6 +1071,7 @@ struct ThreadLocalPinButton: View {
 /// so the sidebar header keeps its original spacing.
 struct PinnedSessionsHeaderSection: View {
     let model: PinnedSessionSidebarModel
+    var liveThreadForPin: (PinnedSession) -> ChatThread? = { _ in nil }
     var badgeForPin: (PinnedSession) -> PinnedSessionBadgeSnapshot = { $0.badge ?? .empty }
 
     @State private var isExpanded = true
@@ -1021,6 +1119,7 @@ struct PinnedSessionsHeaderSection: View {
                         ForEach(Array(sessions.enumerated()), id: \.element.id) { index, pin in
                             PinnedSessionRow(
                                 pin: pin,
+                                liveThread: liveThreadForPin(pin),
                                 badge: badgeForPin(pin),
                                 isActiveWorkspace: pin.workspaceId == model.activeWorkspaceId,
                                 isSelected: pin.workspaceId == model.activeWorkspaceId
@@ -1058,6 +1157,7 @@ struct PinnedSessionsHeaderSection: View {
 
 struct PinnedSessionRow: View {
     let pin: PinnedSession
+    var liveThread: ChatThread? = nil
     var badge: PinnedSessionBadgeSnapshot = .empty
     let isActiveWorkspace: Bool
     var isSelected: Bool = false
@@ -1068,6 +1168,13 @@ struct PinnedSessionRow: View {
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
     let onDrop: (String) -> Bool
+
+    @Environment(\.multicaActiveProfile) private var activeProfile
+    @Environment(\.presentCopiedLinkToast) private var presentCopiedLinkToast
+    @Environment(\.renameChatSessionAction) private var renameChatSessionAction
+    @State private var isRenaming = false
+    @State private var renameDraft = ""
+    @State private var renameErrorMessage: String?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1155,6 +1262,20 @@ struct PinnedSessionRow: View {
                 Label("取消 Pin", systemImage: "pin.slash")
             }
             Divider()
+            Button {
+                copyPinnedLink()
+            } label: {
+                Label("复制链接", systemImage: "link")
+            }
+            if pin.sessionId.hasPrefix(ChatThread.directChatIDPrefix) {
+                Button {
+                    renameDraft = pin.title
+                    isRenaming = true
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
+            }
+            Divider()
             Button(action: onMoveUp) {
                 Label("上移", systemImage: "arrow.up")
             }
@@ -1164,9 +1285,60 @@ struct PinnedSessionRow: View {
             }
             .disabled(!canMoveDown)
         }
+        .alert("重命名会话", isPresented: $isRenaming) {
+            TextField("会话标题", text: $renameDraft)
+            Button("取消", role: .cancel) {}
+            Button("确认") { submitPinnedRename() }
+        }
+        .alert("重命名失败", isPresented: Binding(
+            get: { renameErrorMessage != nil },
+            set: { if !$0 { renameErrorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { renameErrorMessage = nil }
+        } message: {
+            Text(renameErrorMessage ?? "")
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityText)
         .accessibilityAddTraits(.isButton)
+    }
+
+    private func copyPinnedLink() {
+        let thread: ChatThread
+        if let liveThread {
+            thread = liveThread
+        } else {
+            let kind: ChatThreadKind = pin.sessionId.hasPrefix(ChatThread.issueIDPrefix) ? .issue : .directChat
+            thread = ChatThread(
+                id: pin.sessionId,
+                title: pin.title,
+                isGroup: false,
+                kind: kind,
+                participants: []
+            )
+        }
+        guard let url = MulticaWebLinkCopy.webURLString(for: thread, profile: activeProfile) else { return }
+        SystemPasteboardCopy.copy(url)
+        presentCopiedLinkToast?()
+    }
+
+    private func submitPinnedRename() {
+        guard ChatSessionRenamePolicy.normalizedTitle(renameDraft) != nil else {
+            renameErrorMessage = "标题不能为空"
+            return
+        }
+        let draft = renameDraft
+        Task {
+            let ok: Bool
+            if let renameChatSessionAction {
+                ok = await renameChatSessionAction(pin.sessionId, draft)
+            } else {
+                ok = false
+            }
+            if !ok {
+                renameErrorMessage = "重命名失败"
+            }
+        }
     }
 
     private var accessibilityText: String {

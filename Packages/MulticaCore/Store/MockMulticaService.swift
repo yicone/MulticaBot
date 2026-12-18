@@ -481,6 +481,13 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         await simulationState.setProjectId(projectId, forSessionId: sessionId)
     }
 
+    public func updateChatSessionTitle(sessionId: String, title: String) async throws {
+        guard let normalized = ChatSessionRenamePolicy.normalizedTitle(title) else {
+            throw MulticaAPIError.httpError(statusCode: 400, code: "invalid_title", message: "标题不能为空")
+        }
+        await simulationState.setTitle(normalized, forSessionId: sessionId)
+    }
+
     public func fetchThreads() async throws -> [ChatThread] {
         let workspaceId = activeWorkspaceId
         let base = workspaceId == Self.sampleSelfHostedProfile.workspaceId
@@ -488,17 +495,20 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
             : Self.sampleThreads
         let created = await simulationState.createdThreads(forWorkspaceId: workspaceId)
         let projectOverrides = await simulationState.allProjectOverrides()
+        let titleOverrides = await simulationState.allTitleOverrides()
         var seen = Set<String>()
         return (created + base)
             .filter { seen.insert($0.id).inserted }
             .map { thread in
                 let key = ChatThread.extractResourceId(from: thread.id)
+                var copy = thread
                 if let override = projectOverrides[key] {
-                    var copy = thread
                     copy.projectId = override
-                    return copy
                 }
-                return thread
+                if let title = titleOverrides[key] {
+                    copy.title = title
+                }
+                return copy
             }
             .sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
@@ -953,6 +963,7 @@ private actor MockSimulationState {
     private var latestActiveRunIdByThread: [String: String] = [:]
     private var createdThreadsByWorkspace: [String: [ChatThread]] = [:]
     private var projectIdBySessionId: [String: String?] = [:]
+    private var titleBySessionId: [String: String] = [:]
 
     init() {
         self.sessionTag = String(UUID().uuidString.prefix(6)).lowercased()
@@ -989,6 +1000,15 @@ private actor MockSimulationState {
 
     func allProjectOverrides() -> [String: String?] {
         projectIdBySessionId
+    }
+
+    func setTitle(_ title: String, forSessionId sessionId: String) {
+        let key = ChatThread.extractResourceId(from: sessionId)
+        titleBySessionId[key] = title
+    }
+
+    func allTitleOverrides() -> [String: String] {
+        titleBySessionId
     }
 
     func createdThread(withId threadId: String) -> ChatThread? {

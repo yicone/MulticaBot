@@ -28,7 +28,13 @@ struct ConversationView: View {
     let router: MainShellRouter
 
     @Environment(WebhookStore.self) private var webhookStore: WebhookStore?
+    @Environment(\.multicaActiveProfile) private var activeProfile
+    @Environment(\.renameChatSessionAction) private var renameChatSessionAction
+    @Environment(\.presentCopiedLinkToast) private var presentCopiedLinkToast
     @State private var isShowingWebhookSheet = false
+    @State private var isRenamingSession = false
+    @State private var renameDraft = ""
+    @State private var renameErrorMessage: String?
     @State private var isSearchBarPresented = false
     @State private var searchQuery = ""
     @State private var searchState = ConversationSearchState()
@@ -95,14 +101,8 @@ struct ConversationView: View {
         let outlineSyncToken = computeOutlineSyncToken(messages: visibleMessages)
 
         VStack(spacing: 0) {
-            ConversationStatusHeader(
-                thread: thread,
-                agentStore: agentStore,
-                webhookStore: webhookStore,
-                isRunning: isRunning,
-                hasPendingReview: chatStore.hasPendingReview(in: thread.id),
-                isSyncingMessages: isLoadingMessages && !rawMessages.isEmpty,
-                isShowingWebhookSheet: $isShowingWebhookSheet
+            conversationStatusHeader(
+                isSyncingMessages: isLoadingMessages && !rawMessages.isEmpty
             )
 
             Divider()
@@ -267,6 +267,15 @@ struct ConversationView: View {
         }
         #endif
         .navigationTitle(thread.title)
+        .modifier(ConversationSessionUXModifier(
+            threadId: thread.id,
+            chatStore: chatStore,
+            router: router,
+            isRenamingSession: $isRenamingSession,
+            renameDraft: $renameDraft,
+            renameErrorMessage: $renameErrorMessage,
+            onSubmitRename: { self.submitRename() }
+        ))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $isShowingWebhookSheet) {
@@ -408,6 +417,70 @@ struct ConversationView: View {
                     .help("Mock：模拟一次完整的 Agent 运行")
                     #endif
                 }
+
+                #if os(iOS)
+                Menu {
+                    Button {
+                        copyThreadLink()
+                    } label: {
+                        Label("复制链接", systemImage: "link")
+                    }
+                    if thread.kind == .directChat {
+                        Button {
+                            beginRename()
+                        } label: {
+                            Label("重命名", systemImage: "pencil")
+                        }
+                    }
+                } label: {
+                    Label("更多", systemImage: "ellipsis.circle")
+                }
+                #endif
+            }
+        }
+    }
+
+    private func conversationStatusHeader(isSyncingMessages: Bool) -> some View {
+        let renameHandler: (() -> Void)? = thread.kind == .directChat ? { self.beginRename() } : nil
+        return ConversationStatusHeader(
+            thread: thread,
+            agentStore: agentStore,
+            webhookStore: webhookStore,
+            isRunning: isRunning,
+            hasPendingReview: chatStore.hasPendingReview(in: thread.id),
+            isSyncingMessages: isSyncingMessages,
+            isShowingWebhookSheet: $isShowingWebhookSheet,
+            onCopyLink: { self.copyThreadLink() },
+            onRename: renameHandler
+        )
+    }
+
+    private func copyThreadLink() {
+        guard let url = MulticaWebLinkCopy.webURLString(for: thread, profile: activeProfile) else { return }
+        SystemPasteboardCopy.copy(url)
+        presentCopiedLinkToast?()
+    }
+
+    private func beginRename() {
+        renameDraft = thread.title
+        isRenamingSession = true
+    }
+
+    private func submitRename() {
+        guard ChatSessionRenamePolicy.normalizedTitle(renameDraft) != nil else {
+            renameErrorMessage = "标题不能为空"
+            return
+        }
+        let draft = renameDraft
+        Task {
+            let ok: Bool
+            if let renameChatSessionAction {
+                ok = await renameChatSessionAction(thread.id, draft)
+            } else {
+                ok = await chatStore.renameChatSession(title: draft, for: thread.id)
+            }
+            if !ok {
+                renameErrorMessage = chatStore.lastErrorMessage ?? "重命名失败"
             }
         }
     }
@@ -599,6 +672,44 @@ struct ConversationView: View {
     }
 }
 
+private struct ConversationSessionUXModifier: ViewModifier {
+    let threadId: String
+    let chatStore: ChatStore
+    let router: MainShellRouter
+    @Binding var isRenamingSession: Bool
+    @Binding var renameDraft: String
+    @Binding var renameErrorMessage: String?
+    let onSubmitRename: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.quoteComposerText) { source in
+                chatStore.insertMarkdownQuote(source, for: threadId)
+                router.requestComposerFocus(for: threadId)
+            }
+            .alert("重命名会话", isPresented: $isRenamingSession) {
+                TextField("会话标题", text: $renameDraft)
+                Button("取消", role: .cancel) {}
+                Button("确认") {
+                    onSubmitRename()
+                }
+            } message: {
+                Text("输入新的会话标题")
+            }
+            .alert(
+                "重命名失败",
+                isPresented: Binding(
+                    get: { renameErrorMessage != nil },
+                    set: { if !$0 { renameErrorMessage = nil } }
+                )
+            ) {
+                Button("好", role: .cancel) { renameErrorMessage = nil }
+            } message: {
+                Text(renameErrorMessage ?? "")
+            }
+    }
+}
+
 // MARK: - Header
 
 private struct ConversationStatusHeader: View {
@@ -609,6 +720,8 @@ private struct ConversationStatusHeader: View {
     let hasPendingReview: Bool
     let isSyncingMessages: Bool
     @Binding var isShowingWebhookSheet: Bool
+    var onCopyLink: (() -> Void)? = nil
+    var onRename: (() -> Void)? = nil
 
     @Environment(\.multicaOpenAction) private var openInMultica
 
@@ -683,6 +796,12 @@ private struct ConversationStatusHeader: View {
             Text(detail)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .contextMenu {
+                    if let onRename {
+                        Button("重命名", action: onRename)
+                    }
+                    Button("复制链接") { onCopyLink?() }
+                }
 
             Spacer(minLength: 8)
 
@@ -730,6 +849,22 @@ private struct ConversationStatusHeader: View {
                 } label: {
                     Label("在浏览器中打开网页版", systemImage: "safari")
                 }
+
+                Divider()
+
+                Button {
+                    onCopyLink?()
+                } label: {
+                    Label("复制链接", systemImage: "link")
+                }
+
+                if let onRename {
+                    Button {
+                        onRename()
+                    } label: {
+                        Label("重命名", systemImage: "pencil")
+                    }
+                }
             } label: {
                 Label("Multica", systemImage: "arrow.up.forward.app")
                     .font(.caption)
@@ -753,6 +888,12 @@ private struct ConversationStatusHeader: View {
         .font(.caption)
         .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
         .padding(.vertical, 6)
+        .contextMenu {
+            if let onRename {
+                Button("重命名", action: onRename)
+            }
+            Button("复制链接") { onCopyLink?() }
+        }
         #if os(iOS)
         .contentShape(Rectangle())
         .onTapGesture {
@@ -1005,6 +1146,8 @@ private struct MessageListView: View {
     /// Only read from the callbacks below, so writing it never invalidates the body.
     @State private var follow = BottomFollowState()
     @State private var scrollThrottle = StreamScrollThrottleState()
+    /// Isolated from this view's body so threshold flips never rebuild the timeline.
+    @State private var jumpButton = ScrollToBottomButtonState()
     #if os(iOS)
     @State private var window = MessageWindow(minimumCount: 30, stepSize: 40)
     #else
@@ -1176,6 +1319,19 @@ private struct MessageListView: View {
                             )
                         } action: { isAtBottom in
                             follow.bottomVisibilityChanged(isAtBottom)
+                            if isAtBottom {
+                                jumpButton.noteReturnedToBottom()
+                            }
+                        }
+                        .onGeometryChange(for: Double.self) { sentinel in
+                            let space = NamedCoordinateSpace.scrollView(axis: .vertical)
+                            guard let viewport = sentinel.bounds(of: space) else { return 0 }
+                            return ScrollToBottomButtonPolicy.distanceFromBottom(
+                                contentEndOffset: sentinel.frame(in: space).minY,
+                                viewportHeight: viewport.height
+                            )
+                        } action: { distance in
+                            jumpButton.noteDistanceFromBottom(distance)
                         }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1217,6 +1373,9 @@ private struct MessageListView: View {
             .onChange(of: scrollToken) {
                 if follow.shouldFollowContentChange(lastMessageIsOwnPrompt: lastMessageIsOwnPrompt) {
                     scrollToBottom(with: proxy, immediate: lastMessageIsOwnPrompt)
+                    jumpButton.noteReturnedToBottom()
+                } else {
+                    jumpButton.noteIncomingContent(isAwayFromBottom: true)
                 }
             }
             .onChange(of: scrollRequest) { _, request in
@@ -1231,6 +1390,22 @@ private struct MessageListView: View {
                 if follow.viewportHeightChanged(to: newHeight) {
                     scrollToBottom(with: proxy)
                 }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                ScrollToBottomFloatingButton(state: jumpButton) {
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+                    }
+                    follow.bottomVisibilityChanged(true)
+                    jumpButton.noteReturnedToBottom()
+                }
+                #if os(macOS)
+                .padding(.trailing, outline.isEmpty ? 20 : 54)
+                .padding(.bottom, 12)
+                #else
+                .padding(.trailing, 16)
+                .padding(.bottom, 12)
+                #endif
             }
         }
     }
@@ -1285,6 +1460,35 @@ private struct MessageListView: View {
         guard let firstVisibleId else { return }
         Task { @MainActor in
             proxy.scrollTo(firstVisibleId, anchor: .top)
+        }
+    }
+}
+
+private struct ScrollToBottomFloatingButton: View {
+    @Bindable var state: ScrollToBottomButtonState
+    let action: () -> Void
+
+    var body: some View {
+        if state.isVisible {
+            Button(action: action) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "arrow.down")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 36, height: 36)
+                        .background(.regularMaterial, in: Circle())
+                        .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                    if state.hasNewMessages {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 8, height: 8)
+                            .offset(x: 1, y: -1)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("回到底部")
+            .transition(.opacity.combined(with: .scale(scale: 0.92)))
         }
     }
 }

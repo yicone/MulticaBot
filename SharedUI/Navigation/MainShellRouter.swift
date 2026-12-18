@@ -4,6 +4,45 @@ import MulticaCore
 extension Notification.Name {
     static let multicaNewAgentSession = Notification.Name("MulticaBot.newAgentSession")
     static let multicaFindInConversation = Notification.Name("MulticaBot.findInConversation")
+    static let multicaRefreshThreadList = Notification.Name("MulticaBot.refreshThreadList")
+}
+
+struct MulticaActiveProfileKey: EnvironmentKey {
+    static let defaultValue: ServerProfile? = nil
+}
+
+struct RenameChatSessionActionKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (String, String) async -> Bool)? = nil
+}
+
+struct PresentCopiedLinkToastKey: EnvironmentKey {
+    static let defaultValue: (@MainActor () -> Void)? = nil
+}
+
+struct ManualThreadListRefreshKey: EnvironmentKey {
+    static let defaultValue: (@MainActor () async -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var multicaActiveProfile: ServerProfile? {
+        get { self[MulticaActiveProfileKey.self] }
+        set { self[MulticaActiveProfileKey.self] = newValue }
+    }
+
+    var renameChatSessionAction: (@MainActor (String, String) async -> Bool)? {
+        get { self[RenameChatSessionActionKey.self] }
+        set { self[RenameChatSessionActionKey.self] = newValue }
+    }
+
+    var presentCopiedLinkToast: (@MainActor () -> Void)? {
+        get { self[PresentCopiedLinkToastKey.self] }
+        set { self[PresentCopiedLinkToastKey.self] = newValue }
+    }
+
+    var manualThreadListRefresh: (@MainActor () async -> Void)? {
+        get { self[ManualThreadListRefreshKey.self] }
+        set { self[ManualThreadListRefreshKey.self] = newValue }
+    }
 }
 
 enum MainTab: Hashable {

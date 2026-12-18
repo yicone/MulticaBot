@@ -23,6 +23,8 @@ public struct MainRootView: View {
 
     @State private var router = MainShellRouter()
     @State private var appLauncher = MulticaAppLauncher()
+    @State private var copiedLinkToastVisible = false
+    @State private var copiedLinkToastTask: Task<Void, Never>?
     @State private var fallbackWebhookStore = WebhookStore(persistence: InMemoryWebhookConfigStore(), allowsLocalServer: false)
     @State private var handledPinResolutionID: UUID?
 
@@ -68,6 +70,13 @@ public struct MainRootView: View {
             #endif
             .observeDesktopActivation(coordinator)
             .environment(\.multicaOpenAction, openInMulticaAction)
+            .modifier(MainRootConversationUXModifier(
+                profile: workspace.activeProfile,
+                toastVisible: copiedLinkToastVisible,
+                onRename: renameSessionFromRoot,
+                onPresentCopiedToast: showCopiedLinkToast,
+                onRefreshLists: refreshListsFromRoot
+            ))
             .multicaAppLaunchAlerts(launcher: appLauncher)
             .sheet(isPresented: $router.isShowingNewSessionSheet) {
                 NewAgentSessionSheet(
@@ -158,6 +167,35 @@ public struct MainRootView: View {
         MarkdownImageCache.shared.clearAll()
     }
     #endif
+
+    private func renameSessionFromRoot(threadId: String, title: String) async -> Bool {
+        if let coordinator {
+            return await coordinator.renameChatSession(title: title, threadId: threadId)
+        }
+        return await chatStore.renameChatSession(title: title, for: threadId)
+    }
+
+    private func refreshListsFromRoot() async {
+        if let coordinator {
+            await coordinator.refreshCurrentWorkspaceLists()
+        } else {
+            await chatStore.refreshThreadListPreservingSelection()
+        }
+    }
+
+    private func showCopiedLinkToast() {
+        copiedLinkToastTask?.cancel()
+        withAnimation(.snappy(duration: 0.18)) {
+            copiedLinkToastVisible = true
+        }
+        copiedLinkToastTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled else { return }
+            withAnimation(.snappy(duration: 0.18)) {
+                copiedLinkToastVisible = false
+            }
+        }
+    }
 
     private func resetNavigationForWorkspaceSwitch() {
         if !router.chatPath.isEmpty {
@@ -333,6 +371,40 @@ private extension View {
         #else
         self
         #endif
+    }
+}
+
+/// Isolates rename, copy-link toast, and manual list refresh from `MainRootView.body`
+/// so the root expression stays type-checkable.
+private struct MainRootConversationUXModifier: ViewModifier {
+    let profile: ServerProfile?
+    let toastVisible: Bool
+    let onRename: @MainActor (String, String) async -> Bool
+    let onPresentCopiedToast: @MainActor () -> Void
+    let onRefreshLists: @MainActor () async -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.multicaActiveProfile, profile)
+            .environment(\.renameChatSessionAction, onRename)
+            .environment(\.presentCopiedLinkToast, onPresentCopiedToast)
+            .environment(\.manualThreadListRefresh, onRefreshLists)
+            .overlay(alignment: .bottom) {
+                if toastVisible {
+                    Text("已复制链接")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.bottom, 24)
+                        .transition(.opacity)
+                }
+            }
+            #if os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: .multicaRefreshThreadList)) { _ in
+                Task { await onRefreshLists() }
+            }
+            #endif
     }
 }
 

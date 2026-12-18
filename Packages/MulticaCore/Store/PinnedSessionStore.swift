@@ -135,6 +135,22 @@ public final class PinnedSessionStore {
         persist()
     }
 
+    /// Updates the cached title for matching pins. When `workspaceId` is nil, every pin
+    /// with `sessionId` is updated so a rename stays consistent across surfaces.
+    public func updateTitle(sessionId: String, title: String, workspaceId: String? = nil) {
+        var changed = false
+        for index in sessions.indices {
+            guard sessions[index].sessionId == sessionId else { continue }
+            if let workspaceId, sessions[index].workspaceId != workspaceId { continue }
+            guard sessions[index].title != title else { continue }
+            sessions[index].title = title
+            changed = true
+        }
+        if changed {
+            persist()
+        }
+    }
+
     /// Updates cached title, workspace label, and agent info for pins in `workspaceId`.
     /// Pins that belong to other workspaces are left untouched, including when their
     /// session is not in `threads`.

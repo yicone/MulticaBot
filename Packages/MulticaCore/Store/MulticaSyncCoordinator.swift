@@ -433,6 +433,25 @@ public final class MulticaSyncCoordinator {
         lastSuccessfulSyncAt = Date()
     }
 
+    /// Manual / pull-to-refresh of the current workspace list. Keeps the visible rows,
+    /// active selection, and in-memory messages while chats, issues, and badges update.
+    public func refreshCurrentWorkspaceLists() async {
+        await chatStore.refreshThreadListPreservingSelection()
+        refreshPinnedSessionMetadata()
+        lastSuccessfulSyncAt = Date()
+    }
+
+    /// Renames a Direct Chat session and keeps sidebar, pins, and the open header in sync.
+    @discardableResult
+    public func renameChatSession(title: String, threadId: String) async -> Bool {
+        await chatStore.renameChatSession(
+            title: title,
+            for: threadId,
+            pinnedStore: pinnedSessionStore,
+            workspaceId: activeWorkspaceProfile?.workspaceId
+        )
+    }
+
     /// Tests connectivity to a candidate Multica server URL and PAT token.
     public func testConnection(baseURL: URL, apiToken: String) async -> MulticaConnectionTestResult {
         await apiClient.testConnection(baseURL: baseURL, apiToken: apiToken)
