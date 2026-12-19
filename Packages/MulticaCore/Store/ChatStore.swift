@@ -77,8 +77,16 @@ public final class ChatStore {
             if !suppressNextLeadDispatchCacheInvalidation {
                 invalidateLeadDispatchCache()
             }
+            if !suppressTimelineSnapshotPublish {
+                rebuildTimelineSnapshots()
+            }
         }
     }
+    /// Completed rows only. Streaming text continuations do not rewrite this snapshot,
+    /// so historical timeline views are not invalidated on every token.
+    public private(set) var historicalMessagesByThread: [String: [ChatMessageItem]] = [:]
+    /// Actively streaming tail message keyed by thread. Isolated from historical rows.
+    public private(set) var streamingTailByThread: [String: ChatMessageItem] = [:]
     public private(set) var activeStreamingThreadIds: Set<String> = []
     /// Timestamps of threads that recently sent a prompt and are awaiting the first token or run pill.
     public private(set) var pendingReplyStartedAtByThread: [String: Date] = [:]
@@ -187,6 +195,8 @@ public final class ChatStore {
     internal var leadDispatchSynthesisCount: Int = 0
     @ObservationIgnored
     private var suppressNextLeadDispatchCacheInvalidation: Bool = false
+    @ObservationIgnored
+    private var suppressTimelineSnapshotPublish: Bool = false
 
     private struct BufferedStreamingTextDelta {
         let threadId: String
@@ -247,6 +257,7 @@ public final class ChatStore {
         self.mode = mode ?? (service is MockMulticaService ? .mock : .live)
         self.threads = initialThreads
         self.messagesByThread = initialMessagesByThread
+        rebuildTimelineSnapshots()
         self.selectedThreadId = initialThreads.first?.id
         self.derivedIssueLinksByThread = derivedIssueLinkStore.loadLinks()
         if !initialThreads.isEmpty {
@@ -507,6 +518,41 @@ public final class ChatStore {
 
     public func messages(for threadId: String) -> [ChatMessageItem] {
         messagesByThread[threadId] ?? []
+    }
+
+    /// Historical rows for the timeline. Does not include the actively streaming tail.
+    public func historicalDisplayedMessages(for threadId: String) -> [ChatMessageItem] {
+        historicalMessagesByThread[threadId] ?? []
+    }
+
+    /// Isolated streaming tail for `threadId`, if the latest message is still growing.
+    public func streamingTail(for threadId: String) -> ChatMessageItem? {
+        streamingTailByThread[threadId]
+    }
+
+    public func timelineMessageCount(for threadId: String) -> Int {
+        let historical = historicalMessagesByThread[threadId]?.count ?? 0
+        return historical + (streamingTailByThread[threadId] == nil ? 0 : 1)
+    }
+
+    private func rebuildTimelineSnapshots() {
+        var historical: [String: [ChatMessageItem]] = [:]
+        var tails: [String: ChatMessageItem] = [:]
+        historical.reserveCapacity(messagesByThread.count)
+        for (threadId, list) in messagesByThread {
+            if let last = list.last, case .agentText(_, true) = last.content {
+                historical[threadId] = Array(list.dropLast())
+                tails[threadId] = last
+            } else {
+                historical[threadId] = list
+            }
+        }
+        historicalMessagesByThread = historical
+        streamingTailByThread = tails
+    }
+
+    private func publishStreamingTail(_ item: ChatMessageItem, threadId: String) {
+        streamingTailByThread[threadId] = item
     }
 
     public func isThreadRunning(_ threadId: String) -> Bool {
@@ -2925,7 +2971,12 @@ public final class ChatStore {
 
         if isPureStreamingContinuation {
             suppressNextLeadDispatchCacheInvalidation = true
+            suppressTimelineSnapshotPublish = true
             messagesByThread[threadId] = list
+            if let tail = list.last {
+                publishStreamingTail(tail, threadId: threadId)
+            }
+            suppressTimelineSnapshotPublish = false
             suppressNextLeadDispatchCacheInvalidation = false
         } else {
             messagesByThread[threadId] = list

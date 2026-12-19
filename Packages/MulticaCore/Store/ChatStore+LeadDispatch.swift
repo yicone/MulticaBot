@@ -48,6 +48,11 @@ public extension ChatStore {
         messages(for: threadId)
     }
 
+    /// Timeline rows that stay stable while a later message is streaming.
+    func historicalTimelineMessages(for threadId: String) -> [ChatMessageItem] {
+        historicalDisplayedMessages(for: threadId)
+    }
+
     /// Number of raw messages hidden in `threadId` (always `0`).
     func hiddenMessageCount(in threadId: String) -> Int {
         0

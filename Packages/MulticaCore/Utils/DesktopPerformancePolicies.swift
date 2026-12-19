@@ -56,10 +56,64 @@ public enum ConversationRenderBudget {
 
 public enum OutlineScrollThrottle {
     public static let minimumInterval: Duration = .milliseconds(120)
+    public static let minimumIntervalSeconds: TimeInterval = 0.120
 
     public static func shouldCommit(lastCommit: Date, now: Date, candidate: UUID?, current: UUID?) -> Bool {
         guard candidate != current else { return false }
-        return now.timeIntervalSince(lastCommit) >= 0.120
+        return now.timeIntervalSince(lastCommit) >= minimumIntervalSeconds
+    }
+}
+
+/// Shared 100–150ms gate for timeline scroll-driven UI (jump button, TOC ticks).
+public enum TimelineScrollThrottle {
+    public static let minimumInterval: Duration = .milliseconds(120)
+    public static let minimumIntervalSeconds: TimeInterval = 0.120
+    public static let minimumAllowedSeconds: TimeInterval = 0.100
+    public static let maximumAllowedSeconds: TimeInterval = 0.150
+
+    public static var isWithinRequiredWindow: Bool {
+        minimumIntervalSeconds >= minimumAllowedSeconds
+            && minimumIntervalSeconds <= maximumAllowedSeconds
+    }
+
+    public static func shouldCommit(lastCommit: Date, now: Date) -> Bool {
+        now.timeIntervalSince(lastCommit) >= minimumIntervalSeconds
+    }
+}
+
+/// Coalesces high-frequency scroll samples so parent views are not written every frame.
+@MainActor
+public final class TimelineScrollThrottleState {
+    public let minimumInterval: Duration
+    private var lastCommitAt: ContinuousClock.Instant
+    private var pending: (@MainActor () -> Void)?
+    private var flushTask: Task<Void, Never>?
+
+    public init(minimumInterval: Duration = TimelineScrollThrottle.minimumInterval) {
+        self.minimumInterval = minimumInterval
+        self.lastCommitAt = .now - minimumInterval
+    }
+
+    public func note(_ action: @escaping @MainActor () -> Void) {
+        let elapsed = lastCommitAt.duration(to: .now)
+        if elapsed >= minimumInterval {
+            lastCommitAt = .now
+            pending = nil
+            action()
+            return
+        }
+        pending = action
+        guard flushTask == nil else { return }
+        let wait = minimumInterval - elapsed
+        flushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: wait)
+            guard let self else { return }
+            self.flushTask = nil
+            self.lastCommitAt = .now
+            let work = self.pending
+            self.pending = nil
+            work?()
+        }
     }
 }
 

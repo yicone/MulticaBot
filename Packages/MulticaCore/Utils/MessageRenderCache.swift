@@ -45,6 +45,16 @@ public final class MessageRenderCache: @unchecked Sendable {
         init(_ outline: ConversationOutline) { self.outline = outline }
     }
 
+    private final class SegmentListBox {
+        let segments: [MarkdownRenderSegment]
+        init(_ segments: [MarkdownRenderSegment]) { self.segments = segments }
+    }
+
+    private final class AttributedBox {
+        let value: NSAttributedString
+        init(_ value: NSAttributedString) { self.value = value }
+    }
+
     private let segmentCache: NSCache<NSString, SegmentBox> = {
         let cache = NSCache<NSString, SegmentBox>()
         cache.countLimit = 300
@@ -94,6 +104,34 @@ public final class MessageRenderCache: @unchecked Sendable {
         return cache
     }()
 
+    private let coalescedSegmentCache: NSCache<NSString, SegmentListBox> = {
+        let cache = NSCache<NSString, SegmentListBox>()
+        cache.countLimit = 300
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+
+    private let attributedProseCache: NSCache<NSString, AttributedBox> = {
+        let cache = NSCache<NSString, AttributedBox>()
+        cache.countLimit = 400
+        cache.totalCostLimit = 8 * 1024 * 1024
+        return cache
+    }()
+
+    private let tocItemCache: NSCache<NSString, TOCItemBox> = {
+        let cache = NSCache<NSString, TOCItemBox>()
+        cache.countLimit = 40
+        cache.totalCostLimit = 1 * 1024 * 1024
+        return cache
+    }()
+
+    private final class TOCItemBox {
+        let items: [TOCItem]
+        init(_ items: [TOCItem]) { self.items = items }
+    }
+
+    public private(set) var proseCacheStats = MessageProseCacheStats()
+
     private static let markdownLinkRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"\[([^\]]+)\]\(([^)]+)\)"#,
         options: []
@@ -109,6 +147,14 @@ public final class MessageRenderCache: @unchecked Sendable {
         classificationCache.removeAllObjects()
         plainInlineMarkdownCache.removeAllObjects()
         outlineCache.removeAllObjects()
+        coalescedSegmentCache.removeAllObjects()
+        attributedProseCache.removeAllObjects()
+        tocItemCache.removeAllObjects()
+        proseCacheStats = MessageProseCacheStats()
+    }
+
+    public func resetProseCacheStats() {
+        proseCacheStats = MessageProseCacheStats()
     }
 
     // MARK: - Search & Outline Caches
@@ -165,6 +211,55 @@ public final class MessageRenderCache: @unchecked Sendable {
         let parsed = MarkdownDocumentParser.parse(markdown)
         blockCache.setObject(BlockBox(parsed), forKey: key, cost: max(1, markdown.utf8.count * 2))
         return parsed
+    }
+
+    /// Cached coalesced render segments. Unchanged Markdown never re-parses.
+    public func coalescedSegments(for markdown: String) -> [MarkdownRenderSegment] {
+        let key = markdown as NSString
+        if let cached = coalescedSegmentCache.object(forKey: key) {
+            proseCacheStats.parseHits += 1
+            return cached.segments
+        }
+        proseCacheStats.parseMisses += 1
+        let blocks = markdownBlocks(for: markdown)
+        let segments = MarkdownProseCoalescer.segments(from: blocks)
+        coalescedSegmentCache.setObject(
+            SegmentListBox(segments),
+            forKey: key,
+            cost: max(1, markdown.utf8.count * 2)
+        )
+        return segments
+    }
+
+    public func cachedAttributedProse(for key: MessageProseCacheKey) -> NSAttributedString? {
+        if let cached = attributedProseCache.object(forKey: key.storageKey as NSString) {
+            proseCacheStats.attributedHits += 1
+            return cached.value
+        }
+        return nil
+    }
+
+    public func storeAttributedProse(_ value: NSAttributedString, for key: MessageProseCacheKey) {
+        proseCacheStats.attributedMisses += 1
+        attributedProseCache.setObject(
+            AttributedBox(value),
+            forKey: key.storageKey as NSString,
+            cost: max(1, value.length * 4)
+        )
+    }
+
+    public func tocItems(forKey cacheKey: String, outline: ConversationOutline) -> [TOCItem] {
+        let key = cacheKey as NSString
+        if let cached = tocItemCache.object(forKey: key) {
+            return cached.items
+        }
+        let items = TOCItemBuilder.items(from: outline)
+        tocItemCache.setObject(
+            TOCItemBox(items),
+            forKey: key,
+            cost: max(1, items.count * 96)
+        )
+        return items
     }
 
     // MARK: - Markdown Segments

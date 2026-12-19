@@ -45,6 +45,9 @@ struct ConversationView: View {
     @State private var outline: ConversationOutline = .empty()
     /// Isolated from this view's body. Reading `activeNodeId` here would rebuild the timeline on every scroll frame.
     @State private var outlineActivity = OutlineScrollActivity()
+    @State private var tocItems: [TOCItem] = []
+    @State private var tocThreadId: String?
+    @State private var tocTurnCount = 0
     #if os(macOS)
     @State private var isOutlineOverlayExpanded = false
     @State private var isOutlinePinnedOpen = false
@@ -90,19 +93,21 @@ struct ConversationView: View {
 
     var body: some View {
         // Hard invariant: Issue threads and individual Direct Chat sessions always receive
-        // 100% unfiltered raw messages.
-        let rawMessages = chatStore.messages(for: thread.id)
-        let visibleMessages = chatStore.displayedMessages(for: thread.id)
+        // 100% unfiltered raw messages. Historical rows are observed separately from the
+        // streaming tail so token updates do not rebuild this conversation body.
+        let historicalMessages = chatStore.historicalDisplayedMessages(for: thread.id)
+        let hasStreamingTail = chatStore.activeStreamingThreadIds.contains(thread.id)
+        let timelineCount = historicalMessages.count + (hasStreamingTail ? 1 : 0)
         let derivedCards = chatStore.derivedProgressCards(for: thread.id)
         let linkedDerivedIssues = isDirectChatSession ? chatStore.linkedDerivedIssues(for: thread.id) : []
         let isLoadingMessages = chatStore.isLoadingMessages(for: thread.id)
         let pendingChangeRequest = chatStore.pendingChangeRequest(for: thread.id)
         let matchedMessageIds = Set(searchState.matches.map(\.messageId))
-        let outlineSyncToken = computeOutlineSyncToken(messages: visibleMessages)
+        let outlineSyncToken = computeOutlineSyncToken(messageCount: timelineCount)
 
         VStack(spacing: 0) {
             conversationStatusHeader(
-                isSyncingMessages: isLoadingMessages && !rawMessages.isEmpty
+                isSyncingMessages: isLoadingMessages && timelineCount > 0
             )
 
             Divider()
@@ -138,12 +143,12 @@ struct ConversationView: View {
             }
 
             ZStack(alignment: .topTrailing) {
-                if isLoadingMessages && rawMessages.isEmpty {
+                if isLoadingMessages && timelineCount == 0 {
                     ConversationLoadingView()
                 } else {
                     MessageListView(
                         thread: thread,
-                        messages: visibleMessages,
+                        historicalMessages: historicalMessages,
                         derivedCards: derivedCards,
                         chatStore: chatStore,
                         agentStore: agentStore,
@@ -205,7 +210,7 @@ struct ConversationView: View {
                     if isOutlineOverlayExpanded {
                         ConversationOutlineFloatingCard(
                             outline: outline,
-                            activity: outlineActivity,
+                            items: tocItems,
                             onSelectNode: { messageId in
                                 jumpToOutlineNode(messageId)
                                 outlineHoverTask?.cancel()
@@ -299,7 +304,7 @@ struct ConversationView: View {
             NavigationStack {
                 ConversationOutlineTreeView(
                     outline: outline,
-                    activity: outlineActivity,
+                    items: tocItems,
                     showsHeaderTitle: false,
                     onSelectNode: { messageId in
                         isOutlineSheetPresented = false
@@ -332,7 +337,7 @@ struct ConversationView: View {
             await chatStore.loadMessages(for: thread.id)
         }
         .onAppear {
-            rebuildOutline(from: visibleMessages)
+            rebuildOutline(from: chatStore.displayedMessages(for: thread.id))
         }
         .onChange(of: outlineSyncToken) { _, _ in
             let latestMessages = chatStore.displayedMessages(for: thread.id)
@@ -528,19 +533,17 @@ struct ConversationView: View {
     }
     #endif
 
-    private func computeOutlineSyncToken(messages: [ChatMessageItem]) -> Int {
+    private func computeOutlineSyncToken(messageCount: Int) -> Int {
         var hasher = Hasher()
         hasher.combine(thread.id)
         hasher.combine(thread.title)
-        hasher.combine(messages.count)
-        hasher.combine(messages.first?.id)
-        hasher.combine(messages.last?.id)
+        hasher.combine(messageCount)
         hasher.combine(chatStore.threadRevision(for: thread.id))
         return hasher.finalize()
     }
 
     private func rebuildOutline(from messages: [ChatMessageItem]) {
-        let token = computeOutlineSyncToken(messages: messages)
+        let token = computeOutlineSyncToken(messageCount: messages.count)
         let cacheKey = "\(thread.id):\(token)"
         let extracted = MessageRenderCache.shared.conversationOutline(forKey: cacheKey) {
             ConversationOutlineExtractor.extract(
@@ -551,6 +554,16 @@ struct ConversationView: View {
             )
         }
         outline = extracted
+        if TOCPopoverIsolation.shouldRefresh(
+            previousThreadId: tocThreadId,
+            threadId: thread.id,
+            previousTurnCount: tocTurnCount,
+            turnCount: extracted.totalNodeCount
+        ) {
+            tocItems = MessageRenderCache.shared.tocItems(forKey: cacheKey, outline: extracted)
+            tocThreadId = thread.id
+            tocTurnCount = extracted.totalNodeCount
+        }
         if let current = outlineActivity.activeNodeId, extracted.contains(nodeId: current) {
             return
         }
@@ -1128,7 +1141,7 @@ private struct ConversationScrollRequest: Equatable {
 
 private struct MessageListView: View {
     let thread: ChatThread
-    let messages: [ChatMessageItem]
+    let historicalMessages: [ChatMessageItem]
     let derivedCards: [DerivedIssueProgressCard]
     let chatStore: ChatStore
     let agentStore: AgentStore
@@ -1149,6 +1162,7 @@ private struct MessageListView: View {
     @State private var scrollThrottle = StreamScrollThrottleState()
     /// Isolated from this view's body so threshold flips never rebuild the timeline.
     @State private var jumpButton = ScrollToBottomButtonState()
+    @State private var scrollUpdateThrottle = TimelineScrollThrottleState()
     #if os(iOS)
     @State private var window = MessageWindow(minimumCount: 30, stepSize: 40)
     #else
@@ -1157,7 +1171,7 @@ private struct MessageListView: View {
     #endif
 
     private var visibleMessages: ArraySlice<ChatMessageItem> {
-        messages[window.visibleRange(of: messages.count)]
+        historicalMessages[window.visibleRange(of: historicalMessages.count)]
     }
 
     private var timelineEntries: [ConversationTimelineEntry] {
@@ -1184,16 +1198,15 @@ private struct MessageListView: View {
             .map(\.entry)
     }
 
-    private var thinkingState: PendingThinkingState? {
-        chatStore.pendingThinkingState(for: thread.id)
-    }
+    // Thinking state is read by `ThinkingIndicatorHost` so this list body does not
+    // subscribe to per-token `messagesByThread` updates.
 
     /// Changes when a message, derived progress card, or thinking indicator is appended/mutated.
     /// Uses lightweight metadata instead of hashing the full Markdown/log payload of `messages.last`.
     private var scrollToken: Int {
         var hasher = Hasher()
-        hasher.combine(messages.count)
-        if let last = messages.last {
+        hasher.combine(historicalMessages.count)
+        if let last = historicalMessages.last {
             hasher.combine(last.id)
             switch last.content {
             case .userPrompt(let text, let attachments):
@@ -1227,21 +1240,21 @@ private struct MessageListView: View {
         }
         hasher.combine(derivedCards.count)
         hasher.combine(derivedCards.last?.id)
-        hasher.combine(thinkingState?.startedAt)
+        hasher.combine(chatStore.pendingReplyStartedAtByThread[thread.id])
         return hasher.finalize()
     }
 
     private var lastMessageIsOwnPrompt: Bool {
-        if case .userPrompt = messages.last?.content { return true }
+        if case .userPrompt = historicalMessages.last?.content { return true }
         return false
     }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                let currentVisibleRange = window.visibleRange(of: messages.count)
+                let currentVisibleRange = window.visibleRange(of: historicalMessages.count)
                 VStack(alignment: .leading, spacing: ChatLayoutMetrics.rowSpacing) {
-                    let earlierCount = window.nextPageCount(of: messages.count)
+                    let earlierCount = window.nextPageCount(of: historicalMessages.count)
                     if earlierCount > 0 {
                         EarlierMessagesButton(count: earlierCount) {
                             showEarlier(with: proxy)
@@ -1298,15 +1311,31 @@ private struct MessageListView: View {
                         }
                     }
 
-                    if let thinkingState {
-                        AgentThinkingIndicatorRow(
-                            thread: thread,
-                            agentStore: agentStore,
-                            thinking: thinkingState
-                        )
-                        .id("conversation-thinking-indicator")
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    }
+                    StreamingTailMessageRow(
+                        thread: thread,
+                        chatStore: chatStore,
+                        agentStore: agentStore,
+                        router: router,
+                        searchQuery: searchQuery,
+                        activeSearchMatch: activeSearchMatch,
+                        matchedMessageIds: matchedMessageIds
+                    )
+
+                    StreamingTailScrollObserver(
+                        thread: thread,
+                        chatStore: chatStore,
+                        follow: follow,
+                        jumpButton: jumpButton,
+                        scrollToBottom: { immediate in
+                            scrollToBottom(with: proxy, immediate: immediate)
+                        }
+                    )
+
+                    ThinkingIndicatorHost(
+                        thread: thread,
+                        chatStore: chatStore,
+                        agentStore: agentStore
+                    )
 
                     Color.clear
                         .frame(height: 6)
@@ -1332,7 +1361,9 @@ private struct MessageListView: View {
                                 viewportHeight: viewport.height
                             )
                         } action: { distance in
-                            jumpButton.noteDistanceFromBottom(distance)
+                            scrollUpdateThrottle.note {
+                                jumpButton.noteDistanceFromBottom(distance)
+                            }
                         }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1358,7 +1389,9 @@ private struct MessageListView: View {
                         visibleWindowRange: currentVisibleRange
                     )
                 } action: { newNodeId in
-                    outlineActivity.noteScrollCandidate(newNodeId)
+                    scrollUpdateThrottle.note {
+                        outlineActivity.noteScrollCandidate(newNodeId)
+                    }
                 }
                 #else
                 .padding(.horizontal, ChatLayoutMetrics.horizontalPadding)
@@ -1436,9 +1469,10 @@ private struct MessageListView: View {
 
     /// Expands `MessageWindow` if the target message is clipped, then smoothly scrolls it into view.
     private func jumpToMessage(id: UUID, anchor: UnitPoint, with proxy: ScrollViewProxy) {
-        guard let targetIndex = messages.firstIndex(where: { $0.id == id }) else { return }
+        let timeline = historicalMessages + [chatStore.streamingTail(for: thread.id)].compactMap { $0 }
+        guard let targetIndex = timeline.firstIndex(where: { $0.id == id }) else { return }
         follow.bottomVisibilityChanged(false)
-        let expanded = window.revealIndex(targetIndex, total: messages.count)
+        let expanded = window.revealIndex(min(targetIndex, max(historicalMessages.count - 1, 0)), total: historicalMessages.count)
         let targetEntryId = "msg:\(id.uuidString)"
         if expanded {
             Task { @MainActor in
@@ -1461,6 +1495,90 @@ private struct MessageListView: View {
         guard let firstVisibleId else { return }
         Task { @MainActor in
             proxy.scrollTo(firstVisibleId, anchor: .top)
+        }
+    }
+}
+
+/// Observes only the streaming tail so historical rows stay frozen while tokens arrive.
+private struct StreamingTailMessageRow: View {
+    let thread: ChatThread
+    let chatStore: ChatStore
+    let agentStore: AgentStore
+    let router: MainShellRouter
+    let searchQuery: String
+    let activeSearchMatch: ConversationSearchMatch?
+    let matchedMessageIds: Set<UUID>
+
+    var body: some View {
+        if let item = chatStore.streamingTail(for: thread.id) {
+            let rowSearchQuery = matchedMessageIds.contains(item.id) ? searchQuery : ""
+            let rowActiveOccurrence = activeSearchMatch?.messageId == item.id
+                ? activeSearchMatch?.occurrenceIndexInMessage
+                : nil
+            ChatMessageRow(
+                item: item,
+                thread: thread,
+                chatStore: chatStore,
+                agentStore: agentStore,
+                router: router,
+                searchQuery: rowSearchQuery,
+                activeSearchOccurrenceIndex: rowActiveOccurrence
+            )
+            .equatable()
+            .id("msg:\(item.id.uuidString)")
+        }
+    }
+}
+
+/// Follows streaming growth without forcing `MessageListView.body` to read the tail markdown.
+private struct StreamingTailScrollObserver: View {
+    let thread: ChatThread
+    let chatStore: ChatStore
+    let follow: BottomFollowState
+    let jumpButton: ScrollToBottomButtonState
+    let scrollToBottom: (Bool) -> Void
+
+    var body: some View {
+        let token = tailToken
+        Color.clear
+            .frame(height: 0)
+            .onChange(of: token) {
+                if follow.shouldFollowContentChange(lastMessageIsOwnPrompt: false) {
+                    scrollToBottom(false)
+                    jumpButton.noteReturnedToBottom()
+                } else {
+                    jumpButton.noteIncomingContent(isAwayFromBottom: true)
+                }
+            }
+            .accessibilityHidden(true)
+    }
+
+    private var tailToken: Int {
+        guard let tail = chatStore.streamingTail(for: thread.id) else { return 0 }
+        var hasher = Hasher()
+        hasher.combine(tail.id)
+        if case .agentText(let markdown, let isStreaming) = tail.content {
+            hasher.combine(markdown.utf8.count)
+            hasher.combine(isStreaming)
+        }
+        return hasher.finalize()
+    }
+}
+
+private struct ThinkingIndicatorHost: View {
+    let thread: ChatThread
+    let chatStore: ChatStore
+    let agentStore: AgentStore
+
+    var body: some View {
+        if let thinking = chatStore.pendingThinkingState(for: thread.id) {
+            AgentThinkingIndicatorRow(
+                thread: thread,
+                agentStore: agentStore,
+                thinking: thinking
+            )
+            .id("conversation-thinking-indicator")
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
     }
 }
@@ -1800,7 +1918,8 @@ struct ChatMessageRow: View, Equatable {
                     createdAt: item.createdAt,
                     searchQuery: searchQuery,
                     activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
-                    attachments: attachments
+                    attachments: attachments,
+                    messageId: item.id.uuidString
                 )
                 .equatable()
             }
@@ -1817,7 +1936,8 @@ struct ChatMessageRow: View, Equatable {
                     signalTags: snapshot.classification?.tags ?? [],
                     requiresDecision: snapshot.classification?.requiresDecision ?? false,
                     searchQuery: searchQuery,
-                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
+                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                    messageId: item.id.uuidString
                 )
                 .equatable()
 
@@ -4082,7 +4202,7 @@ private struct ConversationOutlineMinimapBar: View {
 /// squeezing the main message timeline width.
 private struct ConversationOutlineFloatingCard: View {
     let outline: ConversationOutline
-    let activity: OutlineScrollActivity
+    let items: [TOCItem]
     let onSelectNode: (UUID) -> Void
     let onCollapse: () -> Void
 
@@ -4114,40 +4234,37 @@ private struct ConversationOutlineFloatingCard: View {
 
             ConversationOutlineTreeView(
                 outline: outline,
-                activity: activity,
+                items: items,
                 showsHeaderTitle: false,
                 onSelectNode: onSelectNode
             )
         }
         .frame(width: 296)
         .frame(maxHeight: 460)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
         )
-        .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
     }
 }
 #endif
 
 /// Structured navigation tree shared by the macOS floating overlay card and the iOS sheet.
-/// Matches the visual hierarchy: parent user turns with trailing participant avatars,
-/// and indented Agent child updates beneath a subtle vertical guide line with right-aligned relative time.
+/// Rows are precomputed `TOCItem`s in a `LazyVStack`. The popover does not observe
+/// main-timeline scroll progress or per-character streaming text.
 private struct ConversationOutlineTreeView: View {
     let outline: ConversationOutline
-    var activity: OutlineScrollActivity?
-    var activeNodeId: UUID?
+    var items: [TOCItem] = []
     var showsHeaderTitle: Bool = true
     let onSelectNode: (UUID) -> Void
 
-    private var resolvedActiveNodeId: UUID? {
-        activity?.activeNodeId ?? activeNodeId
+    private var resolvedItems: [TOCItem] {
+        items.isEmpty ? TOCItemBuilder.items(from: outline) : items
     }
 
     var body: some View {
-        let activeNodeId = resolvedActiveNodeId
-        if outline.isEmpty {
+        if outline.isEmpty && resolvedItems.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "list.bullet.indent")
                     .font(.title3)
@@ -4159,48 +4276,28 @@ private struct ConversationOutlineTreeView: View {
             .frame(maxWidth: .infinity, minHeight: 140)
             .padding()
         } else {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        if showsHeaderTitle {
-                            Text(outline.sessionTitle.isEmpty ? "会话目录" : outline.sessionTitle)
-                                .font(.headline)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .padding(.horizontal, 12)
-                                .padding(.top, 8)
-                        }
-
-                        ForEach(outline.parents) { parent in
-                            ConversationOutlineParentSection(
-                                parent: parent,
-                                activeNodeId: activeNodeId,
-                                onSelectNode: onSelectNode
-                            )
-                        }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    if showsHeaderTitle {
+                        Text(outline.sessionTitle.isEmpty ? "会话目录" : outline.sessionTitle)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, 12)
+                            .padding(.top, 8)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 10)
+
+                    ForEach(resolvedItems) { item in
+                        ConversationOutlineTOCRow(
+                            item: item,
+                            onSelectNode: onSelectNode
+                        )
+                    }
                 }
-                .onAppear {
-                    scrollOutline(proxy, to: activeNodeId)
-                }
-                .onChange(of: activeNodeId) { _, newId in
-                    scrollOutline(proxy, to: newId)
-                }
-                .task(id: activeNodeId) {
-                    try? await Task.sleep(for: .milliseconds(60))
-                    scrollOutline(proxy, to: activeNodeId)
-                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
             }
         }
-    }
-}
-
-private func scrollOutline(_ proxy: ScrollViewProxy, to messageId: UUID?) {
-    guard let messageId else { return }
-    withAnimation(.easeInOut(duration: 0.18)) {
-        proxy.scrollTo(messageId, anchor: .center)
     }
 }
 
@@ -4286,95 +4383,45 @@ private struct OutlineOutsideClickMonitor: NSViewRepresentable {
 }
 #endif
 
-private struct ConversationOutlineParentSection: View {
-    let parent: ConversationOutlineParentNode
-    let activeNodeId: UUID?
+private struct ConversationOutlineTOCRow: View {
+    let item: TOCItem
     let onSelectNode: (UUID) -> Void
 
-    private var isParentActive: Bool {
-        activeNodeId == parent.messageId
-    }
-
-    private var hasActiveChild: Bool {
-        parent.children.contains { $0.messageId == activeNodeId }
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Button {
-                onSelectNode(parent.messageId)
-            } label: {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(parent.title)
-                        .font(.callout)
-                        .fontWeight(isParentActive ? .semibold : .medium)
-                        .foregroundStyle(isParentActive ? Color.accentColor : Color.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    if !parent.participantAvatars.isEmpty {
-                        ConversationOutlineAvatarCluster(avatars: parent.participantAvatars)
-                    }
+        Button {
+            onSelectNode(item.messageId)
+        } label: {
+            HStack(alignment: .center, spacing: 8) {
+                if let avatar = item.avatar, !item.isParent {
+                    ConversationOutlineMiniAvatar(avatar: avatar, size: 16)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(
-                    isParentActive ? Color.accentColor.opacity(0.12) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 8))
-            }
-            .buttonStyle(.plain)
-            .id(parent.messageId)
 
-            if !parent.children.isEmpty {
-                HStack(alignment: .top, spacing: 0) {
-                    Rectangle()
-                        .fill(hasActiveChild ? Color.accentColor.opacity(0.42) : Color.primary.opacity(0.12))
-                        .frame(width: 1.5)
-                        .padding(.vertical, 4)
-                        .padding(.leading, 12)
-                        .padding(.trailing, 8)
+                Text(item.summary)
+                    .font(item.isParent ? .callout : .caption)
+                    .fontWeight(item.isParent ? .medium : .regular)
+                    .foregroundStyle(item.isParent ? Color.primary : Color.secondary)
+                    .lineLimit(item.isParent ? 2 : 1)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        ForEach(parent.children) { child in
-                            let isChildActive = activeNodeId == child.messageId
-                            Button {
-                                onSelectNode(child.messageId)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    ConversationOutlineMiniAvatar(avatar: child.avatar, size: 16)
-
-                                    Text(child.summary)
-                                        .font(.caption)
-                                        .fontWeight(isChildActive ? .semibold : .regular)
-                                        .foregroundStyle(isChildActive ? Color.accentColor : Color.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                                    Text(child.relativeTimeText)
-                                        .font(.caption2)
-                                        .monospacedDigit()
-                                        .foregroundStyle(isChildActive ? Color.accentColor.opacity(0.85) : Color.secondary.opacity(0.75))
-                                        .fixedSize(horizontal: true, vertical: false)
-                                }
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 5)
-                                .background(
-                                    isChildActive ? Color.accentColor.opacity(0.12) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6)
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: 6))
-                            }
-                            .buttonStyle(.plain)
-                            .id(child.messageId)
-                        }
-                    }
+                if item.isParent, !item.participantAvatars.isEmpty {
+                    ConversationOutlineAvatarCluster(avatars: item.participantAvatars)
+                } else if !item.relativeTimeText.isEmpty, !item.isParent {
+                    Text(item.relativeTimeText)
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundStyle(Color.secondary.opacity(0.75))
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, item.isParent ? 6 : 5)
+            .padding(.leading, CGFloat(item.indentLevel) * 14)
+            .contentShape(RoundedRectangle(cornerRadius: 8))
         }
+        .buttonStyle(.plain)
+        .id(item.messageId)
     }
 }
 
