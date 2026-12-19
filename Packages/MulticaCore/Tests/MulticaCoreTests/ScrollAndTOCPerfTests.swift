@@ -198,6 +198,35 @@ struct ScrollAndTOCPerfTests {
         )
     }
 
+    @Test("vertical wheel forwards to the parent unless horizontal delta dominates")
+    func verticalWheelPassthroughPolicy() {
+        #expect(ScrollWheelPassthroughPolicy.shouldForwardToParent(deltaX: 0.4, deltaY: 6.0))
+        #expect(ScrollWheelPassthroughPolicy.shouldForwardToParent(deltaX: -1.0, deltaY: -8.0))
+        #expect(ScrollWheelPassthroughPolicy.shouldForwardToParent(deltaX: 9.0, deltaY: 1.5) == false)
+        #expect(ScrollWheelPassthroughPolicy.shouldForwardToParent(deltaX: 3.0, deltaY: 3.0) == false)
+        #expect(ScrollWheelPassthroughPolicy.readOnlyTextShouldForwardWheel(deltaX: 12, deltaY: 0))
+        #expect(ScrollWheelPassthroughPolicy.readOnlyTextShouldForwardWheel(deltaX: 0, deltaY: 12))
+    }
+
+    @Test("TOC open scroll lands on the active turn, otherwise the latest row")
+    func tocOpenScrollPolicy() {
+        let oldest = UUID()
+        let middle = UUID()
+        let latest = UUID()
+        let ids = [oldest, middle, latest]
+        #expect(TOCOpenScrollPolicy.initialNodeId(activeNodeId: nil, itemIds: ids) == latest)
+        #expect(TOCOpenScrollPolicy.initialNodeId(activeNodeId: UUID(), itemIds: ids) == latest)
+        #expect(TOCOpenScrollPolicy.initialNodeId(activeNodeId: latest, itemIds: []) == nil)
+        #expect(TOCOpenScrollPolicy.opensAtLatest(activeNodeId: latest, itemIds: ids))
+        #expect(TOCOpenScrollPolicy.opensAtLatest(activeNodeId: nil, itemIds: ids))
+        #expect(TOCOpenScrollPolicy.opensAtLatest(activeNodeId: middle, itemIds: ids))
+
+        let nearEnd = (0..<12).map { _ in UUID() }
+        #expect(TOCOpenScrollPolicy.initialNodeId(activeNodeId: nearEnd[10], itemIds: nearEnd) == nearEnd.last)
+        #expect(TOCOpenScrollPolicy.initialNodeId(activeNodeId: nearEnd[2], itemIds: nearEnd) == nearEnd[2])
+        #expect(TOCOpenScrollPolicy.opensAtLatest(activeNodeId: nearEnd[2], itemIds: nearEnd) == false)
+    }
+
     @Test("scroll and TOC updates throttle inside 100-150ms")
     func scrollAndTOCThrottleWindow() {
         #expect(TimelineScrollThrottle.isWithinRequiredWindow)

@@ -1232,11 +1232,19 @@ private struct MarkdownTableView: View {
         ViewThatFits(in: .horizontal) {
             tableGrid(columnWidth: MarkdownTableLayout.maximumColumnWidth)
                 .fixedSize(horizontal: true, vertical: true)
+            #if os(macOS)
+            HorizontalOnlyScrollView {
+                tableGrid(columnWidth: MarkdownTableLayout.minimumColumnWidth)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            #else
             ScrollView(.horizontal, showsIndicators: true) {
                 tableGrid(columnWidth: MarkdownTableLayout.minimumColumnWidth)
                     .fixedSize(horizontal: true, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            #endif
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1756,16 +1764,22 @@ private final class SelectableProseNSTextView: NSTextView {
     }
 
     /// Read-only prose must not swallow wheel / trackpad events; the timeline ScrollView owns scrolling.
+    /// Forward through the responder chain instead of calling an ancestor `NSScrollView`
+    /// directly: a direct call can hit-test back into this text view and stall the main thread.
     override func scrollWheel(with event: NSEvent) {
-        var ancestor: NSView? = superview
-        while let current = ancestor {
-            if let scrollView = current as? NSScrollView {
-                scrollView.scrollWheel(with: event)
-                return
-            }
-            ancestor = current.superview
+        _ = ScrollWheelPassthroughPolicy.readOnlyTextShouldForwardWheel(
+            deltaX: event.scrollingDeltaX,
+            deltaY: event.scrollingDeltaY
+        )
+        forwardWheelToTimeline(event)
+    }
+
+    private func forwardWheelToTimeline(_ event: NSEvent) {
+        if let nextResponder {
+            nextResponder.scrollWheel(with: event)
+            return
         }
-        nextResponder?.scrollWheel(with: event)
+        superview?.scrollWheel(with: event)
     }
 
     func applyDynamicTextColors() {
@@ -2033,6 +2047,93 @@ private struct CodeBlockText: View, Equatable {
         )
     }
 }
+
+#if os(macOS)
+/// Horizontal-only AppKit scroller. Vertical wheel / trackpad gestures go to `nextResponder`
+/// so a nested table cannot freeze the conversation timeline.
+private struct HorizontalOnlyScrollView<Content: View>: NSViewRepresentable {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> HorizontalPassthroughScrollView {
+        let scrollView = HorizontalPassthroughScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasHorizontalScroller = true
+        scrollView.hasVerticalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.horizontalScrollElasticity = .allowed
+        scrollView.verticalScrollElasticity = .none
+        scrollView.usesPredominantAxisScrolling = true
+        scrollView.scrollerStyle = .overlay
+        let hosting = NSHostingView(rootView: content)
+        scrollView.documentView = hosting
+        context.coordinator.hosting = hosting
+        scrollView.layoutDocument()
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: HorizontalPassthroughScrollView, context: Context) {
+        context.coordinator.hosting?.rootView = content
+        scrollView.layoutDocument()
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView: HorizontalPassthroughScrollView,
+        context: Context
+    ) -> CGSize? {
+        nsView.layoutDocument()
+        let fitting = context.coordinator.hosting?.fittingSize ?? .zero
+        let width = proposal.width ?? fitting.width
+        return CGSize(width: max(width, 1), height: max(fitting.height, 1))
+    }
+
+    final class Coordinator {
+        var hosting: NSHostingView<Content>?
+    }
+}
+
+private final class HorizontalPassthroughScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        if ScrollWheelPassthroughPolicy.shouldForwardToParent(
+            deltaX: event.scrollingDeltaX,
+            deltaY: event.scrollingDeltaY
+        ) {
+            if let nextResponder {
+                nextResponder.scrollWheel(with: event)
+            } else {
+                superview?.scrollWheel(with: event)
+            }
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+
+    override func layout() {
+        super.layout()
+        layoutDocument()
+    }
+
+    func layoutDocument() {
+        guard let hosting = documentView else { return }
+        let fitting = hosting.fittingSize
+        let height = max(fitting.height, 1)
+        let width = max(fitting.width, contentSize.width, 1)
+        let size = NSSize(width: width, height: height)
+        if hosting.frame.size != size {
+            hosting.frame = NSRect(origin: .zero, size: size)
+        }
+    }
+}
+#endif
 
 #Preview("ChatBubbleView") {
     ScrollView {
