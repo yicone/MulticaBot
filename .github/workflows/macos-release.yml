@@ -47,8 +47,6 @@ jobs:
     env:
       PROJECT: MulticaBot.xcodeproj
       SCHEME: MulticaBot
-      DERIVED_DATA_PATH: ${{ runner.temp }}/MulticaBot-DerivedData
-      DIST_DIR: ${{ runner.temp }}/MulticaBot-dist
       ENTITLEMENTS_PATH: Platforms/macOS/MulticaBot.macOS.entitlements
 
     steps:
@@ -61,6 +59,8 @@ jobs:
           xcodebuild -version
 
       - name: Build Universal Release app
+        env:
+          DERIVED_DATA_PATH: ${{ runner.temp }}/MulticaBot-DerivedData
         run: |
           xcodebuild \
             -project "$PROJECT" \
@@ -75,6 +75,7 @@ jobs:
       - name: Resolve version and release metadata
         id: meta
         env:
+          DERIVED_DATA_PATH: ${{ runner.temp }}/MulticaBot-DerivedData
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           RUN_NUMBER: ${{ github.run_number }}
@@ -93,7 +94,7 @@ jobs:
             ARTIFACT_VERSION="${RELEASE_TAG#v}"
           elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             if [ -n "$INPUT_RELEASE_TAG" ]; then
-              if ! echo "$INPUT_RELEASE_TAG" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+              if ! grep -Eq '^[A-Za-z0-9._-]+$' <<< "$INPUT_RELEASE_TAG"; then
                 echo "::error::Invalid release_tag: $INPUT_RELEASE_TAG"
                 exit 1
               fi
@@ -133,6 +134,9 @@ jobs:
           echo "App version: $APP_VERSION | Artifact version: $ARTIFACT_VERSION | Release tag: ${RELEASE_TAG:-<none>} | Prerelease: $PRERELEASE"
 
       - name: Ad-hoc sign and verify app bundle
+        env:
+          DERIVED_DATA_PATH: ${{ runner.temp }}/MulticaBot-DerivedData
+          DIST_DIR: ${{ runner.temp }}/MulticaBot-dist
         run: |
           set -euo pipefail
           APP_SRC="$DERIVED_DATA_PATH/Build/Products/Release/MulticaBot.app"
@@ -151,6 +155,7 @@ jobs:
 
       - name: Package ZIP, DMG, and SHA256SUMS
         env:
+          DIST_DIR: ${{ runner.temp }}/MulticaBot-dist
           ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
           DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
         run: |
