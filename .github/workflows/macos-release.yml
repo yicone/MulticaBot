@@ -1,0 +1,253 @@
+name: macOS Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish (e.g. v0.1.0-rc.1). Leave empty to auto-name when publish_release is enabled."
+        required: false
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release with DMG, ZIP, and SHA256SUMS"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease (auto-enabled for tags containing '-')"
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - ".github/workflows/macos-release.yml"
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build macOS Universal App
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      artifact_version: ${{ steps.meta.outputs.artifact_version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      zip_name: ${{ steps.meta.outputs.zip_name }}
+      dmg_name: ${{ steps.meta.outputs.dmg_name }}
+    env:
+      PROJECT: MulticaBot.xcodeproj
+      SCHEME: MulticaBot
+      DERIVED_DATA_PATH: ${{ runner.temp }}/MulticaBot-DerivedData
+      DIST_DIR: ${{ runner.temp }}/MulticaBot-dist
+      ENTITLEMENTS_PATH: Platforms/macOS/MulticaBot.macOS.entitlements
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Build Universal Release app
+        run: |
+          xcodebuild \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -destination 'generic/platform=macOS' \
+            -configuration Release \
+            -derivedDataPath "$DERIVED_DATA_PATH" \
+            build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Resolve version and release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          APP_PATH="$DERIVED_DATA_PATH/Build/Products/Release/MulticaBot.app"
+          APP_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Contents/Info.plist")
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          PRERELEASE="false"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+            ARTIFACT_VERSION="${RELEASE_TAG#v}"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$INPUT_RELEASE_TAG" ]; then
+              if ! echo "$INPUT_RELEASE_TAG" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+                echo "::error::Invalid release_tag: $INPUT_RELEASE_TAG"
+                exit 1
+              fi
+              RELEASE_TAG="$INPUT_RELEASE_TAG"
+              ARTIFACT_VERSION="${RELEASE_TAG#v}"
+            elif [ "$INPUT_PUBLISH_RELEASE" = "true" ]; then
+              RELEASE_TAG="v${APP_VERSION}-build.${RUN_NUMBER}"
+              ARTIFACT_VERSION="${APP_VERSION}-build.${RUN_NUMBER}"
+              PRERELEASE="true"
+            else
+              RELEASE_TAG=""
+              ARTIFACT_VERSION="${APP_VERSION}-${SHORT_SHA}"
+            fi
+            if [ "$INPUT_PRERELEASE" = "true" ]; then
+              PRERELEASE="true"
+            fi
+          else
+            RELEASE_TAG=""
+            ARTIFACT_VERSION="${APP_VERSION}-pr.${SHORT_SHA}"
+          fi
+
+          if [ -n "$RELEASE_TAG" ] && [ "${RELEASE_TAG#*-}" != "$RELEASE_TAG" ]; then
+            PRERELEASE="true"
+          fi
+
+          ZIP_NAME="MulticaBot-${ARTIFACT_VERSION}-macos-universal.zip"
+          DMG_NAME="MulticaBot-${ARTIFACT_VERSION}-macos-universal.dmg"
+
+          {
+            echo "release_tag=$RELEASE_TAG"
+            echo "artifact_version=$ARTIFACT_VERSION"
+            echo "prerelease=$PRERELEASE"
+            echo "zip_name=$ZIP_NAME"
+            echo "dmg_name=$DMG_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "App version: $APP_VERSION | Artifact version: $ARTIFACT_VERSION | Release tag: ${RELEASE_TAG:-<none>} | Prerelease: $PRERELEASE"
+
+      - name: Ad-hoc sign and verify app bundle
+        run: |
+          set -euo pipefail
+          APP_SRC="$DERIVED_DATA_PATH/Build/Products/Release/MulticaBot.app"
+          APP_DST="$DIST_DIR/MulticaBot.app"
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+          ditto "$APP_SRC" "$APP_DST"
+
+          codesign --force --deep --sign - \
+            --entitlements "$ENTITLEMENTS_PATH" \
+            "$APP_DST"
+
+          codesign --verify --deep --strict --verbose=2 "$APP_DST"
+          codesign -d --entitlements - "$APP_DST"
+          lipo -info "$APP_DST/Contents/MacOS/MulticaBot"
+
+      - name: Package ZIP, DMG, and SHA256SUMS
+        env:
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+          DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
+        run: |
+          set -euo pipefail
+          APP_DST="$DIST_DIR/MulticaBot.app"
+          ASSETS_DIR="$DIST_DIR/assets"
+          DMG_STAGE="$DIST_DIR/dmg-stage"
+          rm -rf "$ASSETS_DIR" "$DMG_STAGE"
+          mkdir -p "$ASSETS_DIR" "$DMG_STAGE"
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DST" "$ASSETS_DIR/$ZIP_NAME"
+
+          ditto "$APP_DST" "$DMG_STAGE/MulticaBot.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+
+          created=0
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "MulticaBot" -srcfolder "$DMG_STAGE" -ov -format UDZO "$ASSETS_DIR/$DMG_NAME"; then
+              created=1
+              break
+            fi
+            echo "hdiutil create failed on attempt $attempt, retrying..."
+            sleep 3
+          done
+          if [ "$created" -ne 1 ]; then
+            echo "::error::Failed to create DMG after 3 attempts"
+            exit 1
+          fi
+
+          rm -rf "$DMG_STAGE"
+          cd "$ASSETS_DIR"
+          shasum -a 256 "$ZIP_NAME" "$DMG_NAME" > SHA256SUMS.txt
+          ls -lh "$ASSETS_DIR"
+          cat SHA256SUMS.txt
+
+      - name: Upload Actions artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MulticaBot-${{ steps.meta.outputs.artifact_version }}-macos-universal
+          path: ${{ runner.temp }}/MulticaBot-dist/assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: MulticaBot-${{ needs.build.outputs.artifact_version }}-macos-universal
+          path: dist
+
+      - name: Prepare release notes
+        env:
+          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+          DMG_NAME: ${{ needs.build.outputs.dmg_name }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### macOS Universal Build (\`arm64\` + \`x86_64\`, macOS 14+)"
+            echo ""
+            echo "Artifacts:"
+            echo "- \`$DMG_NAME\` — disk image with \`/Applications\` shortcut"
+            echo "- \`$ZIP_NAME\` — zipped \`MulticaBot.app\`"
+            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums"
+            echo ""
+            echo "### First Launch Note (Ad-hoc Signed, Not Notarized)"
+            echo ""
+            echo "Because this build is ad-hoc signed without Apple notarization, macOS Gatekeeper may block the first launch. After dragging \`MulticaBot.app\` into \`/Applications\`, run:"
+            echo ""
+            echo '```bash'
+            echo 'xattr -dr com.apple.quarantine /Applications/MulticaBot.app'
+            echo '```'
+            echo ""
+            echo "Or open **System Settings → Privacy & Security** and click **Open Anyway**."
+          } > release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: MulticaBot ${{ needs.build.outputs.release_tag }}
+          prerelease: ${{ needs.build.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            dist/${{ needs.build.outputs.dmg_name }}
+            dist/${{ needs.build.outputs.zip_name }}
+            dist/SHA256SUMS.txt
