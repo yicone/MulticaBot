@@ -244,6 +244,12 @@ public final class ChatStore {
     private var sseTask: Task<Void, Never>?
     @ObservationIgnored
     private var loadGeneration: Int = 0
+    /// First time each run pill was observed, used when progress events omit timestamps.
+    @ObservationIgnored
+    private var runStartedAtByRunId: [String: Date] = [:]
+    /// Closed or otherwise unlisted issues opened from identifier search. Kept across list refresh,
+    /// and hidden from the default sidebar until the user searches again.
+    public private(set) var searchOnlyIssueThreadIds: Set<String> = []
 
     public init(
         service: any MulticaServiceProtocol = MockMulticaService(),
@@ -879,7 +885,39 @@ public final class ChatStore {
         if !agents.isEmpty {
             merged = AgentParticipantRebinder.rebind(threads: merged, agents: agents)
         }
+        let mergedIds = Set(merged.map(\.id))
+        for threadId in searchOnlyIssueThreadIds where !mergedIds.contains(threadId) {
+            if let retained = previous[threadId] {
+                merged.append(retained)
+            }
+        }
         threads = merged
+    }
+
+    /// Issue identifiers look like `ACM-1194`. Sidebar search uses this to look up closed issues
+    /// that the active-issue list does not load.
+    public nonisolated static func isIssueIdentifierQuery(_ query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.range(of: #"^[A-Za-z][A-Za-z0-9]{1,7}-\d{1,6}$"#, options: .regularExpression) != nil
+    }
+
+    /// Resolves a bare issue identifier, including done issues, and keeps the thread available for selection.
+    public func resolveIssueIdentifierSearch(_ query: String) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isIssueIdentifierQuery(trimmed) else { return }
+        if threads.contains(where: { thread in
+            thread.issueIdentifier?.caseInsensitiveCompare(trimmed) == .orderedSame
+                || thread.activeIssueId?.caseInsensitiveCompare(trimmed) == .orderedSame
+        }) {
+            return
+        }
+        guard let thread = try? await service.fetchIssueThread(identifierOrId: trimmed) else { return }
+        searchOnlyIssueThreadIds.insert(thread.id)
+        if let index = threads.firstIndex(where: { $0.id == thread.id }) {
+            threads[index] = thread
+        } else {
+            threads.append(thread)
+        }
     }
 
     public func beginPendingDecisionPublicationHold() {
@@ -2280,7 +2318,12 @@ public final class ChatStore {
                     list[index].content = .liveRunStatus(
                         runId: existingRunId,
                         currentStep: existingStep,
-                        elapsedSeconds: max(existingElapsed, incomingElapsed),
+                        elapsedSeconds: resolvedRunElapsed(
+                            runId: existingRunId,
+                            reported: incomingElapsed,
+                            existing: existingElapsed,
+                            isCompleted: true
+                        ),
                         logs: existingLogs,
                         isCompleted: true
                     )
@@ -2401,7 +2444,13 @@ public final class ChatStore {
             // completed instead of reopening the spinner forever.
             let mergedIsCompleted = existingIsCompleted || isCompleted
             let mergedStep = (existingIsCompleted && !isCompleted) ? existingStep : currentStep
-            let mergedElapsed = max(existingElapsed, elapsedSeconds)
+            let mergedElapsed = resolvedRunElapsed(
+                runId: runId,
+                reported: elapsedSeconds,
+                existing: existingElapsed,
+                startedAt: list[index].createdAt,
+                isCompleted: mergedIsCompleted
+            )
             list[index].content = .liveRunStatus(
                 runId: runId,
                 currentStep: mergedStep,
@@ -2419,14 +2468,22 @@ public final class ChatStore {
             }
         } else {
             let logs = logLine.flatMap { $0.isEmpty ? nil : [Self.boundedLogLine($0)] } ?? []
+            let startedAt = Date()
             list.append(
                 ChatMessageItem.liveRunStatus(
                     id: messageId,
+                    createdAt: startedAt,
                     senderAgentId: senderAgentId,
                     senderName: senderName ?? resolveAgentName(senderAgentId, in: threadId),
                     runId: runId,
                     currentStep: currentStep,
-                    elapsedSeconds: elapsedSeconds,
+                    elapsedSeconds: resolvedRunElapsed(
+                        runId: runId,
+                        reported: elapsedSeconds,
+                        existing: 0,
+                        startedAt: startedAt,
+                        isCompleted: isCompleted
+                    ),
                     logs: logs,
                     isCompleted: isCompleted
                 )
@@ -2451,6 +2508,43 @@ public final class ChatStore {
             throttleInterval: isInProgressRunUpdate ? 1.5 : 0,
             suppressCacheInvalidation: isInProgressRunUpdate
         )
+    }
+
+    /// Keeps a run clock moving when progress events report `0` because they omitted timestamps.
+    private func resolvedRunElapsed(
+        runId: String,
+        reported: Int,
+        existing: Int,
+        startedAt: Date? = nil,
+        isCompleted: Bool,
+        now: Date = Date()
+    ) -> Int {
+        rememberRunStart(runId: runId, candidate: startedAt ?? now)
+        // A completed pill keeps the duration it already settled on. Recomputing against
+        // `now` on a later REST refresh would keep growing the finished clock.
+        if isCompleted {
+            let settled = max(existing, reported)
+            if settled > 0 { return settled }
+        }
+        let clock = ExecutionDuration.seconds(
+            reported: reported > 0 ? reported : nil,
+            startedAt: runStartedAtByRunId[runId],
+            createdAt: nil,
+            finishedAt: isCompleted ? now : nil,
+            now: now,
+            isCompleted: isCompleted
+        )
+        return max(existing, reported, clock)
+    }
+
+    private func rememberRunStart(runId: String, candidate: Date) {
+        if let existing = runStartedAtByRunId[runId] {
+            if candidate < existing {
+                runStartedAtByRunId[runId] = candidate
+            }
+        } else {
+            runStartedAtByRunId[runId] = candidate
+        }
     }
 
     /// The run pill a status update belongs to: the message it names, or else the latest
@@ -2514,6 +2608,7 @@ public final class ChatStore {
     /// a stuck streaming cursor, carry deduplicated canonical IDs, and resolve real agent names.
     func applyRestMessages(_ rawMessages: [ChatMessageItem], for threadId: String) {
         cancelBufferedStreamingDelta(for: threadId)
+        let previous = messagesByThread[threadId] ?? []
         var sanitized: [ChatMessageItem] = []
         var indexById: [UUID: Int] = [:]
         var hasActiveRun = false
@@ -2522,8 +2617,22 @@ public final class ChatStore {
             var copy = Self.sanitizedMessageForStorage(item)
             if case .agentText(let markdown, true) = copy.content {
                 copy.content = .agentText(markdown: markdown, isStreaming: false)
-            } else if case .liveRunStatus(_, _, _, _, false) = copy.content {
-                hasActiveRun = true
+            } else if case .liveRunStatus(let runId, let step, let elapsed, let logs, let isCompleted) = copy.content {
+                if !isCompleted { hasActiveRun = true }
+                rememberRunStart(runId: runId, candidate: copy.createdAt)
+                copy.content = .liveRunStatus(
+                    runId: runId,
+                    currentStep: step,
+                    elapsedSeconds: resolvedRunElapsed(
+                        runId: runId,
+                        reported: elapsed,
+                        existing: elapsed,
+                        startedAt: copy.createdAt,
+                        isCompleted: isCompleted
+                    ),
+                    logs: logs,
+                    isCompleted: isCompleted
+                )
             }
             copy = enrichMessageAuthor(copy, in: threadId)
             if let actions = copy.quickActions {
@@ -2536,6 +2645,20 @@ public final class ChatStore {
                 indexById[copy.id] = sanitized.count
                 sanitized.append(copy)
             }
+        }
+
+        let restRunIds = Set(sanitized.compactMap { item -> String? in
+            if case .liveRunStatus(let runId, _, _, _, _) = item.content { return runId }
+            return nil
+        })
+        for item in previous {
+            guard case .liveRunStatus(let runId, _, _, _, true) = item.content,
+                  !restRunIds.contains(runId) else { continue }
+            sanitized.append(item)
+        }
+        sanitized.sort { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            return lhs.id.uuidString < rhs.id.uuidString
         }
 
         Self.trimThreadMessagesInPlace(&sanitized, limit: Self.maxInMemoryMessagesPerThread)

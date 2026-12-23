@@ -152,6 +152,15 @@ public protocol MulticaServiceProtocol: Sendable {
     func updateChatSessionTitle(sessionId: String, title: String) async throws
     /// Uploads a local image or file attachment (`POST /api/upload`), returning its remote URL if supported.
     func uploadAttachment(_ fileURL: URL) async throws -> String?
+    /// Fetches one issue by UUID or identifier (`GET /api/issues/{id}`), including closed issues.
+    func fetchIssueThread(identifierOrId: String) async throws -> ChatThread?
+}
+
+public extension MulticaServiceProtocol {
+    func fetchIssueThread(identifierOrId: String) async throws -> ChatThread? {
+        _ = identifierOrId
+        return nil
+    }
 }
 
 public extension MulticaServiceProtocol {
@@ -2009,7 +2018,93 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         let appRequests = await fetchPendingAppRequests(matchingChatSessionId: sessionId, issueId: nil)
         items.append(contentsOf: appRequests.map { $0.toBlockerMessage() })
 
-        return items.sorted { $0.createdAt < $1.createdAt }
+        var sorted = items.sorted { $0.createdAt < $1.createdAt }
+        let activeRunId = sorted.compactMap { item -> String? in
+            if case .liveRunStatus(let runId, _, _, _, false) = item.content { return runId }
+            return nil
+        }.last
+        if let completed = await completedDirectChatRunPill(in: sorted, excludingRunId: activeRunId) {
+            if let assistantIndex = sorted.lastIndex(where: { item in
+                if case .agentText = item.content { return item.taskId == completed.runId }
+                return false
+            }) {
+                sorted.insert(completed.message, at: assistantIndex)
+            } else {
+                sorted.append(completed.message)
+            }
+        }
+        return sorted
+    }
+
+    /// Rebuilds the latest completed Direct Chat run pill. `pending-task` only returns an in-flight task,
+    /// so a REST reload would otherwise drop the finished execution record.
+    private func completedDirectChatRunPill(
+        in items: [ChatMessageItem],
+        excludingRunId: String?
+    ) async -> (runId: String, message: ChatMessageItem)? {
+        guard let assistant = items.last(where: { item in
+            guard case .agentText = item.content, let taskId = item.taskId, !taskId.isEmpty else { return false }
+            return taskId != excludingRunId
+        }), let taskId = assistant.taskId else {
+            return nil
+        }
+
+        let turnStart = items.last(where: { item in
+            if case .userPrompt = item.content { return item.createdAt <= assistant.createdAt }
+            return false
+        })?.createdAt ?? assistant.createdAt
+        let elapsed = ExecutionDuration.seconds(
+            reported: nil,
+            startedAt: turnStart,
+            createdAt: nil,
+            finishedAt: assistant.createdAt,
+            now: assistant.createdAt,
+            isCompleted: true
+        )
+        let logs = await fetchTaskLogLines(taskId: taskId)
+        let message = ChatMessageItem.liveRunStatus(
+            id: MulticaIdentifierNormalizer.uuid(from: "task-run-\(taskId)"),
+            createdAt: turnStart,
+            senderAgentId: assistant.senderAgentId,
+            senderName: assistant.senderName,
+            runId: taskId,
+            currentStep: "执行完成",
+            elapsedSeconds: elapsed,
+            logs: logs,
+            isCompleted: true
+        )
+        return (taskId, message)
+    }
+
+    /// Loads one issue thread by UUID or bare identifier, including `done` issues omitted from the sidebar list.
+    public func fetchIssueThread(identifierOrId: String) async throws -> ChatThread? {
+        let trimmed = identifierOrId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var agentLookup = await cache.agentsById()
+        if agentLookup.isEmpty, let fetchedAgents = try? await fetchAgents() {
+            agentLookup = Dictionary(uniqueKeysWithValues: fetchedAgents.map { ($0.id, $0) })
+        }
+        let encoded = encodePathSegment(trimmed)
+        let request = try await buildRequest(method: "GET", relativePath: "issues/\(encoded)")
+        let data: Data
+        do {
+            data = try await execute(request)
+        } catch MulticaAPIError.notFound {
+            return nil
+        }
+        let issue: WireIssueDTO = try decodeObject(WireIssueDTO.self, from: data)
+        let agent = issue.assigneeId.flatMap { agentLookup[$0] }
+        return ChatThread(
+            id: ChatThread.issueThreadId(issueId: issue.id),
+            title: issue.title,
+            isGroup: false,
+            kind: .issue,
+            participants: participantsPreservingAgentId(agent: agent, agentId: issue.assigneeId),
+            activeIssueId: issue.id,
+            issueIdentifier: issue.identifier,
+            unreadCount: 0,
+            lastActivityAt: issue.updatedAt ?? issue.createdAt ?? Date()
+        )
     }
 
     private func fetchIssueMessages(

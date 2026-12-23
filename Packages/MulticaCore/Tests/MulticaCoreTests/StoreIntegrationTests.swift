@@ -758,7 +758,17 @@ final class StoreIntegrationTests: XCTestCase {
         _ = startStreamingMessage(label: "chunk 6")
         await chatStore.loadMessages(for: issueThread.id, force: true)
         assertAllFinalized("REST loadMessages refresh")
-        XCTAssertEqual(chatStore.messages(for: issueThread.id).count, 1)
+        let refreshed = chatStore.messages(for: issueThread.id)
+        XCTAssertTrue(refreshed.contains { item in
+            if case .agentText(let markdown, false) = item.content {
+                return markdown == "Historical reply from REST"
+            }
+            return false
+        })
+        XCTAssertTrue(refreshed.contains { item in
+            if case .liveRunStatus(_, _, _, _, true) = item.content { return true }
+            return false
+        })
     }
 
     @MainActor

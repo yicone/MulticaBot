@@ -197,13 +197,14 @@ public enum SessionRunningScope {
         isGroup: Bool,
         agentStatus: AgentStatus?,
         agentIsUnresolved: Bool,
-        isLoadingAgent: Bool
+        isLoadingAgent: Bool,
+        missingAgentIsIdle: Bool = false
     ) -> AgentStatus {
         if sessionIsRunning { return .running }
         if hasPendingReview { return .waitingReview }
         if isGroup { return .idle }
         guard let agentStatus else {
-            return isLoadingAgent ? .idle : .offline
+            return (isLoadingAgent || missingAgentIsIdle) ? .idle : .offline
         }
         if agentIsUnresolved || (agentStatus == .offline && isLoadingAgent) {
             return .idle

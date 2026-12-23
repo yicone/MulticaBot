@@ -1251,7 +1251,7 @@ final class MulticaAPIClientTests: XCTestCase {
 
         let client = MulticaAPIClient(authManager: auth, transport: transport)
         let messages = try await client.fetchMessages(for: "chat:sess-qa")
-        XCTAssertEqual(messages.count, 3)
+        XCTAssertEqual(messages.count, 4)
 
         // 1. Assistant message preserves `quick_actions`, `task_id`, `message_kind`, and defaults empty prompt to label.
         XCTAssertEqual(messages[0].taskId, "task-1")
@@ -1271,8 +1271,13 @@ final class MulticaAPIClientTests: XCTestCase {
             XCTFail("Expected .wakeupDivider for message_kind == wakeup, got \(messages[1].content)")
         }
 
-        // 3. Subsequent callback assistant report follows naturally.
-        if case .agentText(let md, false) = messages[2].content {
+        // 3. Completed run pill is restored ahead of the callback report, then the assistant text follows.
+        if case .liveRunStatus(let runId, _, _, _, true) = messages[2].content {
+            XCTAssertEqual(runId, "task-2")
+        } else {
+            XCTFail("Expected completed run pill for the latest finished task")
+        }
+        if case .agentText(let md, false) = messages[3].content {
             XCTAssertEqual(md, "回调汇报：构建已绿。")
         } else {
             XCTFail("Expected assistant callback report")
@@ -1364,5 +1369,58 @@ final class MulticaAPIClientTests: XCTestCase {
         try await client.retryChatWakeup(wakeupId: "wk-1", in: "chat:sess-ok")
         XCTAssertTrue(recorder.calls.contains { $0.0 == "POST" && $0.1 == "/api/chat/sessions/sess-ok/wakeups/wk-1/cancel" })
         XCTAssertTrue(recorder.calls.contains { $0.0 == "POST" && $0.1 == "/api/chat/sessions/sess-ok/wakeups/wk-1/retry" })
+    }
+
+    func testDirectChatReloadRebuildsCompletedRunPillAndIssueLookupAcceptsIdentifier() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-live", workspaceSlug: "sample-org")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "mul_synthetic_test")
+
+        let transport = MockHTTPTransport { request in
+            let url = request.url!
+            switch url.path {
+            case "/api/agents":
+                return (Data(#"[{"id":"ag-1","name":"Mika","status":"idle"}]"#.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+            case "/api/chat/sessions/sess-done/messages":
+                let json = """
+                [
+                  {"id":"m-user","role":"user","content":"看一下状态","task_id":"task-done","created_at":"2026-12-05T09:00:00Z"},
+                  {"id":"m-agent","role":"assistant","agent_id":"ag-1","content":"已完成","task_id":"task-done","created_at":"2026-12-05T09:00:32Z"}
+                ]
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+            case "/api/chat/sessions/sess-done/pending-task":
+                return (Data(#"{"task":null}"#.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+            case "/api/tasks/task-done/messages":
+                return (Data(#"[{"type":"tool_use","tool":"bash","input":{"text":"swift test"}}]"#.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+            case "/api/app-requests":
+                return (Data("[]".utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+            case "/api/issues/ACM-1194":
+                let json = """
+                {"id":"iss-1194","identifier":"ACM-1194","title":"Pigi 收尾","status":"done","created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-19T10:48:00Z"}
+                """
+                return (Data(json.utf8), Self.makeHTTPResponse(url: url, statusCode: 200))
+            default:
+                XCTFail("Unexpected path: \(url.path)")
+                return (Data("[]".utf8), Self.makeHTTPResponse(url: url, statusCode: 404))
+            }
+        }
+
+        let client = MulticaAPIClient(authManager: auth, transport: transport)
+        let messages = try await client.fetchMessages(for: "chat:sess-done")
+        let pill = try XCTUnwrap(messages.compactMap { item -> (String, Int, Bool)? in
+            if case .liveRunStatus(let runId, _, let elapsed, _, let completed) = item.content {
+                return (runId, elapsed, completed)
+            }
+            return nil
+        }.first)
+        XCTAssertEqual(pill.0, "task-done")
+        XCTAssertEqual(pill.1, 32)
+        XCTAssertTrue(pill.2)
+
+        let issue = try await client.fetchIssueThread(identifierOrId: "ACM-1194")
+        XCTAssertEqual(issue?.id, "issue:iss-1194")
+        XCTAssertEqual(issue?.issueIdentifier, "ACM-1194")
+        XCTAssertEqual(issue?.title, "Pigi 收尾")
     }
 }

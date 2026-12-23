@@ -362,7 +362,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
                     senderName: nil,
                     runId: taskId,
                     currentStep: "思考中…",
-                    elapsedSeconds: 0,
+                    elapsedSeconds: Self.elapsedSeconds(from: payload, isCompleted: false),
                     logLine: snippet,
                     isCompleted: false
                 )
@@ -380,7 +380,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
                     senderName: nil,
                     runId: taskId,
                     currentStep: "调用工具: \(toolLabel)",
-                    elapsedSeconds: 0,
+                    elapsedSeconds: Self.elapsedSeconds(from: payload, isCompleted: false),
                     logLine: logLine,
                     isCompleted: false
                 )
@@ -398,7 +398,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
                     senderName: nil,
                     runId: taskId,
                     currentStep: "完成工具: \(toolLabel)",
-                    elapsedSeconds: 0,
+                    elapsedSeconds: Self.elapsedSeconds(from: payload, isCompleted: false),
                     logLine: logLine,
                     isCompleted: false
                 )
@@ -414,7 +414,7 @@ public enum MulticaWebSocketEventDecoder: Sendable {
                     senderName: nil,
                     runId: taskId,
                     currentStep: "执行出错",
-                    elapsedSeconds: 0,
+                    elapsedSeconds: Self.elapsedSeconds(from: payload, isCompleted: false),
                     logLine: "[error] \(errorText)",
                     isCompleted: false
                 )
