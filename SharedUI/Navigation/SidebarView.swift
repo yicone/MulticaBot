@@ -223,8 +223,9 @@ struct SidebarView: View {
 
     var body: some View {
         let lookup: (String) -> AgentContact? = { agentStore.agent(withId: $0) }
+        let listedThreads = chatStore.threads.filter { !chatStore.searchOnlyIssueThreadIds.contains($0.id) }
         let allGroups = ThreadGroups(
-            threads: chatStore.threads,
+            threads: listedThreads,
             agentLookup: lookup,
             isAttentionIssue: needsAttention
         )
@@ -325,6 +326,9 @@ struct SidebarView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
+            .task(id: searchText) {
+                await chatStore.resolveIssueIdentifierSearch(searchText)
+            }
 
             #if os(macOS)
             LocalDaemonSidebarFooter(runtimeStore: runtimeStore)
@@ -908,19 +912,19 @@ struct ThreadRowView: View {
             rowAvatar
 
             VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
-                    if let identifier = thread.issueIdentifier, !identifier.isEmpty {
-                        Text(identifier)
-                            .font(.caption2.monospaced())
-                            .fontWeight(.semibold)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
+                if let identifier = thread.issueIdentifier, !identifier.isEmpty {
+                    Text(identifier)
+                        .font(.caption2.monospaced())
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.secondary)
+                }
 
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(thread.title)
                         .font(.callout)
                         .fontWeight(.medium)
-                        .lineLimit(1)
+                        .lineLimit(thread.kind == .issue ? 2 : 1)
+                        .help(thread.title)
 
                     if isPinned {
                         Image(systemName: "pin.fill")
@@ -1205,8 +1209,9 @@ struct PinnedSessionRow: View {
                             Text(pin.title)
                                 .font(.caption)
                                 .fontWeight(.medium)
-                                .lineLimit(1)
+                                .lineLimit(2)
                                 .foregroundStyle(.primary)
+                                .help(pin.title)
                             if badge.isRunning {
                                 ProgressView()
                                     .controlSize(.mini)

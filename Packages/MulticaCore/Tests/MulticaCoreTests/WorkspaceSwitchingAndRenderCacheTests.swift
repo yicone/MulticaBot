@@ -251,6 +251,13 @@ final class WorkspaceSwitchingAndRenderCacheTests: XCTestCase {
         XCTAssertFalse(preview.contains("https://"))
         XCTAssertFalse(preview.contains("\n"))
 
+        let mermaidPreview = cache.plainPreviewText(
+            for: "部署路径如下\n```mermaid\ngraph TD\nA-->B\n```\n"
+        )
+        XCTAssertEqual(mermaidPreview, "部署路径如下")
+        XCTAssertFalse(mermaidPreview.contains("graph"))
+        XCTAssertEqual(cache.plainPreviewText(for: "```mermaid\ngraph TD\nA-->B\n```"), "图表")
+
         cache.clearAll()
         XCTAssertEqual(cache.markdownSegments(for: markdown), segments1)
     }

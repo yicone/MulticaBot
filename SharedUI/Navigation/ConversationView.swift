@@ -454,7 +454,8 @@ struct ConversationView: View {
             agentStore: agentStore,
             webhookStore: webhookStore,
             isRunning: isRunning,
-            hasPendingReview: chatStore.hasPendingReview(in: thread.id),
+            hasPendingReview: chatStore.hasPendingReview(in: thread.id)
+                || (thread.kind == .issue && chatStore.hasOpenBlocker(in: thread.id)),
             isSyncingMessages: isSyncingMessages,
             isShowingWebhookSheet: $isShowingWebhookSheet,
             onCopyLink: { self.copyThreadLink() },
@@ -752,7 +753,8 @@ private struct ConversationStatusHeader: View {
             isGroup: thread.isGroup,
             agentStatus: primaryAgent?.status,
             agentIsUnresolved: primaryAgent?.isUnresolvedPlaceholder ?? false,
-            isLoadingAgent: agentStore.isLoading
+            isLoadingAgent: agentStore.isLoading,
+            missingAgentIsIdle: thread.kind == .issue
         )
     }
 

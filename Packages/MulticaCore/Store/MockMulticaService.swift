@@ -536,6 +536,18 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         return Self.sampleMessages(for: threadId)
     }
 
+    public func fetchIssueThread(identifierOrId: String) async throws -> ChatThread? {
+        let trimmed = identifierOrId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pool = Self.sampleThreads + Self.selfHostedThreads
+        return pool.first { thread in
+            thread.kind == .issue && (
+                thread.issueIdentifier?.caseInsensitiveCompare(trimmed) == .orderedSame
+                    || thread.activeIssueId?.caseInsensitiveCompare(trimmed) == .orderedSame
+                    || ChatThread.extractResourceId(from: thread.id).caseInsensitiveCompare(trimmed) == .orderedSame
+            )
+        }
+    }
+
     public func sendMessage(
         text: String,
         attachments: [URL],

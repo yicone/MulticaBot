@@ -323,6 +323,11 @@ public final class MessageRenderCache: @unchecked Sendable {
         // the leading slice of text.
         let prefixSlice = source.count > 400 ? String(source.prefix(400)) : source
         var text = MessageTextSanitizer.normalizeRedundantMailtoLinks(prefixSlice)
+        let hadMermaid = text.range(of: "```mermaid", options: .caseInsensitive) != nil
+        text = Self.replacingMermaidFences(in: text)
+        if hadMermaid && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "图表"
+        }
 
         if text.contains("]("), let regex = markdownLinkRegex {
             let ns = text as NSString
@@ -361,6 +366,25 @@ public final class MessageRenderCache: @unchecked Sendable {
             }
         }
         return collapsed.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Drops fenced Mermaid bodies so a sidebar preview keeps the surrounding prose.
+    /// An unclosed fence, which the 400-character preview slice can produce, is dropped through the end of the slice.
+    static func replacingMermaidFences(in source: String) -> String {
+        guard source.range(of: "```mermaid", options: .caseInsensitive) != nil else { return source }
+        var result = ""
+        var remainder = source[...]
+        while let fence = remainder.range(of: "```mermaid", options: .caseInsensitive) {
+            result += remainder[..<fence.lowerBound]
+            let afterFence = remainder[fence.upperBound...]
+            if let close = afterFence.range(of: "```") {
+                remainder = afterFence[close.upperBound...]
+            } else {
+                remainder = afterFence[afterFence.endIndex...]
+            }
+        }
+        result += remainder
+        return result
     }
 
     // MARK: - Webhook Envelope Cache

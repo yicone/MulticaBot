@@ -15,6 +15,8 @@ public struct LiveRunPillView: View {
 
     @State private var isExpanded: Bool
     @State private var isVisibleInViewport = true
+    @State private var tickAnchor = Date()
+    @State private var tickBaseline = 0
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -34,6 +36,7 @@ public struct LiveRunPillView: View {
         self.isCompleted = isCompleted
         self.onInspect = onInspect
         self._isExpanded = State(initialValue: initiallyExpanded)
+        self._tickBaseline = State(initialValue: elapsedSeconds)
     }
 
     private var shouldAnimate: Bool {
@@ -46,28 +49,38 @@ public struct LiveRunPillView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button(action: toggle) {
-                RunPillStatusLine(
-                    currentStep: currentStep,
-                    elapsedSeconds: elapsedSeconds,
-                    isCompleted: isCompleted,
-                    isExpanded: isExpanded,
-                    isAnimating: shouldAnimate
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint(isExpanded ? "收起日志" : "展开日志")
+        TimelineView(.periodic(from: .now, by: isCompleted ? 60 : 1)) { context in
+            VStack(alignment: .leading, spacing: 0) {
+                Button(action: toggle) {
+                    RunPillStatusLine(
+                        currentStep: currentStep,
+                        elapsedSeconds: displayedElapsed(at: context.date),
+                        isCompleted: isCompleted,
+                        isExpanded: isExpanded,
+                        isAnimating: shouldAnimate
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(isExpanded ? "收起日志" : "展开日志")
+                .onAppear {
+                    tickAnchor = Date()
+                    tickBaseline = elapsedSeconds
+                }
+                .onChange(of: elapsedSeconds) { _, newValue in
+                    tickAnchor = Date()
+                    tickBaseline = newValue
+                }
 
-            if isExpanded {
-                RunLogPanel(
-                    runId: runId,
-                    logs: logs,
-                    isCompleted: isCompleted,
-                    isAnimationActive: shouldAnimate,
-                    onInspect: onInspect
-                )
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                if isExpanded {
+                    RunLogPanel(
+                        runId: runId,
+                        logs: logs,
+                        isCompleted: isCompleted,
+                        isAnimationActive: shouldAnimate,
+                        onInspect: onInspect
+                    )
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
             }
         }
         .background(Color.secondary.opacity(0.10))
@@ -77,6 +90,12 @@ public struct LiveRunPillView: View {
                 .strokeBorder(Color.accentColor.opacity(isCompleted ? 0 : 0.3), lineWidth: 1)
         )
         .trackScrollViewportVisibility(when: !isCompleted, isVisible: $isVisibleInViewport)
+    }
+
+    private func displayedElapsed(at date: Date) -> Int {
+        guard !isCompleted else { return elapsedSeconds }
+        let extra = max(0, Int(date.timeIntervalSince(tickAnchor)))
+        return max(elapsedSeconds, tickBaseline + extra)
     }
 
     private func toggle() {

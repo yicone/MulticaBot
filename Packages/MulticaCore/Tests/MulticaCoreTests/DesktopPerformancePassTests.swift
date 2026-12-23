@@ -168,6 +168,20 @@ final class DesktopPerformancePassTests: XCTestCase {
             return nil
         }
         XCTAssertEqual(zero, [0])
+
+        let toolEvents = MulticaWebSocketEventDecoder.decodeEvents(
+            from: """
+            {"type":"task:message","payload":{"task_id":"task-tool","session_id":"sess-1","type":"tool_use","tool":"bash","started_at":"2026-12-15T01:00:00Z"}}
+            """
+        )
+        let toolElapsed = toolEvents.compactMap { event -> Int? in
+            if case .runStatusUpdated(_, _, _, _, _, _, let seconds, _, false) = event {
+                return seconds
+            }
+            return nil
+        }
+        XCTAssertEqual(toolElapsed.count, 1)
+        XCTAssertGreaterThan(toolElapsed[0], 0)
     }
 
     // MARK: - Pinned running indicator
