@@ -211,6 +211,7 @@ struct ConversationView: View {
                         ConversationOutlineFloatingCard(
                             outline: outline,
                             items: tocItems,
+                            outlineActivity: outlineActivity,
                             onSelectNode: { messageId in
                                 jumpToOutlineNode(messageId)
                                 outlineHoverTask?.cancel()
@@ -4203,6 +4204,7 @@ private struct ConversationOutlineMinimapBar: View {
 private struct ConversationOutlineFloatingCard: View {
     let outline: ConversationOutline
     let items: [TOCItem]
+    let outlineActivity: OutlineScrollActivity
     let onSelectNode: (UUID) -> Void
     let onCollapse: () -> Void
 
@@ -4236,6 +4238,8 @@ private struct ConversationOutlineFloatingCard: View {
                 outline: outline,
                 items: items,
                 showsHeaderTitle: false,
+                initialScrollNodeId: outlineActivity.activeNodeId,
+                autoScrollOnAppear: true,
                 onSelectNode: onSelectNode
             )
         }
@@ -4246,21 +4250,40 @@ private struct ConversationOutlineFloatingCard: View {
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 12))
     }
 }
 #endif
 
 /// Structured navigation tree shared by the macOS floating overlay card and the iOS sheet.
-/// Rows are precomputed `TOCItem`s in a `LazyVStack`. The popover does not observe
-/// main-timeline scroll progress or per-character streaming text.
+/// Rows are precomputed `TOCItem`s in a `VStack` so opening can scroll to a known row.
+/// The popover does not observe main-timeline scroll progress or per-character streaming text.
 private struct ConversationOutlineTreeView: View {
     let outline: ConversationOutline
     var items: [TOCItem] = []
     var showsHeaderTitle: Bool = true
+    var initialScrollNodeId: UUID? = nil
+    var autoScrollOnAppear: Bool = false
     let onSelectNode: (UUID) -> Void
 
     private var resolvedItems: [TOCItem] {
         items.isEmpty ? TOCItemBuilder.items(from: outline) : items
+    }
+
+    private var openScrollNodeId: UUID? {
+        guard autoScrollOnAppear else { return nil }
+        return TOCOpenScrollPolicy.initialNodeId(
+            activeNodeId: initialScrollNodeId,
+            itemIds: resolvedItems.map(\.messageId)
+        )
+    }
+
+    private var opensAtLatest: Bool {
+        guard autoScrollOnAppear else { return false }
+        return TOCOpenScrollPolicy.opensAtLatest(
+            activeNodeId: initialScrollNodeId,
+            itemIds: resolvedItems.map(\.messageId)
+        )
     }
 
     var body: some View {
@@ -4276,28 +4299,52 @@ private struct ConversationOutlineTreeView: View {
             .frame(maxWidth: .infinity, minHeight: 140)
             .padding()
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    if showsHeaderTitle {
-                        Text(outline.sessionTitle.isEmpty ? "会话目录" : outline.sessionTitle)
-                            .font(.headline)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .padding(.horizontal, 12)
-                            .padding(.top, 8)
-                    }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    // A plain stack keeps every row identity alive so `scrollTo` can land
+                    // on the latest turn. TOC rows are cheap text, unlike timeline Markdown.
+                    VStack(alignment: .leading, spacing: 4) {
+                        if showsHeaderTitle {
+                            Text(outline.sessionTitle.isEmpty ? "会话目录" : outline.sessionTitle)
+                                .font(.headline)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .padding(.horizontal, 12)
+                                .padding(.top, 8)
+                        }
 
-                    ForEach(resolvedItems) { item in
-                        ConversationOutlineTOCRow(
-                            item: item,
-                            onSelectNode: onSelectNode
-                        )
+                        ForEach(resolvedItems) { item in
+                            ConversationOutlineTOCRow(
+                                item: item,
+                                onSelectNode: onSelectNode
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 10)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .defaultScrollAnchor(opensAtLatest ? .bottom : .top)
+                #if os(macOS)
+                .background(OutlinePopoverWheelSurface())
+                #endif
+                .onAppear {
+                    scrollOutline(proxy: proxy)
+                }
+                .task(id: openScrollNodeId) {
+                    guard autoScrollOnAppear else { return }
+                    for delay in [16, 48, 120] {
+                        try? await Task.sleep(for: .milliseconds(delay))
+                        scrollOutline(proxy: proxy)
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
             }
         }
+    }
+
+    private func scrollOutline(proxy: ScrollViewProxy) {
+        guard let target = openScrollNodeId else { return }
+        proxy.scrollTo(target, anchor: opensAtLatest ? .bottom : .center)
     }
 }
 
@@ -4379,6 +4426,71 @@ private struct OutlineOutsideClickMonitor: NSViewRepresentable {
         deinit {
             stop()
         }
+    }
+}
+
+/// Ensures wheel / trackpad events over the outline card scroll the card list,
+/// even when the timeline `NSScrollView` would otherwise claim the gesture.
+private struct OutlinePopoverWheelSurface: NSViewRepresentable {
+    func makeNSView(context: Context) -> OutlinePopoverWheelView {
+        OutlinePopoverWheelView()
+    }
+
+    func updateNSView(_ nsView: OutlinePopoverWheelView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: OutlinePopoverWheelView, coordinator: ()) {
+        nsView.stop()
+    }
+}
+
+private final class OutlinePopoverWheelView: NSView {
+    private var monitor: Any?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            stop()
+        } else {
+            start()
+        }
+    }
+
+    func start() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, let window = self.window, event.window === window else { return event }
+            let local = self.convert(event.locationInWindow, from: nil)
+            guard self.bounds.contains(local) else { return event }
+            guard let scrollView = self.enclosingOutlineScrollView() else { return event }
+            scrollView.scrollWheel(with: event)
+            return nil
+        }
+    }
+
+    func stop() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        monitor = nil
+    }
+
+    private func enclosingOutlineScrollView() -> NSScrollView? {
+        var current: NSView? = superview
+        while let view = current {
+            if let scrollView = view as? NSScrollView {
+                return scrollView
+            }
+            current = view.superview
+        }
+        return nil
+    }
+
+    deinit {
+        stop()
     }
 }
 #endif
