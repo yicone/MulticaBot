@@ -44,6 +44,34 @@ final class LiveGUIFixTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(elapsed, 23)
     }
 
+    func testHistoricalFixtureStartDoesNotInflateKnownElapsed() {
+        let thread = ChatThread(
+            id: "chat:codex",
+            title: "Codex Worker",
+            isGroup: false,
+            participants: []
+        )
+        let pill = ChatMessageItem.liveRunStatus(
+            createdAt: Date(timeIntervalSince1970: 1_764_800_000),
+            runId: "run-904",
+            currentStep: "Running integration suite: npm run test",
+            elapsedSeconds: 22,
+            isCompleted: false
+        )
+        let store = ChatStore(
+            initialThreads: [thread],
+            initialMessagesByThread: [thread.id: [pill]]
+        )
+        store.applyRestMessagesForTesting([pill], for: thread.id)
+
+        let updated = store.messages(for: thread.id).first
+        guard case .liveRunStatus(_, _, let elapsed, _, false) = updated?.content else {
+            return XCTFail("Expected in-progress run pill")
+        }
+        XCTAssertEqual(elapsed, 22)
+        XCTAssertLessThan(elapsed, 3600)
+    }
+
     func testRestReloadKeepsCompletedDirectChatRunPill() {
         let thread = ChatThread(
             id: "chat:pigi",

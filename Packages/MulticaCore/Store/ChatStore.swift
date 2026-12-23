@@ -2519,13 +2519,14 @@ public final class ChatStore {
         isCompleted: Bool,
         now: Date = Date()
     ) -> Int {
-        rememberRunStart(runId: runId, candidate: startedAt ?? now)
+        rememberRunStart(runId: runId, candidate: startedAt ?? now, now: now)
         // A completed pill keeps the duration it already settled on. Recomputing against
         // `now` on a later REST refresh would keep growing the finished clock.
         if isCompleted {
             let settled = max(existing, reported)
             if settled > 0 { return settled }
         }
+        let baseline = max(existing, reported)
         let clock = ExecutionDuration.seconds(
             reported: reported > 0 ? reported : nil,
             startedAt: runStartedAtByRunId[runId],
@@ -2534,16 +2535,24 @@ public final class ChatStore {
             now: now,
             isCompleted: isCompleted
         )
-        return max(existing, reported, clock)
+        // Mock fixtures keep a historical createdAt. A known duration must not jump to
+        // that multi-day clock. Live events that report 0 still follow the recorded start.
+        if baseline > 0, clock > baseline + 120 {
+            return baseline
+        }
+        return max(baseline, clock)
     }
 
-    private func rememberRunStart(runId: String, candidate: Date) {
+    private func rememberRunStart(runId: String, candidate: Date, now: Date = Date()) {
+        // A start more than a week old is treated as missing, so fixture timestamps cannot
+        // become the live clock. The first observation time is used instead.
+        let trusted = candidate >= now.addingTimeInterval(-7 * 24 * 3600) ? candidate : now
         if let existing = runStartedAtByRunId[runId] {
-            if candidate < existing {
-                runStartedAtByRunId[runId] = candidate
+            if trusted < existing {
+                runStartedAtByRunId[runId] = trusted
             }
         } else {
-            runStartedAtByRunId[runId] = candidate
+            runStartedAtByRunId[runId] = trusted
         }
     }
 
