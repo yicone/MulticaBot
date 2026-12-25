@@ -1584,16 +1584,8 @@ private struct MessageListView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         if thread.kind == .issue, let commentThread = threadsByMessageId[item.id] {
-            let isRoot = commentThread.rootMessageId == item.id
             let isLast = commentThread.messageIds.last == item.id
             VStack(alignment: .leading, spacing: 6) {
-                if isRoot {
-                    IssueCommentThreadHeader(
-                        thread: commentThread,
-                        agent: commentThread.initiatorAgentId.flatMap { agentStore.agent(withId: $0) },
-                        onReply: { onReplyToIssueThread(commentThread.rootCommentId) }
-                    )
-                }
                 content()
                     .padding(.leading, commentThread.messageIds.first == item.id ? 0 : 14)
                     .environment(\.issueThreadRootCommentId, commentThread.rootCommentId)
@@ -4285,40 +4277,6 @@ private struct ConversationSearchBar: View {
             guard !Task.isCancelled, !isComposing else { return }
             onCommittedQuery(snapshot)
         }
-    }
-}
-
-private struct IssueCommentThreadHeader: View {
-    let thread: IssueCommentThread
-    let agent: AgentContact?
-    let onReply: () -> Void
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if thread.initiatorIsAgent {
-                AgentAvatarView(
-                    symbol: agent?.avatarSymbol ?? "sparkles",
-                    size: 16,
-                    avatarUrl: agent?.avatarUrl,
-                    avatarEmoji: agent?.avatarEmoji,
-                    agent: agent,
-                    enableHoverCard: false
-                )
-                Text(thread.initiatorName ?? agent?.name ?? "Agent")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("讨论")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 8)
-            Button("回复此 Thread", action: onReply)
-                .font(.caption)
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-        }
-        .padding(.horizontal, 4)
     }
 }
 
