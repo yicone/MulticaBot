@@ -428,7 +428,7 @@ final class StoreIntegrationTests: XCTestCase {
         await coordinator.loadAll()
         XCTAssertEqual(coordinator.mode, .mock)
         XCTAssertEqual(coordinator.agentStore.agents.count, 4)
-        XCTAssertEqual(coordinator.chatStore.threads.count, 3)
+        XCTAssertEqual(coordinator.chatStore.threads.count, 4)
 
         // One-switch into Live mode -> reloads from live /api + connects live /ws stream + persists mode.
         await coordinator.switchMode(to: .live, reload: true, autoConnectStream: true)
@@ -470,7 +470,7 @@ final class StoreIntegrationTests: XCTestCase {
         XCTAssertEqual(modeStore.loadPreferredMode(), .mock)
         XCTAssertEqual(coordinator.connectionState, .disconnected)
         XCTAssertEqual(coordinator.agentStore.agents.count, 4)
-        XCTAssertEqual(coordinator.chatStore.threads.count, 3)
+        XCTAssertEqual(coordinator.chatStore.threads.count, 4)
 
         UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
     }

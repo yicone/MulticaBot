@@ -19,6 +19,7 @@
 		29F74C68BF776C7A7E692598 /* MulticaBotWidgetBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C5ACE58A7710BDC46E0EBC2 /* MulticaBotWidgetBundle.swift */; };
 		2BFA24B40551AC44A6833828 /* LocalDaemonMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = E35F2CAF1B4944D56C0A9055 /* LocalDaemonMonitor.swift */; platformFilters = (macos, ); };
 		417BFF6D7773131FFE4A0221 /* ReviewGateNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E3C3DDD77FF70C4D22C8D15 /* ReviewGateNotificationManager.swift */; platformFilters = (ios, ); };
+		427908D1A68645EEC476EAA2 /* ConversationSearchField.swift in Sources */ = {isa = PBXBuildFile; fileRef = F59E9944AFF4A65F1D6D8953 /* ConversationSearchField.swift */; };
 		45A6F6E80610A7A09BDD9193 /* MulticaRunLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DC9D023E711273F25098195 /* MulticaRunLiveActivity.swift */; };
 		467B971B924EACE2ECD3F863 /* DiffSyntaxHighlighter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9532A391731AE421A0D1216 /* DiffSyntaxHighlighter.swift */; };
 		49677351A54F65D707D58332 /* LocalDaemonModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E808D573B65F931E62C0305 /* LocalDaemonModels.swift */; platformFilters = (macos, ); };
@@ -38,6 +39,7 @@
 		9DD6164E966519E6E0A4AEF6 /* InspectorContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1336C750D164D6B148DE627 /* InspectorContent.swift */; platformFilters = (macos, ); };
 		9E95D22561226C9A7AE2D10E /* PreviewSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86C23A305BA985F3F9B7535F /* PreviewSupport.swift */; };
 		A2D661F8090D544635D74649 /* MulticaRunAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = F99EE557E2E5D5E6DCE5ACAD /* MulticaRunAttributes.swift */; platformFilters = (ios, ); };
+		AEEF42D84C58EBE695313B8D /* SearchHighlightStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48E03A3159A637455671B675 /* SearchHighlightStyle.swift */; };
 		B4ABD7B87D399843AC84F449 /* MobileTabShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29A1450CBF799E60A65D98AD /* MobileTabShell.swift */; };
 		B7D4C0F4EB1A855EE869745D /* AgentsRuntimesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71D245C8A19462C28E39039E /* AgentsRuntimesView.swift */; };
 		B98AC32C8AC4282970E620B0 /* MulticaBotWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 12020DAB8C5818D8549760BD /* MulticaBotWidgets.appex */; platformFilters = (ios, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -53,6 +55,7 @@
 		DBBE08681757B8DC2CE89004 /* LiveRunPillView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C45EB029A09259CEC1135A36 /* LiveRunPillView.swift */; };
 		DC53DA4510FB0265356F04F7 /* MulticaCore in Frameworks */ = {isa = PBXBuildFile; productRef = 360CD2046EC2E2B5EBB2FB0B /* MulticaCore */; };
 		DF0CE81D1129F66F9E03B5E7 /* LocalDaemonController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50055265E02FE24ACA5BA34D /* LocalDaemonController.swift */; platformFilters = (macos, ); };
+		E34115FF84CC481B6C968A92 /* SearchMatchTextRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A71EFEA79F13F9435942AC0E /* SearchMatchTextRegistry.swift */; };
 		E47C8B669AA6539720FF0DC1 /* AgentAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ED0705AC159ED9173411B80 /* AgentAvatarView.swift */; };
 		ED156DCAE49451F29F6039C3 /* OmniComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 633A5AFED3B302FBE5F1013A /* OmniComposerView.swift */; };
 		EDF6BE71551F6B6134708EE6 /* ConnectionSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E7F40CB971484159FB0538F /* ConnectionSettingsView.swift */; };
@@ -101,6 +104,7 @@
 		37DAB664A1350AF4E2FF1899 /* MacSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSettingsView.swift; sourceTree = "<group>"; };
 		38F097B838754068F8E20B7C /* RunLiveActivityController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunLiveActivityController.swift; sourceTree = "<group>"; };
 		3DC9D023E711273F25098195 /* MulticaRunLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticaRunLiveActivity.swift; sourceTree = "<group>"; };
+		48E03A3159A637455671B675 /* SearchHighlightStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchHighlightStyle.swift; sourceTree = "<group>"; };
 		50055265E02FE24ACA5BA34D /* LocalDaemonController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDaemonController.swift; sourceTree = "<group>"; };
 		547809DFB4144271F1E0C9F3 /* LocalDaemonStatusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDaemonStatusView.swift; sourceTree = "<group>"; };
 		5B218F8C7534B707CAB16D4D /* MulticaMenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticaMenuBarView.swift; sourceTree = "<group>"; };
@@ -117,6 +121,7 @@
 		9ECB36701438FD4B3852E4EE /* ReviewInboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewInboxView.swift; sourceTree = "<group>"; };
 		A2E7F1FA084EE80327F520FD /* LocalDaemonProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalDaemonProbe.swift; sourceTree = "<group>"; };
 		A50C89B2840988E05219B4B3 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		A71EFEA79F13F9435942AC0E /* SearchMatchTextRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchMatchTextRegistry.swift; sourceTree = "<group>"; };
 		AD601B72D8100CE9A79C913E /* GlobalHotKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalHotKey.swift; sourceTree = "<group>"; };
 		AEEE5431383A95607FCBACEB /* DispatchMulticaTaskIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DispatchMulticaTaskIntent.swift; sourceTree = "<group>"; };
 		B3684265B68BD49C6BCCAE95 /* MentionSuggestion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MentionSuggestion.swift; sourceTree = "<group>"; };
@@ -133,6 +138,7 @@
 		E788ADBBDCE257DD40E4DD81 /* ViewportVisibilityModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewportVisibilityModifier.swift; sourceTree = "<group>"; };
 		F1336C750D164D6B148DE627 /* InspectorContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorContent.swift; sourceTree = "<group>"; };
 		F3AFE13C509B54F7280DAFC1 /* StatusPillView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusPillView.swift; sourceTree = "<group>"; };
+		F59E9944AFF4A65F1D6D8953 /* ConversationSearchField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationSearchField.swift; sourceTree = "<group>"; };
 		F6785DB85546001E9EB43D2B /* QuickDispatchPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickDispatchPanel.swift; sourceTree = "<group>"; };
 		F99EE557E2E5D5E6DCE5ACAD /* MulticaRunAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticaRunAttributes.swift; sourceTree = "<group>"; };
 		FB73BB7E16D974F82DBDA4CF /* ReviewDiffContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewDiffContext.swift; sourceTree = "<group>"; };
@@ -201,10 +207,13 @@
 				0ED0705AC159ED9173411B80 /* AgentAvatarView.swift */,
 				02F022B2D6A0AF05AE9D38ED /* BlockerAlertCard.swift */,
 				0A028BF0DF7CECFCE0EB2B93 /* ChatBubbleView.swift */,
+				F59E9944AFF4A65F1D6D8953 /* ConversationSearchField.swift */,
 				C45EB029A09259CEC1135A36 /* LiveRunPillView.swift */,
 				B3684265B68BD49C6BCCAE95 /* MentionSuggestion.swift */,
 				633A5AFED3B302FBE5F1013A /* OmniComposerView.swift */,
 				25FC2F4772BEE05F76664FED /* ReviewGateCard.swift */,
+				48E03A3159A637455671B675 /* SearchHighlightStyle.swift */,
+				A71EFEA79F13F9435942AC0E /* SearchMatchTextRegistry.swift */,
 				F3AFE13C509B54F7280DAFC1 /* StatusPillView.swift */,
 				C59B92CEB5B9771DB30A67F9 /* StatusPresentation.swift */,
 				7BEA97D05036B08692D6F782 /* TerminalLogView.swift */,
@@ -473,6 +482,7 @@
 				50D9EFB29DAEBD06FE5E03E4 /* ChatBubbleView.swift in Sources */,
 				CEE711CE6178EC50C2453E3A /* CodeDiffView.swift in Sources */,
 				EDF6BE71551F6B6134708EE6 /* ConnectionSettingsView.swift in Sources */,
+				427908D1A68645EEC476EAA2 /* ConversationSearchField.swift in Sources */,
 				5A1091BD1284E63A0BCCBA04 /* ConversationView.swift in Sources */,
 				88218BB3F407D78AAC1BEDFD /* DesktopSplitShell.swift in Sources */,
 				5E42B559DBD1103CF52CEE83 /* DetailInspectorView.swift in Sources */,
@@ -506,6 +516,8 @@
 				417BFF6D7773131FFE4A0221 /* ReviewGateNotificationManager.swift in Sources */,
 				1D4A22F0A31D099B615740D9 /* ReviewInboxView.swift in Sources */,
 				952192CB81A265ADFD7C7570 /* RunLiveActivityController.swift in Sources */,
+				AEEF42D84C58EBE695313B8D /* SearchHighlightStyle.swift in Sources */,
+				E34115FF84CC481B6C968A92 /* SearchMatchTextRegistry.swift in Sources */,
 				7431E73F53D6EC12E69C9A21 /* ShellDeepLink.swift in Sources */,
 				FC2E0DA8EC9DAB5A06997C0E /* SidebarView.swift in Sources */,
 				919045F83715961B1B5AE031 /* StatusPillView.swift in Sources */,

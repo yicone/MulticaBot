@@ -70,6 +70,10 @@ public struct ChatMessageItem: Identifiable, Codable, Sendable, Hashable {
     public var taskId: String?
     public var wakeupId: String?
     public var quickActions: [ChatQuickAction]?
+    /// Multica issue comment id. Nil for chat messages, the issue description, and local cards.
+    public var sourceCommentId: String?
+    /// Direct parent comment id. Nil for a thread root.
+    public var parentCommentId: String?
 
     public init(
         id: UUID = UUID(),
@@ -80,7 +84,9 @@ public struct ChatMessageItem: Identifiable, Codable, Sendable, Hashable {
         messageKind: ChatMessageKind? = nil,
         taskId: String? = nil,
         wakeupId: String? = nil,
-        quickActions: [ChatQuickAction]? = nil
+        quickActions: [ChatQuickAction]? = nil,
+        sourceCommentId: String? = nil,
+        parentCommentId: String? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -91,6 +97,8 @@ public struct ChatMessageItem: Identifiable, Codable, Sendable, Hashable {
         self.taskId = taskId
         self.wakeupId = wakeupId
         self.quickActions = quickActions
+        self.sourceCommentId = sourceCommentId
+        self.parentCommentId = parentCommentId
     }
 
     public static func userPrompt(
@@ -100,7 +108,9 @@ public struct ChatMessageItem: Identifiable, Codable, Sendable, Hashable {
         attachments: [URL] = [],
         messageKind: ChatMessageKind? = nil,
         taskId: String? = nil,
-        wakeupId: String? = nil
+        wakeupId: String? = nil,
+        sourceCommentId: String? = nil,
+        parentCommentId: String? = nil
     ) -> ChatMessageItem {
         ChatMessageItem(
             id: id,
@@ -110,7 +120,9 @@ public struct ChatMessageItem: Identifiable, Codable, Sendable, Hashable {
             content: .userPrompt(text: text, attachments: attachments),
             messageKind: messageKind,
             taskId: taskId,
-            wakeupId: wakeupId
+            wakeupId: wakeupId,
+            sourceCommentId: sourceCommentId,
+            parentCommentId: parentCommentId
         )
     }
 
@@ -124,7 +136,9 @@ public struct ChatMessageItem: Identifiable, Codable, Sendable, Hashable {
         messageKind: ChatMessageKind? = nil,
         taskId: String? = nil,
         wakeupId: String? = nil,
-        quickActions: [ChatQuickAction]? = nil
+        quickActions: [ChatQuickAction]? = nil,
+        sourceCommentId: String? = nil,
+        parentCommentId: String? = nil
     ) -> ChatMessageItem {
         ChatMessageItem(
             id: id,
@@ -135,7 +149,9 @@ public struct ChatMessageItem: Identifiable, Codable, Sendable, Hashable {
             messageKind: messageKind,
             taskId: taskId,
             wakeupId: wakeupId,
-            quickActions: quickActions
+            quickActions: quickActions,
+            sourceCommentId: sourceCommentId,
+            parentCommentId: parentCommentId
         )
     }
 
