@@ -36,10 +36,12 @@ struct ConversationView: View {
     @State private var renameDraft = ""
     @State private var renameErrorMessage: String?
     @State private var isSearchBarPresented = false
-    @State private var searchQuery = ""
     @State private var searchState = ConversationSearchState()
     @State private var searchFocusRequestToken = 0
-    @State private var searchDebounceTask: Task<Void, Never>?
+    @State private var searchScanTask: Task<Void, Never>?
+    @State private var searchScanGeneration = 0
+    @State private var issueReplyTarget: IssueReplyTarget = .newThread
+    @State private var issueReplyTargetPinnedByUser = false
     @State private var scrollRequest: ConversationScrollRequest?
     @State private var scrollRequestCounter = 0
     @State private var outline: ConversationOutline = .empty()
@@ -114,10 +116,13 @@ struct ConversationView: View {
 
             if isSearchBarPresented {
                 ConversationSearchBar(
-                    query: $searchQuery,
                     counterText: searchState.counterText,
                     hasMatches: !searchState.matches.isEmpty,
                     focusRequestToken: searchFocusRequestToken,
+                    resetToken: searchFocusRequestToken,
+                    onCommittedQuery: { query in
+                        scheduleSearch(query: query)
+                    },
                     onPrevious: { navigateSearch(delta: -1) },
                     onNext: { navigateSearch(delta: 1) },
                     onDismiss: dismissSearch
@@ -156,6 +161,11 @@ struct ConversationView: View {
                         searchQuery: searchState.trimmedQuery,
                         activeSearchMatch: searchState.activeMatch,
                         matchedMessageIds: matchedMessageIds,
+                        onReplyToIssueThread: { rootCommentId in
+                            issueReplyTarget = .thread(rootCommentId: rootCommentId)
+                            issueReplyTargetPinnedByUser = true
+                            router.requestComposerFocus(for: thread.id)
+                        },
                         scrollRequest: scrollRequest,
                         outline: outline,
                         outlineActivity: outlineActivity,
@@ -333,9 +343,12 @@ struct ConversationView: View {
             // Selection paints before history hydration so a pin click does not wait on disk or JSON.
             let started = DesktopPerfLog.begin("session-switch")
             chatStore.selectThread(thread.id)
+            issueReplyTargetPinnedByUser = false
+            issueReplyTarget = .newThread
             DesktopPerfLog.end("session-switch", started)
             await Task.yield()
             await chatStore.loadMessages(for: thread.id)
+            refreshIssueReplyTarget(from: chatStore.displayedMessages(for: thread.id))
         }
         .onAppear {
             rebuildOutline(from: chatStore.displayedMessages(for: thread.id))
@@ -343,27 +356,10 @@ struct ConversationView: View {
         .onChange(of: outlineSyncToken) { _, _ in
             let latestMessages = chatStore.displayedMessages(for: thread.id)
             rebuildOutline(from: latestMessages)
-            if isSearchBarPresented && !searchQuery.isEmpty {
-                searchState.update(query: searchQuery, in: latestMessages)
+            if isSearchBarPresented && searchState.hasActiveQuery {
+                scheduleSearch(query: searchState.query, immediate: true)
             }
-        }
-        .onChange(of: searchQuery) { _, newQuery in
-            searchDebounceTask?.cancel()
-            let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                searchState.clear()
-                return
-            }
-            let threadId = thread.id
-            searchDebounceTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(150))
-                guard !Task.isCancelled else { return }
-                let latestMessages = chatStore.displayedMessages(for: threadId)
-                let active = searchState.update(query: newQuery, in: latestMessages)
-                if let active {
-                    requestScroll(to: active.messageId, anchor: .center)
-                }
-            }
+            refreshIssueReplyTarget(from: latestMessages)
         }
         .onChange(of: router.modalDismissalRequestCount) { _, _ in
             isShowingWebhookSheet = false
@@ -577,20 +573,73 @@ struct ConversationView: View {
             isSearchBarPresented = true
         }
         searchFocusRequestToken += 1
-        if !searchQuery.isEmpty {
-            let latestMessages = chatStore.displayedMessages(for: thread.id)
-            if let active = searchState.update(query: searchQuery, in: latestMessages) {
-                requestScroll(to: active.messageId, anchor: .center)
-            }
-        }
     }
 
     private func dismissSearch() {
         withAnimation(.snappy(duration: 0.18)) {
             isSearchBarPresented = false
         }
-        searchQuery = ""
+        searchScanTask?.cancel()
         searchState.clear()
+    }
+
+    private func scheduleSearch(query: String, immediate: Bool = false) {
+        searchScanTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            searchState.clear()
+            return
+        }
+        let threadId = thread.id
+        searchScanGeneration += 1
+        let generation = searchScanGeneration
+        searchScanTask = Task { @MainActor in
+            // The search field already debounces committed text by 200ms.
+            _ = immediate
+            guard !Task.isCancelled, generation == searchScanGeneration else { return }
+            let latestMessages = chatStore.displayedMessages(for: threadId)
+            let scanned = await Task.detached(priority: .userInitiated) {
+                var state = ConversationSearchState()
+                _ = state.update(query: query, in: latestMessages)
+                return state
+            }.value
+            guard !Task.isCancelled, generation == searchScanGeneration else { return }
+            searchState = scanned
+            if let active = searchState.activeMatch {
+                requestScroll(to: active.messageId, anchor: .center)
+                revealActiveSearchMatch(active)
+            }
+        }
+    }
+
+    private func revealActiveSearchMatch(_ match: ConversationSearchMatch) {
+        #if os(macOS)
+        let query = searchState.trimmedQuery
+        Task { @MainActor in
+            for _ in 0..<6 {
+                await Task.yield()
+                if SearchMatchTextRegistry.shared.reveal(
+                    messageId: match.messageId.uuidString,
+                    occurrenceIndex: match.occurrenceIndexInMessage,
+                    query: query
+                ) {
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+        }
+        #endif
+    }
+
+    private func refreshIssueReplyTarget(from messages: [ChatMessageItem]) {
+        guard thread.kind == .issue else { return }
+        let threads = IssueCommentThreads.threads(in: messages)
+        if case .thread(let root) = issueReplyTarget,
+           !threads.contains(where: { $0.rootCommentId == root }) {
+            issueReplyTargetPinnedByUser = false
+        }
+        guard !issueReplyTargetPinnedByUser else { return }
+        issueReplyTarget = IssueCommentThreads.defaultReplyTarget(in: messages)
     }
 
     private func navigateSearch(delta: Int) {
@@ -599,6 +648,7 @@ struct ConversationView: View {
             : searchState.previousMatch()
         if let target {
             requestScroll(to: target.messageId, anchor: .center)
+            revealActiveSearchMatch(target)
         }
     }
 
@@ -644,6 +694,17 @@ struct ConversationView: View {
                 )
             }
 
+            if thread.kind == .issue, pendingChangeRequest == nil {
+                IssueReplyTargetBanner(
+                    target: issueReplyTarget,
+                    threads: IssueCommentThreads.threads(in: chatStore.displayedMessages(for: thread.id)),
+                    onSelect: { target in
+                        issueReplyTarget = target
+                        issueReplyTargetPinnedByUser = true
+                    }
+                )
+            }
+
             Divider()
 
             OmniComposerView(
@@ -680,7 +741,15 @@ struct ConversationView: View {
                         )
                     } else {
                         // `sendPrompt` steers the active run when the thread is running.
-                        await chatStore.sendPrompt(draft, attachments: attachments, in: thread.id)
+                        let parentId = thread.kind == .issue
+                            ? IssueCommentThreads.parentCommentId(for: issueReplyTarget)
+                            : nil
+                        await chatStore.sendPrompt(
+                            draft,
+                            attachments: attachments,
+                            in: thread.id,
+                            parentCommentId: parentId
+                        )
                     }
                 }
             }
@@ -1152,6 +1221,7 @@ private struct MessageListView: View {
     let searchQuery: String
     let activeSearchMatch: ConversationSearchMatch?
     let matchedMessageIds: Set<UUID>
+    var onReplyToIssueThread: @MainActor @Sendable (String) -> Void = { _ in }
     let scrollRequest: ConversationScrollRequest?
     let outline: ConversationOutline
     let outlineActivity: OutlineScrollActivity
@@ -1175,6 +1245,17 @@ private struct MessageListView: View {
 
     private var visibleMessages: ArraySlice<ChatMessageItem> {
         historicalMessages[window.visibleRange(of: historicalMessages.count)]
+    }
+
+    private var issueThreadsByMessageId: [UUID: IssueCommentThread] {
+        guard thread.kind == .issue else { return [:] }
+        var map: [UUID: IssueCommentThread] = [:]
+        for commentThread in IssueCommentThreads.threads(in: historicalMessages) {
+            for id in commentThread.messageIds {
+                map[id] = commentThread
+            }
+        }
+        return map
     }
 
     private var timelineEntries: [ConversationTimelineEntry] {
@@ -1271,6 +1352,7 @@ private struct MessageListView: View {
                             let rowActiveOccurrence = activeSearchMatch?.messageId == item.id
                                 ? activeSearchMatch?.occurrenceIndexInMessage
                                 : nil
+                            issueThreadChrome(for: item, threadsByMessageId: issueThreadsByMessageId) {
                             #if os(macOS)
                             ChatMessageRow(
                                 item: item,
@@ -1289,8 +1371,6 @@ private struct MessageListView: View {
                                 }
                             )
                             .equatable()
-                            .id(entry.id)
-                            .zIndex(hoveredOptionMessageId == item.id ? 100 : 0)
                             #else
                             ChatMessageRow(
                                 item: item,
@@ -1302,7 +1382,11 @@ private struct MessageListView: View {
                                 activeSearchOccurrenceIndex: rowActiveOccurrence
                             )
                             .equatable()
+                            #endif
+                            }
                             .id(entry.id)
+                            #if os(macOS)
+                            .zIndex(hoveredOptionMessageId == item.id ? 100 : 0)
                             #endif
 
                         case .derivedProgress(let card):
@@ -1316,12 +1400,14 @@ private struct MessageListView: View {
 
                     StreamingTailMessageRow(
                         thread: thread,
+                        historicalMessages: historicalMessages,
                         chatStore: chatStore,
                         agentStore: agentStore,
                         router: router,
                         searchQuery: searchQuery,
                         activeSearchMatch: activeSearchMatch,
-                        matchedMessageIds: matchedMessageIds
+                        matchedMessageIds: matchedMessageIds,
+                        onReplyToIssueThread: onReplyToIssueThread
                     )
 
                     StreamingTailScrollObserver(
@@ -1491,6 +1577,48 @@ private struct MessageListView: View {
         }
     }
 
+    @ViewBuilder
+    private func issueThreadChrome<Content: View>(
+        for item: ChatMessageItem,
+        threadsByMessageId: [UUID: IssueCommentThread],
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if thread.kind == .issue, let commentThread = threadsByMessageId[item.id] {
+            let isRoot = commentThread.rootMessageId == item.id
+            let isLast = commentThread.messageIds.last == item.id
+            VStack(alignment: .leading, spacing: 6) {
+                if isRoot {
+                    IssueCommentThreadHeader(
+                        thread: commentThread,
+                        agent: commentThread.initiatorAgentId.flatMap { agentStore.agent(withId: $0) },
+                        onReply: { onReplyToIssueThread(commentThread.rootCommentId) }
+                    )
+                }
+                content()
+                    .padding(.leading, commentThread.messageIds.first == item.id ? 0 : 14)
+                    .environment(\.issueThreadRootCommentId, commentThread.rootCommentId)
+                    .environment(\.replyToIssueThread, onReplyToIssueThread)
+                if isLast {
+                    IssueThreadReplyFooter(
+                        rootCommentId: commentThread.rootCommentId,
+                        threadId: thread.id,
+                        chatStore: chatStore,
+                        historicalMessages: historicalMessages,
+                        onReply: { onReplyToIssueThread(commentThread.rootCommentId) }
+                    )
+                }
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        } else {
+            content()
+        }
+    }
+
     /// Reveals a page of earlier messages and keeps the reader on the message they were at.
     private func showEarlier(with proxy: ScrollViewProxy) {
         let firstVisibleId = visibleMessages.first.map { "msg:\($0.id.uuidString)" }
@@ -1502,15 +1630,46 @@ private struct MessageListView: View {
     }
 }
 
+/// Keeps the reply footer off a thread while that thread's agent reply is still streaming.
+private struct IssueThreadReplyFooter: View {
+    let rootCommentId: String
+    let threadId: String
+    let chatStore: ChatStore
+    let historicalMessages: [ChatMessageItem]
+    let onReply: () -> Void
+
+    var body: some View {
+        if !streamingTailContinuesThread {
+            Button(action: onReply) {
+                Label("回复此 Thread", systemImage: "arrowshape.turn.up.left")
+                    .font(.caption)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 8)
+        }
+    }
+
+    private var streamingTailContinuesThread: Bool {
+        guard let tail = chatStore.streamingTail(for: threadId) else { return false }
+        return IssueCommentThreads.thread(
+            containing: tail.id,
+            in: historicalMessages + [tail]
+        )?.rootCommentId == rootCommentId
+    }
+}
+
 /// Observes only the streaming tail so historical rows stay frozen while tokens arrive.
 private struct StreamingTailMessageRow: View {
     let thread: ChatThread
+    let historicalMessages: [ChatMessageItem]
     let chatStore: ChatStore
     let agentStore: AgentStore
     let router: MainShellRouter
     let searchQuery: String
     let activeSearchMatch: ConversationSearchMatch?
     let matchedMessageIds: Set<UUID>
+    var onReplyToIssueThread: @MainActor @Sendable (String) -> Void = { _ in }
 
     var body: some View {
         if let item = chatStore.streamingTail(for: thread.id) {
@@ -1518,7 +1677,7 @@ private struct StreamingTailMessageRow: View {
             let rowActiveOccurrence = activeSearchMatch?.messageId == item.id
                 ? activeSearchMatch?.occurrenceIndexInMessage
                 : nil
-            ChatMessageRow(
+            let row = ChatMessageRow(
                 item: item,
                 thread: thread,
                 chatStore: chatStore,
@@ -1529,6 +1688,36 @@ private struct StreamingTailMessageRow: View {
             )
             .equatable()
             .id("msg:\(item.id.uuidString)")
+
+            if thread.kind == .issue,
+               let commentThread = IssueCommentThreads.thread(
+                containing: item.id,
+                in: historicalMessages + [item]
+               ) {
+                VStack(alignment: .leading, spacing: 6) {
+                    row
+                        .padding(.leading, commentThread.messageIds.first == item.id ? 0 : 14)
+                        .environment(\.issueThreadRootCommentId, commentThread.rootCommentId)
+                        .environment(\.replyToIssueThread, onReplyToIssueThread)
+                    Button {
+                        onReplyToIssueThread(commentThread.rootCommentId)
+                    } label: {
+                        Label("回复此 Thread", systemImage: "arrowshape.turn.up.left")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 8)
+                }
+                .padding(.vertical, 4)
+                .padding(.horizontal, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+            } else {
+                row
+            }
         }
     }
 }
@@ -3950,15 +4139,18 @@ private struct UnanchoredWakeupsStrip: View {
 // MARK: - In-Conversation Search Bar
 
 private struct ConversationSearchBar: View {
-    @Binding var query: String
     let counterText: String
     let hasMatches: Bool
     let focusRequestToken: Int
+    let resetToken: Int
+    let onCommittedQuery: (String) -> Void
     let onPrevious: () -> Void
     let onNext: () -> Void
     let onDismiss: () -> Void
 
-    @FocusState private var isFieldFocused: Bool
+    @State private var draftQuery = ""
+    @State private var isComposing = false
+    @State private var debounceTask: Task<Void, Never>?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -3967,37 +4159,26 @@ private struct ConversationSearchBar: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                TextField("搜索当前会话消息…", text: $query)
-                    .textFieldStyle(.plain)
-                    #if os(iOS)
-                    .font(.callout)
-                    .submitLabel(.search)
-                    #else
-                    .font(.callout)
-                    #endif
-                    .focused($isFieldFocused)
-                    .onSubmit {
-                        onNext()
-                    }
-                    .onKeyPress(.escape) {
-                        onDismiss()
-                        return .handled
-                    }
-                    #if os(macOS)
-                    .onKeyPress(keys: [.return]) { press in
-                        if press.modifiers.contains(.shift) {
-                            onPrevious()
-                        } else {
-                            onNext()
+                ConversationSearchField(
+                    text: $draftQuery,
+                    focusRequestToken: focusRequestToken,
+                    onSubmit: onNext,
+                    onEscape: onDismiss,
+                    onShiftSubmit: onPrevious,
+                    onComposingChange: { composing in
+                        isComposing = composing
+                        if !composing {
+                            scheduleCommit()
                         }
-                        return .handled
                     }
-                    #endif
+                )
+                .frame(minHeight: 18)
 
-                if !query.isEmpty {
+                if !draftQuery.isEmpty {
                     Button {
-                        query = ""
-                        isFieldFocused = true
+                        draftQuery = ""
+                        debounceTask?.cancel()
+                        onCommittedQuery("")
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
@@ -4083,12 +4264,119 @@ private struct ConversationSearchBar: View {
         #else
         .background(.bar)
         #endif
-        .onAppear {
-            isFieldFocused = true
+        .onChange(of: draftQuery) { _, _ in
+            scheduleCommit()
         }
-        .onChange(of: focusRequestToken) { _, _ in
-            isFieldFocused = true
+        .onChange(of: resetToken) { _, _ in
+            draftQuery = ""
+            debounceTask?.cancel()
         }
+        .onDisappear {
+            debounceTask?.cancel()
+        }
+    }
+
+    private func scheduleCommit() {
+        debounceTask?.cancel()
+        guard !isComposing else { return }
+        let snapshot = draftQuery
+        debounceTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled, !isComposing else { return }
+            onCommittedQuery(snapshot)
+        }
+    }
+}
+
+private struct IssueCommentThreadHeader: View {
+    let thread: IssueCommentThread
+    let agent: AgentContact?
+    let onReply: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if thread.initiatorIsAgent {
+                AgentAvatarView(
+                    symbol: agent?.avatarSymbol ?? "sparkles",
+                    size: 16,
+                    avatarUrl: agent?.avatarUrl,
+                    avatarEmoji: agent?.avatarEmoji,
+                    agent: agent,
+                    enableHoverCard: false
+                )
+                Text(thread.initiatorName ?? agent?.name ?? "Agent")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("讨论")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Button("回复此 Thread", action: onReply)
+                .font(.caption)
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+        }
+        .padding(.horizontal, 4)
+    }
+}
+
+private struct IssueReplyTargetBanner: View {
+    let target: IssueReplyTarget
+    let threads: [IssueCommentThread]
+    let onSelect: (IssueReplyTarget) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(bannerText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            Menu {
+                ForEach(threads) { thread in
+                    Button(threadMenuTitle(thread)) {
+                        onSelect(.thread(rootCommentId: thread.rootCommentId))
+                    }
+                }
+                Divider()
+                Button("新建 Thread") {
+                    onSelect(.newThread)
+                }
+            } label: {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption)
+            }
+            .menuStyle(.borderlessButton)
+            .accessibilityLabel("切换回复目标")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.06))
+    }
+
+    private var bannerText: String {
+        switch target {
+        case .newThread:
+            return "＋ 新建 Thread（不会自动触发 Agent，如需触发请 @ 提及 Agent）"
+        case .thread(let root):
+            guard let thread = threads.first(where: { $0.rootCommentId == root }) else {
+                return "↩ 回复此 Thread"
+            }
+            if thread.initiatorIsAgent {
+                let name = thread.initiatorName ?? "Agent"
+                return "↩ 回复 \(name) 的 Thread（发送后将触发 \(name)）"
+            }
+            return "↩ 回复讨论 Thread（发送后不会自动触发 Agent）"
+        }
+    }
+
+    private func threadMenuTitle(_ thread: IssueCommentThread) -> String {
+        if thread.initiatorIsAgent {
+            return "回复 \(thread.initiatorName ?? "Agent") 的 Thread"
+        }
+        return "回复讨论 Thread"
     }
 }
 

@@ -101,6 +101,13 @@ public protocol MulticaServiceProtocol: Sendable {
         attachments: [URL],
         in threadId: String
     ) async throws -> AsyncStream<ChatStreamUpdate>
+
+    func sendMessage(
+        text: String,
+        attachments: [URL],
+        in threadId: String,
+        parentCommentId: String?
+    ) async throws -> AsyncStream<ChatStreamUpdate>
     func steerAgent(
         text: String,
         attachments: [URL],
@@ -160,6 +167,16 @@ public extension MulticaServiceProtocol {
     func fetchIssueThread(identifierOrId: String) async throws -> ChatThread? {
         _ = identifierOrId
         return nil
+    }
+
+    func sendMessage(
+        text: String,
+        attachments: [URL],
+        in threadId: String,
+        parentCommentId: String?
+    ) async throws -> AsyncStream<ChatStreamUpdate> {
+        _ = parentCommentId
+        return try await sendMessage(text: text, attachments: attachments, in: threadId)
     }
 }
 
@@ -1037,6 +1054,7 @@ struct WireCommentDTO: Decodable, Sendable {
     let author: WireCommentAuthorDTO?
     let content: String
     let type: String?
+    let parentId: String?
     let createdAt: Date?
 
     func toDomain(
@@ -1050,7 +1068,9 @@ struct WireCommentDTO: Decodable, Sendable {
             return ChatMessageItem.userPrompt(
                 id: messageId,
                 createdAt: timestamp,
-                text: content
+                text: content,
+                sourceCommentId: id,
+                parentCommentId: parentId
             )
         }
         let explicitAgentId = AgentContact.normalizedAgentId(authorId ?? agentId ?? author?.id)
@@ -1072,7 +1092,9 @@ struct WireCommentDTO: Decodable, Sendable {
             senderAgentId: resolvedAgentId,
             senderName: resolvedName,
             markdown: content,
-            isStreaming: false
+            isStreaming: false,
+            sourceCommentId: id,
+            parentCommentId: parentId
         )
     }
 }
@@ -1386,7 +1408,20 @@ private struct ChatMessagePostResponse: Decodable, Sendable {
 private struct IssueCommentPostBody: Encodable, Sendable {
     let content: String
     let type: String
+    let parentId: String?
     let steerTaskIds: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case content, type, parentId, steerTaskIds
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(content, forKey: .content)
+        try container.encode(type, forKey: .type)
+        try container.encodeIfPresent(parentId, forKey: .parentId)
+        try container.encodeIfPresent(steerTaskIds, forKey: .steerTaskIds)
+    }
 }
 
 private struct TaskSupplementPostBody: Encodable, Sendable {
@@ -2217,7 +2252,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             )
         }
 
-        return items.sorted { $0.createdAt < $1.createdAt }
+        return IssueCommentThreads.groupedTimeline(items.sorted { $0.createdAt < $1.createdAt })
     }
 
     private func fetchTaskLogLines(taskId: String) async -> [String] {
@@ -2253,14 +2288,21 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         text: String,
         attachments: [URL] = [],
         in threadId: String,
-        steer: Bool = false
+        steer: Bool = false,
+        parentCommentId: String? = nil
     ) async throws -> SendMessageResponse {
         let resolvedAttachments = await resolveOutgoingAttachments(attachments)
         let content = formattedContentWithAttachments(text: text, attachments: resolvedAttachments)
 
         if threadId.hasPrefix(ChatThread.issueIDPrefix) {
             let issueId = ChatThread.extractResourceId(from: threadId)
-            return try await postIssueComment(content: content, issueId: issueId, threadId: threadId, steerTaskIds: nil)
+            return try await postIssueComment(
+                content: content,
+                issueId: issueId,
+                threadId: threadId,
+                parentCommentId: parentCommentId,
+                steerTaskIds: nil
+            )
         }
 
         let sessionId = ChatThread.extractResourceId(from: threadId)
@@ -2318,7 +2360,22 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         attachments: [URL],
         in threadId: String
     ) async throws -> AsyncStream<ChatStreamUpdate> {
-        let response = try await postMessage(text: text, attachments: attachments, in: threadId, steer: false)
+        try await sendMessage(text: text, attachments: attachments, in: threadId, parentCommentId: nil)
+    }
+
+    public func sendMessage(
+        text: String,
+        attachments: [URL],
+        in threadId: String,
+        parentCommentId: String?
+    ) async throws -> AsyncStream<ChatStreamUpdate> {
+        let response = try await postMessage(
+            text: text,
+            attachments: attachments,
+            in: threadId,
+            steer: false,
+            parentCommentId: parentCommentId
+        )
         return AsyncStream { continuation in
             if let agentId = response.agentId {
                 continuation.yield(.agentStatusChanged(agentId: agentId, status: .running))
@@ -2381,6 +2438,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                             content: content,
                             issueId: issueId,
                             threadId: threadId,
+                            parentCommentId: nil,
                             steerTaskIds: [runId]
                         )
                         return SteerResponse(
@@ -2398,6 +2456,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
                 content: content,
                 issueId: issueId,
                 threadId: threadId,
+                parentCommentId: nil,
                 steerTaskIds: runId.map { [$0] }
             )
             return SteerResponse(
@@ -2446,12 +2505,14 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
         content: String,
         issueId: String,
         threadId: String,
+        parentCommentId: String?,
         steerTaskIds: [String]?
     ) async throws -> SendMessageResponse {
         let encodedIssue = encodePathSegment(issueId)
         let body = IssueCommentPostBody(
             content: content,
             type: "comment",
+            parentId: parentCommentId,
             steerTaskIds: steerTaskIds
         )
         let request = try await buildRequest(
@@ -2484,7 +2545,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
     ) async throws -> ReviewActionResponse {
         let cleanId = ChatThread.extractResourceId(from: issueId)
         if let note = nonEmpty(comment) {
-            _ = try await postIssueComment(content: note, issueId: cleanId, threadId: threadId, steerTaskIds: nil)
+            _ = try await postIssueComment(content: note, issueId: cleanId, threadId: threadId, parentCommentId: nil, steerTaskIds: nil)
         }
         let targetSlug = await resolveIssueStatusSlug(preferred: "done", category: "completed")
         try await updateIssueStatus(issueId: cleanId, statusSlug: targetSlug)
@@ -2499,7 +2560,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
     ) async throws -> ReviewActionResponse {
         let cleanId = ChatThread.extractResourceId(from: issueId)
         if let feedback = nonEmpty(comment) {
-            _ = try await postIssueComment(content: feedback, issueId: cleanId, threadId: threadId, steerTaskIds: nil)
+            _ = try await postIssueComment(content: feedback, issueId: cleanId, threadId: threadId, parentCommentId: nil, steerTaskIds: nil)
         }
         let targetSlug = await resolveIssueStatusSlug(preferred: "in_progress", category: "started")
         try await updateIssueStatus(issueId: cleanId, statusSlug: targetSlug)
@@ -2514,7 +2575,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
     ) async throws -> ReviewActionResponse {
         let cleanId = ChatThread.extractResourceId(from: issueId)
         if let note = nonEmpty(reason) {
-            _ = try await postIssueComment(content: note, issueId: cleanId, threadId: threadId, steerTaskIds: nil)
+            _ = try await postIssueComment(content: note, issueId: cleanId, threadId: threadId, parentCommentId: nil, steerTaskIds: nil)
         }
         let targetSlug = await resolveIssueStatusSlug(preferred: "cancelled", category: "canceled")
         try await updateIssueStatus(issueId: cleanId, statusSlug: targetSlug)
@@ -2528,7 +2589,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
     ) async throws {
         let cleanId = ChatThread.extractResourceId(from: issueId)
         let note = nonEmpty(comment) ?? "本轮审查已通过，暂保留 In Review 状态等待后续流转或合并。"
-        _ = try await postIssueComment(content: note, issueId: cleanId, threadId: threadId, steerTaskIds: nil)
+        _ = try await postIssueComment(content: note, issueId: cleanId, threadId: threadId, parentCommentId: nil, steerTaskIds: nil)
     }
 
     public func submitReviewDecision(
@@ -2620,6 +2681,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             content: "阻塞回复：\(option)",
             issueId: cleanIssueId,
             threadId: threadId,
+            parentCommentId: nil,
             steerTaskIds: nil
         )
         let lower = option.lowercased()
@@ -2659,6 +2721,7 @@ public final class MulticaAPIClient: MulticaServiceProtocol, Sendable {
             content: trimmed,
             issueId: cleanIssueId,
             threadId: threadId,
+            parentCommentId: nil,
             steerTaskIds: nil
         )
         let targetSlug = await resolveIssueStatusSlug(preferred: "in_progress", category: "started")

@@ -105,7 +105,7 @@ final class MulticaCoreTests: XCTestCase {
         XCTAssertEqual(agentStore.agents.count, 4)
         XCTAssertEqual(runtimeStore.runtimes.count, 3)
         XCTAssertEqual(runtimeStore.onlineRuntimeCount, 2)
-        XCTAssertEqual(chatStore.threads.count, 3)
+        XCTAssertEqual(chatStore.threads.count, 4)
         XCTAssertEqual(chatStore.selectedThreadId, "thread-lead")
         XCTAssertEqual(chatStore.pendingReviewCount, 1)
     }

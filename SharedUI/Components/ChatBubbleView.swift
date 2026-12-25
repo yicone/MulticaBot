@@ -18,6 +18,26 @@ extension EnvironmentValues {
     }
 }
 
+enum IssueThreadRootCommentIdKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
+enum ReplyToIssueThreadKey: EnvironmentKey {
+    static let defaultValue: (@MainActor @Sendable (String) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var issueThreadRootCommentId: String? {
+        get { self[IssueThreadRootCommentIdKey.self] }
+        set { self[IssueThreadRootCommentIdKey.self] = newValue }
+    }
+
+    var replyToIssueThread: (@MainActor @Sendable (String) -> Void)? {
+        get { self[ReplyToIssueThreadKey.self] }
+        set { self[ReplyToIssueThreadKey.self] = newValue }
+    }
+}
+
 enum SystemPasteboardCopy {
     static func copy(_ string: String) {
         #if os(macOS)
@@ -50,6 +70,8 @@ public struct ChatBubbleView: View, Equatable {
     public let messageId: String
 
     @Environment(\.quoteComposerText) private var quoteComposerText
+    @Environment(\.issueThreadRootCommentId) private var issueThreadRootCommentId
+    @Environment(\.replyToIssueThread) private var replyToIssueThread
     #if os(iOS)
     @State private var isSelectingText = false
     #endif
@@ -110,6 +132,13 @@ public struct ChatBubbleView: View, Equatable {
     public var body: some View {
         bubbleContent
             .contextMenu {
+                if let rootCommentId = issueThreadRootCommentId {
+                    Button {
+                        replyToIssueThread?(rootCommentId)
+                    } label: {
+                        Label("回复此 Thread", systemImage: "arrowshape.turn.up.left")
+                    }
+                }
                 Button {
                     quoteComposerText?(readableText)
                 } label: {
@@ -518,6 +547,7 @@ private struct MarkdownMessageBody: View, Equatable {
 
     var body: some View {
         let segments = renderSegments
+        let offsets = SearchOccurrenceLayout.offsets(for: segments, query: searchQuery)
         MarkdownColumnLayout(spacing: 6) {
             ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
                 let isLast = index == segments.count - 1
@@ -527,6 +557,7 @@ private struct MarkdownMessageBody: View, Equatable {
                     isAnimatingCaret: isAnimatingCaret,
                     searchQuery: searchQuery,
                     activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                    occurrenceOffset: offsets.indices.contains(index) ? offsets[index] : 0,
                     isUserBubble: isUserBubble,
                     messageId: messageId,
                     segmentIndex: index,
@@ -562,12 +593,55 @@ private struct MarkdownMessageBody: View, Equatable {
     }
 }
 
+/// Occurrence index of the first match inside each rendered segment.
+@MainActor
+private enum SearchOccurrenceLayout {
+    static func offsets(for segments: [MarkdownRenderSegment], query: String) -> [Int] {
+        var offsets: [Int] = []
+        var running = 0
+        for segment in segments {
+            offsets.append(running)
+            running += ConversationSearchHighlight.occurrenceCount(in: plainText(segment), query: query)
+        }
+        return offsets
+    }
+
+    static func plainText(_ segment: MarkdownRenderSegment) -> String {
+        switch segment {
+        case .prose(let blocks):
+            return prosePlainText(blocks)
+        case .codeBlock(_, let code):
+            return code
+        case .table(let headers, _, let rows):
+            return (headers + rows.flatMap { $0 }).joined(separator: "\n")
+        case .image:
+            return ""
+        }
+    }
+
+    private static func prosePlainText(_ blocks: [MarkdownBlock]) -> String {
+        blocks.map { block in
+            switch block {
+            case .heading(_, let text), .paragraph(let text):
+                return String(InlineMarkdown.attributed(text).characters)
+            case .unorderedList(let items), .orderedList(let items):
+                return items.map { String(InlineMarkdown.attributed($0.text).characters) }.joined(separator: "\n")
+            case .blockquote(let inner):
+                return prosePlainText(inner)
+            default:
+                return ""
+            }
+        }.joined(separator: "\n")
+    }
+}
+
 private struct MarkdownSegmentView: View {
     let segment: MarkdownRenderSegment
     let showsCaret: Bool
     let isAnimatingCaret: Bool
     let searchQuery: String
     let activeSearchOccurrenceIndex: Int?
+    let occurrenceOffset: Int
     let isUserBubble: Bool
     let messageId: String
     let segmentIndex: Int
@@ -582,6 +656,7 @@ private struct MarkdownSegmentView: View {
                 isAnimatingCaret: isAnimatingCaret,
                 searchQuery: searchQuery,
                 activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                occurrenceOffset: occurrenceOffset,
                 isUserBubble: isUserBubble,
                 messageId: messageId,
                 segmentIndex: segmentIndex,
@@ -594,8 +669,9 @@ private struct MarkdownSegmentView: View {
                 code: code,
                 searchQuery: searchQuery,
                 activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
-                occurrenceOffset: 0,
-                isUserBubble: isUserBubble
+                occurrenceOffset: occurrenceOffset,
+                isUserBubble: isUserBubble,
+                messageId: messageId
             )
 
         case .table(let headers, let alignments, let rows):
@@ -603,7 +679,10 @@ private struct MarkdownSegmentView: View {
                 headers: headers,
                 alignments: alignments,
                 rows: rows,
-                isUserBubble: isUserBubble
+                isUserBubble: isUserBubble,
+                searchQuery: searchQuery,
+                activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                occurrenceOffset: occurrenceOffset
             )
 
         case .image(let node):
@@ -618,6 +697,7 @@ private struct CoalescedProseView: View {
     let isAnimatingCaret: Bool
     let searchQuery: String
     let activeSearchOccurrenceIndex: Int?
+    let occurrenceOffset: Int
     let isUserBubble: Bool
     let messageId: String
     let segmentIndex: Int
@@ -630,8 +710,14 @@ private struct CoalescedProseView: View {
             let base = CoalescedProseBuilder.swiftAttributed(
                 blocks: blocks,
                 isUserBubble: isUserBubble,
-                searchQuery: searchQuery,
-                activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
+                searchQuery: "",
+                activeSearchOccurrenceIndex: nil
+            ).applyingSearchHighlight(
+                query: searchQuery,
+                occurrenceOffset: occurrenceOffset,
+                activeOccurrenceIndex: activeSearchOccurrenceIndex,
+                isUserBubble: isUserBubble,
+                isDark: colorScheme == .dark
             )
             TimelineView(.animation(minimumInterval: 0.5, paused: !isAnimatingCaret)) { context in
                 let isVisible = !isAnimatingCaret || Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
@@ -647,7 +733,7 @@ private struct CoalescedProseView: View {
                 let source = CoalescedProseBuilder.plainFingerprint(blocks)
                 let key = MessageProseCacheKey.make(
                     messageId: messageId.isEmpty ? source : messageId,
-                    markdown: source + "\u{1e}" + searchQuery + "\u{1e}" + String(activeSearchOccurrenceIndex ?? -1) + "\u{1e}" + (isUserBubble ? "u" : "a"),
+                    markdown: source + "\u{1e}" + (isUserBubble ? "u" : "a"),
                     colorScheme: appearance,
                     containerWidth: 0,
                     segmentIndex: segmentIndex
@@ -662,10 +748,14 @@ private struct CoalescedProseView: View {
                         blocks: blocks,
                         key: key,
                         isUserBubble: isUserBubble,
-                        searchQuery: searchQuery,
-                        activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
+                        searchQuery: "",
+                        activeSearchOccurrenceIndex: nil
                     ),
-                    alreadyStyled: true
+                    alreadyStyled: true,
+                    searchQuery: searchQuery,
+                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                    occurrenceOffset: occurrenceOffset,
+                    highlightMessageId: messageId
                 )
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -674,8 +764,14 @@ private struct CoalescedProseView: View {
                     CoalescedProseBuilder.swiftAttributed(
                         blocks: blocks,
                         isUserBubble: isUserBubble,
-                        searchQuery: searchQuery,
-                        activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
+                        searchQuery: "",
+                        activeSearchOccurrenceIndex: nil
+                    ).applyingSearchHighlight(
+                        query: searchQuery,
+                        occurrenceOffset: occurrenceOffset,
+                        activeOccurrenceIndex: activeSearchOccurrenceIndex,
+                        isUserBubble: isUserBubble,
+                        isDark: colorScheme == .dark
                     )
                 )
                 .font(.body)
@@ -688,8 +784,14 @@ private struct CoalescedProseView: View {
                 CoalescedProseBuilder.swiftAttributed(
                     blocks: blocks,
                     isUserBubble: isUserBubble,
-                    searchQuery: searchQuery,
-                    activeSearchOccurrenceIndex: activeSearchOccurrenceIndex
+                    searchQuery: "",
+                    activeSearchOccurrenceIndex: nil
+                ).applyingSearchHighlight(
+                    query: searchQuery,
+                    occurrenceOffset: occurrenceOffset,
+                    activeOccurrenceIndex: activeSearchOccurrenceIndex,
+                    isUserBubble: isUserBubble,
+                    isDark: colorScheme == .dark
                 )
             )
             .font(.body)
@@ -1223,6 +1325,10 @@ private struct MarkdownTableView: View {
     let alignments: [MarkdownTableAlignment]
     let rows: [[String]]
     let isUserBubble: Bool
+    var searchQuery: String = ""
+    var activeSearchOccurrenceIndex: Int? = nil
+    var occurrenceOffset: Int = 0
+    @Environment(\.colorScheme) private var colorScheme
 
     private var columnCount: Int {
         max(headers.count, rows.map(\.count).max() ?? 0, 1)
@@ -1259,6 +1365,7 @@ private struct MarkdownTableView: View {
                     cell(
                         col < headers.count ? headers[col] : "",
                         column: col,
+                        row: nil,
                         columnWidth: columnWidth,
                         isHeader: true,
                         fill: headerFill
@@ -1277,6 +1384,7 @@ private struct MarkdownTableView: View {
                         cell(
                             col < row.count ? row[col] : "",
                             column: col,
+                            row: rowIdx,
                             columnWidth: columnWidth,
                             isHeader: false,
                             fill: rowIdx.isMultiple(of: 2) ? Color.clear : zebra
@@ -1295,14 +1403,22 @@ private struct MarkdownTableView: View {
     private func cell(
         _ text: String,
         column: Int,
+        row: Int?,
         columnWidth: CGFloat,
         isHeader: Bool,
         fill: Color
     ) -> some View {
         let source = ProseSoftBreak.insertingOpportunities(in: text)
-        let attributed = isUserBubble
+        let base = isUserBubble
             ? InlineMarkdown.attributedForUserBubble(source)
             : InlineMarkdown.attributed(source)
+        let attributed = base.applyingSearchHighlight(
+            query: searchQuery,
+            occurrenceOffset: occurrenceOffset + precedingCellMatches(row: row, column: column),
+            activeOccurrenceIndex: activeSearchOccurrenceIndex,
+            isUserBubble: isUserBubble,
+            isDark: colorScheme == .dark
+        )
         return Text(attributed)
             .font(isHeader ? .caption.weight(.semibold) : .caption)
             .multilineTextAlignment(textAlignment(for: column))
@@ -1311,6 +1427,31 @@ private struct MarkdownTableView: View {
             .padding(.vertical, isHeader ? 6 : 5)
             .frame(width: columnWidth, alignment: frameAlignment(for: column))
             .background(fill)
+    }
+
+    private func precedingCellMatches(row: Int?, column: Int) -> Int {
+        var count = 0
+        if row == nil {
+            for col in 0..<column where col < headers.count {
+                count += ConversationSearchHighlight.occurrenceCount(in: headers[col], query: searchQuery)
+            }
+            return count
+        }
+        for header in headers {
+            count += ConversationSearchHighlight.occurrenceCount(in: header, query: searchQuery)
+        }
+        guard let row else { return count }
+        for rowIndex in 0..<row where rowIndex < rows.count {
+            for cellText in rows[rowIndex] {
+                count += ConversationSearchHighlight.occurrenceCount(in: cellText, query: searchQuery)
+            }
+        }
+        if row < rows.count {
+            for col in 0..<column where col < rows[row].count {
+                count += ConversationSearchHighlight.occurrenceCount(in: rows[row][col], query: searchQuery)
+            }
+        }
+        return count
     }
 
     private func textAlignment(for col: Int) -> TextAlignment {
@@ -1617,6 +1758,10 @@ private struct SelectableProseBlock: NSViewRepresentable {
     var monospaced: Bool = false
     var prebuiltStyled: NSAttributedString? = nil
     var alreadyStyled: Bool = false
+    var searchQuery: String = ""
+    var activeSearchOccurrenceIndex: Int? = nil
+    var occurrenceOffset: Int = 0
+    var highlightMessageId: String = ""
     @Environment(\.quoteComposerText) private var quoteComposerText
     @Environment(\.colorScheme) private var colorScheme
 
@@ -1674,6 +1819,14 @@ private struct SelectableProseBlock: NSViewRepresentable {
         } else if appearanceChanged {
             textView.applyDynamicTextColors()
         }
+        textView.applySearchHighlights(
+            query: searchQuery,
+            occurrenceOffset: occurrenceOffset,
+            activeOccurrenceIndex: activeSearchOccurrenceIndex,
+            isUserBubble: isLightText,
+            isDark: colorScheme == .dark,
+            messageId: highlightMessageId
+        )
         textView.applyContainerWidth(textView.bounds.width)
     }
 
@@ -1782,6 +1935,51 @@ private final class SelectableProseNSTextView: NSTextView {
         superview?.scrollWheel(with: event)
     }
 
+    func applySearchHighlights(
+        query: String,
+        occurrenceOffset: Int,
+        activeOccurrenceIndex: Int?,
+        isUserBubble: Bool,
+        isDark: Bool,
+        messageId: String
+    ) {
+        guard let layoutManager, let storage = textStorage else { return }
+        let full = NSRange(location: 0, length: storage.length)
+        layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: full)
+        layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: full)
+        let spans = ConversationSearchHighlight.spans(
+            in: storage.string,
+            query: query,
+            occurrenceOffset: occurrenceOffset,
+            activeOccurrenceIndex: activeOccurrenceIndex
+        )
+        for span in spans where NSMaxRange(span.range) <= storage.length {
+            layoutManager.addTemporaryAttribute(
+                .backgroundColor,
+                value: SearchHighlightStyle.nsBackground(
+                    isActive: span.isActive,
+                    isUserBubble: isUserBubble,
+                    isDark: isDark
+                ),
+                forCharacterRange: span.range
+            )
+            if isUserBubble || span.isActive {
+                layoutManager.addTemporaryAttribute(
+                    .foregroundColor,
+                    value: SearchHighlightStyle.nsForeground(isUserBubble: isUserBubble),
+                    forCharacterRange: span.range
+                )
+            }
+        }
+        needsDisplay = true
+        SearchMatchTextRegistry.shared.register(
+            textView: self,
+            messageId: messageId,
+            occurrenceOffset: occurrenceOffset,
+            query: query
+        )
+    }
+
     func applyDynamicTextColors() {
         let body: NSColor = isLightText ? .white : .labelColor
         textColor = body
@@ -1877,6 +2075,21 @@ private struct ProseText: View, Equatable {
     var fontWeight: Font.Weight? = nil
     var pointSize: CGFloat = 13
     var emphasized: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    nonisolated static func == (lhs: ProseText, rhs: ProseText) -> Bool {
+        lhs.source == rhs.source
+            && lhs.showsCaret == rhs.showsCaret
+            && lhs.isAnimatingCaret == rhs.isAnimatingCaret
+            && lhs.searchQuery == rhs.searchQuery
+            && lhs.activeSearchOccurrenceIndex == rhs.activeSearchOccurrenceIndex
+            && lhs.occurrenceOffset == rhs.occurrenceOffset
+            && lhs.isUserBubble == rhs.isUserBubble
+            && lhs.font == rhs.font
+            && lhs.fontWeight == rhs.fontWeight
+            && lhs.pointSize == rhs.pointSize
+            && lhs.emphasized == rhs.emphasized
+    }
 
     var body: some View {
         if showsCaret {
@@ -1894,11 +2107,14 @@ private struct ProseText: View, Equatable {
         } else {
             #if os(macOS)
             SelectableProseBlock(
-                attributed: renderedAttributed,
-                cacheKey: "\(source)\u{1e}\(searchQuery)\u{1e}\(activeSearchOccurrenceIndex ?? -1)\u{1e}\(isUserBubble)",
+                attributed: unhighlightedAttributed,
+                cacheKey: "\(source)\u{1e}\(isUserBubble)",
                 pointSize: pointSize,
                 emphasized: emphasized || fontWeight == .semibold || fontWeight == .bold,
-                isLightText: isUserBubble
+                isLightText: isUserBubble,
+                searchQuery: searchQuery,
+                activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                occurrenceOffset: occurrenceOffset
             )
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1913,18 +2129,20 @@ private struct ProseText: View, Equatable {
         }
     }
 
-    private var renderedAttributed: AttributedString {
-        let base = isUserBubble
+    private var unhighlightedAttributed: AttributedString {
+        isUserBubble
             ? InlineMarkdown.attributedForUserBubble(source)
             : InlineMarkdown.attributed(source)
-        guard !searchQuery.isEmpty else { return base }
-        return InlineMarkdown.applySearchHighlight(
-            to: base,
+    }
+
+    private var renderedAttributed: AttributedString {
+        unhighlightedAttributed.applyingSearchHighlight(
             query: searchQuery,
-            activeOccurrenceIndex: activeSearchOccurrenceIndex,
             occurrenceOffset: occurrenceOffset,
-            isUserBubble: isUserBubble
-        ).attributed
+            activeOccurrenceIndex: activeSearchOccurrenceIndex,
+            isUserBubble: isUserBubble,
+            isDark: colorScheme == .dark
+        )
     }
 
     private var renderedStreamingAttributed: AttributedString {
@@ -1949,8 +2167,10 @@ private struct CodeBlockText: View, Equatable {
     let activeSearchOccurrenceIndex: Int?
     let occurrenceOffset: Int
     var isUserBubble: Bool = false
+    var messageId: String = ""
 
     @State private var didCopy = false
+    @Environment(\.colorScheme) private var colorScheme
 
     nonisolated static func == (lhs: CodeBlockText, rhs: CodeBlockText) -> Bool {
         lhs.language == rhs.language
@@ -1959,6 +2179,7 @@ private struct CodeBlockText: View, Equatable {
             && lhs.activeSearchOccurrenceIndex == rhs.activeSearchOccurrenceIndex
             && lhs.occurrenceOffset == rhs.occurrenceOffset
             && lhs.isUserBubble == rhs.isUserBubble
+            && lhs.messageId == rhs.messageId
     }
 
     private var languageLabel: String {
@@ -1967,15 +2188,13 @@ private struct CodeBlockText: View, Equatable {
     }
 
     private var renderedCode: AttributedString {
-        let base = AttributedString(code)
-        guard !searchQuery.isEmpty else { return base }
-        return InlineMarkdown.applySearchHighlight(
-            to: base,
+        AttributedString(code).applyingSearchHighlight(
             query: searchQuery,
-            activeOccurrenceIndex: activeSearchOccurrenceIndex,
             occurrenceOffset: occurrenceOffset,
-            isUserBubble: isUserBubble
-        ).attributed
+            activeOccurrenceIndex: activeSearchOccurrenceIndex,
+            isUserBubble: isUserBubble,
+            isDark: colorScheme == .dark
+        )
     }
 
     var body: some View {
@@ -2005,12 +2224,16 @@ private struct CodeBlockText: View, Equatable {
             .padding(.bottom, 2)
             #if os(macOS)
             SelectableProseBlock(
-                attributed: renderedCode,
-                cacheKey: "code:\(code)\u{1e}\(searchQuery)\u{1e}\(activeSearchOccurrenceIndex ?? -1)",
+                attributed: AttributedString(code),
+                cacheKey: "code:\(code)",
                 pointSize: 12,
                 emphasized: false,
                 isLightText: isUserBubble,
-                monospaced: true
+                monospaced: true,
+                searchQuery: searchQuery,
+                activeSearchOccurrenceIndex: activeSearchOccurrenceIndex,
+                occurrenceOffset: occurrenceOffset,
+                highlightMessageId: messageId
             )
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
