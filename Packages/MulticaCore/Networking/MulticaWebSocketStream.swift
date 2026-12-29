@@ -738,13 +738,16 @@ public enum MulticaWebSocketEventDecoder: Sendable {
             stringValue(commentDict["author_name"] ?? authorDict?["name"] ?? payload["author_name"])
         )
         let createdAt = stringValue(commentDict["created_at"]).flatMap(MulticaJSONCoding.parseISO8601) ?? Date()
+        let parentCommentId = stringValue(commentDict["parent_id"] ?? commentDict["parentId"])
 
         let item: ChatMessageItem
         if authorType == "member" || authorType == "user" {
             item = ChatMessageItem.userPrompt(
                 id: MulticaIdentifierNormalizer.uuid(from: commentId),
                 createdAt: createdAt,
-                text: content
+                text: content,
+                sourceCommentId: commentId,
+                parentCommentId: parentCommentId
             )
         } else {
             item = ChatMessageItem.agentText(
@@ -753,7 +756,9 @@ public enum MulticaWebSocketEventDecoder: Sendable {
                 senderAgentId: authorId,
                 senderName: authorName,
                 markdown: content,
-                isStreaming: false
+                isStreaming: false,
+                sourceCommentId: commentId,
+                parentCommentId: parentCommentId
             )
         }
         return [.messageUpserted(threadId: threadId, message: item)]

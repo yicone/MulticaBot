@@ -72,10 +72,35 @@ public struct ConversationSearchState: Equatable, Sendable {
         return "\(activeIndex + 1) / \(matches.count)"
     }
 
+    /// The one focused hit of this conversation.
+    public var focus: ConversationSearchFocus? {
+        guard hasActiveQuery, let activeMatch else { return nil }
+        return ConversationSearchFocus(activeMatch)
+    }
+
     /// Returns the active occurrence index within `messageId` if it holds the currently active hit.
     public func activeOccurrenceIndex(for messageId: UUID) -> Int? {
-        guard let activeMatch, activeMatch.messageId == messageId else { return nil }
-        return activeMatch.occurrenceIndexInMessage
+        focus?.activeOccurrenceIndex(for: messageId)
+    }
+
+    /// Highlight inputs for one message row. Unmatched rows always resolve to `.none`.
+    public func rowHighlight(for messageId: UUID) -> ConversationSearchRowHighlight {
+        ConversationSearchRowHighlight.resolve(
+            messageId: messageId,
+            query: trimmedQuery,
+            isMatched: hasMatch(in: messageId),
+            focus: focus
+        )
+    }
+
+    /// Adopts a background scan. A rescan of the same query keeps the focused hit.
+    public mutating func adopt(_ scanned: ConversationSearchState) {
+        let previous = self
+        self = scanned
+        guard previous.query == scanned.query,
+              let previousId = previous.activeMatch?.id,
+              let preserved = matches.firstIndex(where: { $0.id == previousId }) else { return }
+        activeIndex = preserved
     }
 
     public func hasMatch(in messageId: UUID) -> Bool {
@@ -168,17 +193,9 @@ public enum ConversationSearchEngine: Sendable {
             if let webhook = MessageRenderCache.shared.webhookEnvelope(for: text) {
                 return "\(webhook.source) · \(webhook.summary)"
             }
-            return plainInlineMarkdownText(text)
+            return renderedMarkdownText(text)
         case .agentText(let markdown, _):
-            let segments = MessageRenderCache.parseMarkdownSegments(markdown)
-            return segments.map { segment in
-                switch segment {
-                case .prose(let prose):
-                    return plainInlineMarkdownText(prose)
-                case .code(let code):
-                    return code
-                }
-            }.joined(separator: "\n")
+            return renderedMarkdownText(markdown)
         case .liveRunStatus(_, let currentStep, _, _, _):
             return currentStep
         case .reviewGate(_, let title, _, _, _, let summary, _):
@@ -190,6 +207,29 @@ public enum ConversationSearchEngine: Sendable {
         case .wakeupDivider(_, let title):
             return title ?? ""
         }
+    }
+
+    /// UTF-16 ranges of every rendered match, keyed by message id.
+    public static func matchRangesByMessage(
+        query: String,
+        in messages: [ChatMessageItem]
+    ) -> [UUID: [NSRange]] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return [:] }
+        var result: [UUID: [NSRange]] = [:]
+        for item in messages {
+            let rendered = renderedSearchableText(for: item)
+            let spans = ConversationSearchHighlight.spans(
+                in: rendered,
+                query: needle,
+                occurrenceOffset: 0,
+                activeOccurrenceIndex: nil
+            )
+            if !spans.isEmpty {
+                result[item.id] = spans.map(\.range)
+            }
+        }
+        return result
     }
 
     /// Finds all non-overlapping, case-insensitive ranges of `query` in `text`.
@@ -279,7 +319,9 @@ public enum ConversationSearchEngine: Sendable {
             }
 
             let rendered = renderedSearchableText(for: item)
-            let renderedRanges = matchRanges(of: needle, in: rendered)
+            let renderedRanges = ConversationSearchHighlight.spans(in: rendered, query: needle).map { span in
+                Range(span.range, in: rendered) ?? rendered.startIndex..<rendered.startIndex
+            }
             if !renderedRanges.isEmpty {
                 for (occurrenceIndex, range) in renderedRanges.enumerated() {
                     results.append(
@@ -311,6 +353,48 @@ public enum ConversationSearchEngine: Sendable {
 
     private static func plainInlineMarkdownText(_ source: String) -> String {
         MessageRenderCache.shared.plainInlineMarkdown(for: source)
+    }
+
+    /// Plain text in the same order the bubble renders: prose, code, then table cells.
+    static func renderedMarkdownText(_ markdown: String) -> String {
+        let segments = MessageRenderCache.shared.coalescedSegments(for: markdown)
+        return segments.map(renderedSegmentText).joined(separator: "\n")
+    }
+
+    /// Plain text of one rendered segment, excluding decorative list markers.
+    public static func renderedSegmentText(_ segment: MarkdownRenderSegment) -> String {
+        switch segment {
+        case .prose(let blocks):
+            return plainText(from: blocks)
+        case .codeBlock(_, let code):
+            return code
+        case .table(let headers, _, let rows):
+            let cells = headers + rows.flatMap { $0 }
+            return cells.map(plainInlineMarkdownText).joined(separator: "\n")
+        case .image(let node):
+            return node.alt
+        }
+    }
+
+    private static func plainText(from blocks: [MarkdownBlock]) -> String {
+        blocks.map { block in
+            switch block {
+            case .heading(_, let text), .paragraph(let text):
+                return plainInlineMarkdownText(text)
+            case .unorderedList(let items), .orderedList(let items):
+                return items.map { plainInlineMarkdownText($0.text) }.joined(separator: "\n")
+            case .blockquote(let inner):
+                return plainText(from: inner)
+            case .thematicBreak:
+                return ""
+            case .codeBlock(_, let code):
+                return code
+            case .table(let headers, _, let rows):
+                return (headers + rows.flatMap { $0 }).map(plainInlineMarkdownText).joined(separator: "\n")
+            case .image(let node):
+                return node.alt
+            }
+        }.joined(separator: "\n")
     }
 
     private static func makeSnippet(in text: String, around range: Range<String.Index>) -> String {

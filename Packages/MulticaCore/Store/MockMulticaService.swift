@@ -178,6 +178,17 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
             unreadCount: 2,
             lastActivityAt: referenceDate.addingTimeInterval(-900)
         ),
+        ChatThread(
+            id: "issue:ISS-CONTENT",
+            title: "爱买 AI 内容板块设计探讨",
+            isGroup: false,
+            kind: .issue,
+            participants: [sampleAgents[0]],
+            activeIssueId: "ISS-CONTENT",
+            issueIdentifier: "ISS-CONTENT",
+            unreadCount: 0,
+            lastActivityAt: referenceDate.addingTimeInterval(-1200)
+        ),
     ]
 
     private static let authDiffStats = MockDiffLibrary.stats(forIssueId: MockDiffLibrary.authIssueId)
@@ -234,6 +245,26 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
                     deletions: authDiffStats.deletions,
                     summary: "Adds a configurable timeout guard, exponential retry backoff with jitter, and timeout/retry test cases.",
                     status: .pending
+                ),
+            ]
+
+        case "issue:ISS-CONTENT":
+            return [
+                .agentText(
+                    id: deterministicUUID("20000000-0000-0000-0000-000000000031"),
+                    createdAt: referenceDate.addingTimeInterval(-80),
+                    senderAgentId: "agent-lead",
+                    senderName: "Lead Bot",
+                    markdown: "内容板块先分成选题、撰写和发布三段。内容板块的验收标准需要单独列出来。",
+                    sourceCommentId: "c-content-root",
+                    parentCommentId: nil
+                ),
+                .userPrompt(
+                    id: deterministicUUID("20000000-0000-0000-0000-000000000032"),
+                    createdAt: referenceDate.addingTimeInterval(-50),
+                    text: "内容板块的发布节奏按周更，先不要改选题流程。",
+                    sourceCommentId: "c-content-reply",
+                    parentCommentId: "c-content-root"
                 ),
             ]
 
@@ -424,6 +455,22 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
             ]
         case "issue:INFRA-209":
             return [
+                .agentText(
+                    id: deterministicUUID("30000000-0000-0000-0000-000000000010"),
+                    createdAt: referenceDate.addingTimeInterval(-200),
+                    senderAgentId: "agent-k8s-op",
+                    senderName: "K8s Operator",
+                    markdown: "Ingress 升级方案已经整理好，内容板块包括灰度权重、回滚快照和验收检查。",
+                    sourceCommentId: "c-infra-root",
+                    parentCommentId: nil
+                ),
+                .userPrompt(
+                    id: deterministicUUID("30000000-0000-0000-0000-000000000012"),
+                    createdAt: referenceDate.addingTimeInterval(-160),
+                    text: "先按 10% 灰度推进，内容板块里的回滚步骤请保留。",
+                    sourceCommentId: "c-infra-reply",
+                    parentCommentId: "c-infra-root"
+                ),
                 .reviewGate(
                     id: deterministicUUID("30000000-0000-0000-0000-000000000011"),
                     createdAt: referenceDate.addingTimeInterval(-120),
@@ -553,6 +600,15 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
         attachments: [URL],
         in threadId: String
     ) async throws -> AsyncStream<ChatStreamUpdate> {
+        try await sendMessage(text: text, attachments: attachments, in: threadId, parentCommentId: nil)
+    }
+
+    public func sendMessage(
+        text: String,
+        attachments: [URL],
+        in threadId: String,
+        parentCommentId: String?
+    ) async throws -> AsyncStream<ChatStreamUpdate> {
         let trimmedPrompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachmentCount = attachments.count
         let delay = stepDelayNanoseconds
@@ -588,12 +644,15 @@ public struct MockMulticaService: MulticaServiceProtocol, Sendable {
 
                 continuation.yield(.agentStatusChanged(agentId: agentId, status: .running))
 
+                let issueReplyParent = threadId.hasPrefix(ChatThread.issueIDPrefix) ? parentCommentId : nil
                 let initialReply = ChatMessageItem.agentText(
                     id: replyMessageId,
                     senderAgentId: agentId,
                     senderName: agentName,
                     markdown: "On it — analyzing your request",
-                    isStreaming: true
+                    isStreaming: true,
+                    sourceCommentId: threadId.hasPrefix(ChatThread.issueIDPrefix) ? "mock-\(replyMessageId.uuidString)" : nil,
+                    parentCommentId: issueReplyParent
                 )
                 continuation.yield(.upsertMessage(initialReply))
 

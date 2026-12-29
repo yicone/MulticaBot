@@ -140,19 +140,7 @@ enum InlineMarkdown {
     /// bubbles so intermediate growing prefixes do not bloat memory.
     static func attributedUncached(_ source: String) -> AttributedString {
         guard !source.isEmpty else { return AttributedString() }
-        let prepared = MarkdownInlineRepair.isolateFences(source)
-            .replacingOccurrences(of: "```", with: "")
-            .replacingOccurrences(of: "~~~", with: "")
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        var resolved: AttributedString
-        if let parsed = try? AttributedString(markdown: prepared, options: options),
-           !MarkdownInlineRepair.containsRawTokens(String(parsed.characters)) {
-            resolved = parsed
-        } else {
-            resolved = MarkdownInlineRepair.attributedString(from: prepared)
-        }
+        var resolved = MarkdownInlineRepair.parsedInline(source)
         styleCustomLinks(in: &resolved, onAccentBackground: false)
         return resolved
     }
@@ -195,48 +183,6 @@ enum InlineMarkdown {
         styleCustomLinks(in: &result, onAccentBackground: true)
         userBubbleCache.setObject(AttributedBox(result), forKey: key, cost: max(1, source.utf8.count * 4))
         return result
-    }
-
-    /// Overlays case-insensitive search highlights onto a copy of `base` without modifying or
-    /// polluting `inlineCache` / `userBubbleCache` and without breaking Markdown attributes.
-    static func applySearchHighlight(
-        to base: AttributedString,
-        query: String,
-        activeOccurrenceIndex: Int?,
-        occurrenceOffset: Int = 0,
-        isUserBubble: Bool = false
-    ) -> (attributed: AttributedString, matchCount: Int) {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return (base, 0) }
-
-        var result = base
-        var searchStart = result.startIndex
-        var matchCount = 0
-
-        while searchStart < result.endIndex,
-              let matchRange = result[searchStart..<result.endIndex].range(
-                  of: needle,
-                  options: [.caseInsensitive]
-              ) {
-            let globalOccurrence = occurrenceOffset + matchCount
-            let isActive = activeOccurrenceIndex == globalOccurrence
-
-            if isUserBubble {
-                result[matchRange].backgroundColor = isActive
-                    ? Color.yellow
-                    : Color.yellow.opacity(0.45)
-                result[matchRange].foregroundColor = .black
-            } else {
-                result[matchRange].backgroundColor = isActive
-                    ? Color.orange.opacity(0.55)
-                    : Color.yellow.opacity(0.32)
-            }
-
-            matchCount += 1
-            searchStart = matchRange.upperBound
-        }
-
-        return (result, matchCount)
     }
 }
 

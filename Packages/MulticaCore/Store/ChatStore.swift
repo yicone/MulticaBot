@@ -1333,7 +1333,8 @@ public final class ChatStore {
     public func sendPrompt(
         _ text: String,
         attachments: [URL] = [],
-        in threadId: String
+        in threadId: String,
+        parentCommentId: String? = nil
     ) async {
         if pendingChangeRequestByThread[threadId] != nil {
             _ = await submitPendingChangeRequest(feedback: text, attachments: attachments, in: threadId)
@@ -1355,7 +1356,14 @@ public final class ChatStore {
         pruneCompletedEphemeralStreamIds(in: threadId)
         supersededStreamMessageIdsByThread.removeValue(forKey: threadId)
 
-        let promptItem = ChatMessageItem.userPrompt(text: trimmed, attachments: attachments)
+        let promptId = UUID()
+        let promptItem = ChatMessageItem.userPrompt(
+            id: promptId,
+            text: trimmed,
+            attachments: attachments,
+            sourceCommentId: threadId.hasPrefix(ChatThread.issueIDPrefix) ? "local-\(promptId.uuidString)" : nil,
+            parentCommentId: parentCommentId
+        )
         optimisticUserMessageIdsByThread[threadId, default: []].insert(promptItem.id)
         appendMessage(promptItem, to: threadId)
         pendingReplyStartedAtByThread[threadId] = promptItem.createdAt
@@ -1374,7 +1382,12 @@ public final class ChatStore {
         }
 
         do {
-            let stream = try await service.sendMessage(text: trimmed, attachments: attachments, in: threadId)
+            let stream = try await service.sendMessage(
+                text: trimmed,
+                attachments: attachments,
+                in: threadId,
+                parentCommentId: parentCommentId
+            )
             for await update in stream {
                 if case .upsertMessage(let msg) = update, case .agentText(_, true) = msg.content {
                     locallyStreamedMessageIds.insert(msg.id)
@@ -1915,6 +1928,7 @@ public final class ChatStore {
                     incomingText: incomingText,
                     in: threadId
                 )
+                regroupIssueTimelineIfNeeded(threadId)
                 if wasNew && !reconciledOptimistic {
                     incrementUnreadIfUnselected(threadId)
                 }
@@ -2334,6 +2348,9 @@ public final class ChatStore {
                 list.append(message)
             }
             Self.trimThreadMessagesInPlace(&list, limit: Self.maxInMemoryMessagesPerThread)
+            if threadId.hasPrefix(ChatThread.issueIDPrefix) {
+                list = IssueCommentThreads.groupedTimeline(list)
+            }
             messagesByThread[threadId] = list
             bumpThreadRevision(for: threadId)
             switch message.content {
@@ -2669,6 +2686,9 @@ public final class ChatStore {
             if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
             return lhs.id.uuidString < rhs.id.uuidString
         }
+        if threadId.hasPrefix(ChatThread.issueIDPrefix) {
+            sanitized = IssueCommentThreads.groupedTimeline(sanitized)
+        }
 
         Self.trimThreadMessagesInPlace(&sanitized, limit: Self.maxInMemoryMessagesPerThread)
         messagesByThread[threadId] = sanitized
@@ -2814,6 +2834,9 @@ public final class ChatStore {
         var list = messagesByThread[threadId] ?? []
         list.append(Self.sanitizedMessageForStorage(message))
         Self.trimThreadMessagesInPlace(&list, limit: Self.maxInMemoryMessagesPerThread)
+        if threadId.hasPrefix(ChatThread.issueIDPrefix) {
+            list = IssueCommentThreads.groupedTimeline(list)
+        }
         messagesByThread[threadId] = list
         bumpThreadRevision(for: threadId)
     }
@@ -3288,8 +3311,16 @@ public final class ChatStore {
         }
 
         messagesByThread[threadId] = list
+        regroupIssueTimelineIfNeeded(threadId)
         touchThreadActivity(threadId)
         return firstReplacedIndex != nil
+    }
+
+    private func regroupIssueTimelineIfNeeded(_ threadId: String) {
+        guard threadId.hasPrefix(ChatThread.issueIDPrefix),
+              var list = messagesByThread[threadId] else { return }
+        list = IssueCommentThreads.groupedTimeline(list)
+        messagesByThread[threadId] = list
     }
 
     /// Reconciles a canonical server `.userPrompt` echo against an optimistic local user prompt
@@ -3323,7 +3354,14 @@ public final class ChatStore {
             } else {
                 optimisticUserMessageIdsByThread[threadId] = optimisticIds
             }
-            list[matchIndex] = message
+            var canonical = message
+            if canonical.sourceCommentId == nil {
+                canonical.sourceCommentId = list[matchIndex].sourceCommentId
+            }
+            if canonical.parentCommentId == nil {
+                canonical.parentCommentId = list[matchIndex].parentCommentId
+            }
+            list[matchIndex] = canonical
             messagesByThread[threadId] = list
             touchThreadActivity(threadId)
             return true
