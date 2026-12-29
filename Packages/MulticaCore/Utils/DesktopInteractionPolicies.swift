@@ -451,6 +451,21 @@ public enum MarkdownInlineRepair {
         spans(in: source).map(\.text).joined()
     }
 
+    /// Inline Markdown exactly as chat bubbles render it, before styling.
+    public static func parsedInline(_ source: String) -> AttributedString {
+        let prepared = isolateFences(source)
+            .replacingOccurrences(of: "```", with: "")
+            .replacingOccurrences(of: "~~~", with: "")
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let parsed = try? AttributedString(markdown: prepared, options: options),
+           !containsRawTokens(String(parsed.characters)) {
+            return parsed
+        }
+        return attributedString(from: prepared)
+    }
+
     public static func containsRawTokens(_ visible: String) -> Bool {
         visible.contains("**") || visible.contains("`")
     }

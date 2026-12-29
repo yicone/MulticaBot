@@ -166,15 +166,7 @@ public final class MessageRenderCache: @unchecked Sendable {
         if let cached = plainInlineMarkdownCache.object(forKey: key) {
             return cached.text
         }
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        let rendered: String
-        if let parsed = try? AttributedString(markdown: source, options: options) {
-            rendered = String(parsed.characters)
-        } else {
-            rendered = MessageTextSanitizer.normalizeRedundantMailtoLinks(source)
-        }
+        let rendered = String(MarkdownInlineRepair.parsedInline(source).characters)
         plainInlineMarkdownCache.setObject(
             PreviewBox(rendered),
             forKey: key,

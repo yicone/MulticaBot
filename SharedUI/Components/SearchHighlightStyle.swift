@@ -6,38 +6,50 @@ import AppKit
 
 enum SearchHighlightStyle {
     static func background(isActive: Bool, isUserBubble: Bool, isDark: Bool) -> Color {
-        if isUserBubble {
-            return isActive ? Color.orange.opacity(0.95) : Color.yellow.opacity(0.72)
-        }
-        if isDark {
-            return isActive ? Color.orange.opacity(0.78) : Color.yellow.opacity(0.38)
-        }
-        return isActive ? Color.orange.opacity(0.55) : Color.yellow.opacity(0.42)
+        color(SearchHighlightColor.background(isActive: isActive, isUserBubble: isUserBubble, isDark: isDark))
     }
 
-    static func foreground(isUserBubble: Bool) -> Color {
-        isUserBubble ? Color.black : Color.primary
+    static func foreground(isActive: Bool, isUserBubble: Bool) -> Color? {
+        SearchHighlightColor.foreground(isActive: isActive, isUserBubble: isUserBubble).map(color)
+    }
+
+    static func overlay(
+        _ spans: [ConversationSearchHighlightSpan],
+        on base: AttributedString,
+        isUserBubble: Bool,
+        isDark: Bool
+    ) -> AttributedString {
+        ConversationSearchHighlight.overlay(spans, on: base) { result, range, span in
+            result[range].backgroundColor = background(isActive: span.isActive, isUserBubble: isUserBubble, isDark: isDark)
+            if let foreground = foreground(isActive: span.isActive, isUserBubble: isUserBubble) {
+                result[range].foregroundColor = foreground
+            }
+        }
+    }
+
+    private static func color(_ value: SearchHighlightColor) -> Color {
+        Color(.sRGB, red: value.red, green: value.green, blue: value.blue, opacity: value.alpha)
     }
 
     #if os(macOS)
-    static func nsBackground(isActive: Bool, isUserBubble: Bool, isDark: Bool) -> NSColor {
-        if isUserBubble {
-            return isActive
-                ? NSColor.systemOrange.withAlphaComponent(0.95)
-                : NSColor.systemYellow.withAlphaComponent(0.78)
+    static func nsAttributes(
+        for span: ConversationSearchHighlightSpan,
+        isUserBubble: Bool,
+        isDark: Bool
+    ) -> [NSAttributedString.Key: Any] {
+        var attributes: [NSAttributedString.Key: Any] = [
+            .backgroundColor: nsColor(
+                SearchHighlightColor.background(isActive: span.isActive, isUserBubble: isUserBubble, isDark: isDark)
+            )
+        ]
+        if let foreground = SearchHighlightColor.foreground(isActive: span.isActive, isUserBubble: isUserBubble) {
+            attributes[.foregroundColor] = nsColor(foreground)
         }
-        if isDark {
-            return isActive
-                ? NSColor.systemOrange.withAlphaComponent(0.72)
-                : NSColor.systemYellow.withAlphaComponent(0.36)
-        }
-        return isActive
-            ? NSColor.systemOrange.withAlphaComponent(0.48)
-            : NSColor.systemYellow.withAlphaComponent(0.40)
+        return attributes
     }
 
-    static func nsForeground(isUserBubble: Bool) -> NSColor {
-        isUserBubble ? .black : .labelColor
+    private static func nsColor(_ value: SearchHighlightColor) -> NSColor {
+        NSColor(srgbRed: value.red, green: value.green, blue: value.blue, alpha: value.alpha)
     }
     #endif
 }
@@ -52,29 +64,23 @@ extension AttributedString {
         isDark: Bool = false
     ) -> AttributedString {
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return self }
-        var result = self
-        let plain = String(result.characters)
         let spans = ConversationSearchHighlight.spans(
-            in: plain,
+            in: self,
             query: query,
             occurrenceOffset: occurrenceOffset,
             activeOccurrenceIndex: activeOccurrenceIndex
         )
-        for span in spans {
-            guard let range = Range(span.range, in: plain),
-                  let lower = AttributedString.Index(range.lowerBound, within: result),
-                  let upper = AttributedString.Index(range.upperBound, within: result) else {
-                continue
-            }
-            result[lower..<upper].backgroundColor = SearchHighlightStyle.background(
-                isActive: span.isActive,
-                isUserBubble: isUserBubble,
-                isDark: isDark
-            )
-            if isUserBubble || span.isActive {
-                result[lower..<upper].foregroundColor = SearchHighlightStyle.foreground(isUserBubble: isUserBubble)
-            }
+        return SearchHighlightStyle.overlay(spans, on: self, isUserBubble: isUserBubble, isDark: isDark)
+    }
+}
+
+extension View {
+    /// Swaps highlight colors in one frame, even while the timeline is animating a scroll.
+    func searchHighlightTransition(enabled: Bool) -> some View {
+        transaction { transaction in
+            guard enabled else { return }
+            transaction.animation = nil
+            transaction.disablesAnimations = true
         }
-        return result
     }
 }

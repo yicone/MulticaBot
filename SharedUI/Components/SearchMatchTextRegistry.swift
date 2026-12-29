@@ -3,24 +3,43 @@ import MulticaCore
 #if os(macOS)
 import AppKit
 
-/// Tracks read-only message text views so search navigation can scroll to a match inside a long bubble.
+/// A read-only text view that paints search highlights.
+@MainActor
+protocol SearchHighlightTextView: NSTextView {
+    var searchHighlightSpans: [ConversationSearchHighlightSpan] { get }
+    func updateSearchFocus(_ activeOccurrenceIndex: Int?)
+}
+
+/// Tracks read-only message text views so search navigation can scroll to a match inside a long bubble
+/// and move the focus highlight between views in one step.
 @MainActor
 final class SearchMatchTextRegistry {
     static let shared = SearchMatchTextRegistry()
 
     private struct Entry {
-        weak var textView: NSTextView?
-        let occurrenceOffset: Int
+        weak var textView: (any SearchHighlightTextView)?
         let query: String
     }
 
     private var entries: [String: [Entry]] = [:]
 
-    func register(textView: NSTextView, messageId: String, occurrenceOffset: Int, query: String) {
+    func register(textView: any SearchHighlightTextView, messageId: String, query: String) {
         guard !messageId.isEmpty else { return }
         var list = entries[messageId, default: []].filter { $0.textView != nil && $0.textView !== textView }
-        list.append(Entry(textView: textView, occurrenceOffset: occurrenceOffset, query: query))
-        entries[messageId] = list
+        if !query.isEmpty {
+            list.append(Entry(textView: textView, query: query))
+        }
+        entries[messageId] = list.isEmpty ? nil : list
+    }
+
+    /// Repaints only the previously and newly focused messages.
+    func moveFocus(from previous: ConversationSearchFocus?, to next: ConversationSearchFocus?, query: String) {
+        for messageId in ConversationSearchFocus.affectedMessageIds(from: previous, to: next) {
+            let active = next?.activeOccurrenceIndex(for: messageId)
+            for entry in entries[messageId.uuidString, default: []] where entry.query == query {
+                entry.textView?.updateSearchFocus(active)
+            }
+        }
     }
 
     /// Scrolls the timeline so the active occurrence inside `messageId` is visible.
@@ -29,13 +48,7 @@ final class SearchMatchTextRegistry {
         guard let list = entries[messageId] else { return false }
         for entry in list {
             guard let textView = entry.textView, entry.query == query else { continue }
-            let spans = ConversationSearchHighlight.spans(
-                in: textView.string,
-                query: query,
-                occurrenceOffset: entry.occurrenceOffset,
-                activeOccurrenceIndex: occurrenceIndex
-            )
-            guard let span = spans.first(where: { $0.occurrenceIndex == occurrenceIndex }),
+            guard let span = textView.searchHighlightSpans.first(where: { $0.occurrenceIndex == occurrenceIndex }),
                   let layoutManager = textView.layoutManager,
                   let container = textView.textContainer else { continue }
             layoutManager.ensureLayout(for: container)

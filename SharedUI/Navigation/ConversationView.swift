@@ -159,7 +159,7 @@ struct ConversationView: View {
                         agentStore: agentStore,
                         router: router,
                         searchQuery: searchState.trimmedQuery,
-                        activeSearchMatch: searchState.activeMatch,
+                        searchFocus: searchState.focus,
                         matchedMessageIds: matchedMessageIds,
                         onReplyToIssueThread: { rootCommentId in
                             issueReplyTarget = .thread(rootCommentId: rootCommentId)
@@ -595,7 +595,6 @@ struct ConversationView: View {
         let generation = searchScanGeneration
         searchScanTask = Task { @MainActor in
             // The search field already debounces committed text by 200ms.
-            _ = immediate
             guard !Task.isCancelled, generation == searchScanGeneration else { return }
             let latestMessages = chatStore.displayedMessages(for: threadId)
             let scanned = await Task.detached(priority: .userInitiated) {
@@ -604,8 +603,10 @@ struct ConversationView: View {
                 return state
             }.value
             guard !Task.isCancelled, generation == searchScanGeneration else { return }
-            searchState = scanned
-            if let active = searchState.activeMatch {
+            let previousFocus = searchState.focus
+            searchState.adopt(scanned)
+            syncSearchFocus(from: previousFocus)
+            if let active = searchState.activeMatch, searchState.focus != previousFocus || !immediate {
                 requestScroll(to: active.messageId, anchor: .center)
                 revealActiveSearchMatch(active)
             }
@@ -642,10 +643,23 @@ struct ConversationView: View {
         issueReplyTarget = IssueCommentThreads.defaultReplyTarget(in: messages)
     }
 
+    /// Moves the AppKit focus highlight directly, so the old hit is demoted in the same step.
+    private func syncSearchFocus(from previous: ConversationSearchFocus?) {
+        #if os(macOS)
+        SearchMatchTextRegistry.shared.moveFocus(
+            from: previous,
+            to: searchState.focus,
+            query: searchState.trimmedQuery
+        )
+        #endif
+    }
+
     private func navigateSearch(delta: Int) {
+        let previousFocus = searchState.focus
         let target: ConversationSearchMatch? = delta >= 0
             ? searchState.nextMatch()
             : searchState.previousMatch()
+        syncSearchFocus(from: previousFocus)
         if let target {
             requestScroll(to: target.messageId, anchor: .center)
             revealActiveSearchMatch(target)
@@ -1219,7 +1233,7 @@ private struct MessageListView: View {
     let agentStore: AgentStore
     let router: MainShellRouter
     let searchQuery: String
-    let activeSearchMatch: ConversationSearchMatch?
+    let searchFocus: ConversationSearchFocus?
     let matchedMessageIds: Set<UUID>
     var onReplyToIssueThread: @MainActor @Sendable (String) -> Void = { _ in }
     let scrollRequest: ConversationScrollRequest?
@@ -1348,10 +1362,12 @@ private struct MessageListView: View {
                     ForEach(timelineEntries) { entry in
                         switch entry {
                         case .message(let item):
-                            let rowSearchQuery = matchedMessageIds.contains(item.id) ? searchQuery : ""
-                            let rowActiveOccurrence = activeSearchMatch?.messageId == item.id
-                                ? activeSearchMatch?.occurrenceIndexInMessage
-                                : nil
+                            let rowHighlight = ConversationSearchRowHighlight.resolve(
+                                messageId: item.id,
+                                query: searchQuery,
+                                isMatched: matchedMessageIds.contains(item.id),
+                                focus: searchFocus
+                            )
                             issueThreadChrome(for: item, threadsByMessageId: issueThreadsByMessageId) {
                             #if os(macOS)
                             ChatMessageRow(
@@ -1360,8 +1376,8 @@ private struct MessageListView: View {
                                 chatStore: chatStore,
                                 agentStore: agentStore,
                                 router: router,
-                                searchQuery: rowSearchQuery,
-                                activeSearchOccurrenceIndex: rowActiveOccurrence,
+                                searchQuery: rowHighlight.query,
+                                activeSearchOccurrenceIndex: rowHighlight.activeOccurrenceIndex,
                                 onOptionPreviewVisibilityChanged: { isVisible in
                                     if isVisible {
                                         hoveredOptionMessageId = item.id
@@ -1378,8 +1394,8 @@ private struct MessageListView: View {
                                 chatStore: chatStore,
                                 agentStore: agentStore,
                                 router: router,
-                                searchQuery: rowSearchQuery,
-                                activeSearchOccurrenceIndex: rowActiveOccurrence
+                                searchQuery: rowHighlight.query,
+                                activeSearchOccurrenceIndex: rowHighlight.activeOccurrenceIndex
                             )
                             .equatable()
                             #endif
@@ -1405,7 +1421,7 @@ private struct MessageListView: View {
                         agentStore: agentStore,
                         router: router,
                         searchQuery: searchQuery,
-                        activeSearchMatch: activeSearchMatch,
+                        searchFocus: searchFocus,
                         matchedMessageIds: matchedMessageIds,
                         onReplyToIssueThread: onReplyToIssueThread
                     )
@@ -1659,24 +1675,26 @@ private struct StreamingTailMessageRow: View {
     let agentStore: AgentStore
     let router: MainShellRouter
     let searchQuery: String
-    let activeSearchMatch: ConversationSearchMatch?
+    let searchFocus: ConversationSearchFocus?
     let matchedMessageIds: Set<UUID>
     var onReplyToIssueThread: @MainActor @Sendable (String) -> Void = { _ in }
 
     var body: some View {
         if let item = chatStore.streamingTail(for: thread.id) {
-            let rowSearchQuery = matchedMessageIds.contains(item.id) ? searchQuery : ""
-            let rowActiveOccurrence = activeSearchMatch?.messageId == item.id
-                ? activeSearchMatch?.occurrenceIndexInMessage
-                : nil
+            let rowHighlight = ConversationSearchRowHighlight.resolve(
+                messageId: item.id,
+                query: searchQuery,
+                isMatched: matchedMessageIds.contains(item.id),
+                focus: searchFocus
+            )
             let row = ChatMessageRow(
                 item: item,
                 thread: thread,
                 chatStore: chatStore,
                 agentStore: agentStore,
                 router: router,
-                searchQuery: rowSearchQuery,
-                activeSearchOccurrenceIndex: rowActiveOccurrence
+                searchQuery: rowHighlight.query,
+                activeSearchOccurrenceIndex: rowHighlight.activeOccurrenceIndex
             )
             .equatable()
             .id("msg:\(item.id.uuidString)")
