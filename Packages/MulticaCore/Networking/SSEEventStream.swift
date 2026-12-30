@@ -122,9 +122,12 @@ public struct SSEFrame: Sendable, Equatable {
 /// leading UTF-8 BOM stripping, multi-byte UTF-8 safety across chunk boundaries,
 /// comment lines (`:`), multi-line `data:` joining, `event:`, `id:`, and `retry:`.
 public struct SSEFrameParser: Sendable {
+    private static let utf8BOM: [UInt8] = [0xEF, 0xBB, 0xBF]
+
     private var lineBuffer: [UInt8] = []
     private var pendingCR = false
-    private var checkedBOM = false
+    // A count represents a pending prefix of utf8BOM. Nil means detection is complete.
+    private var matchedBOMBytes: Int? = 0
 
     private var currentEventType: String?
     private var dataLines: [String] = []
@@ -139,41 +142,21 @@ public struct SSEFrameParser: Sendable {
 
     public mutating func feed(_ bytes: [UInt8]) -> [SSEFrame] {
         var frames: [SSEFrame] = []
-        var index = 0
 
-        if !checkedBOM {
-            checkedBOM = true
-            if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-                index = 3
-            }
-        }
-
-        while index < bytes.count {
-            let byte = bytes[index]
-            index += 1
-
-            if pendingCR {
-                pendingCR = false
-                if byte == 0x0A {
-                    // Second half of a split CRLF pair; line was already processed on CR.
+        for byte in bytes {
+            if let matched = matchedBOMBytes {
+                if byte == Self.utf8BOM[matched] {
+                    let next = matched + 1
+                    matchedBOMBytes = next == Self.utf8BOM.count ? nil : next
                     continue
                 }
-            }
 
-            if byte == 0x0A {
-                if let frame = processLineBytes(lineBuffer) {
-                    frames.append(frame)
+                matchedBOMBytes = nil
+                for prefixByte in Self.utf8BOM.prefix(matched) {
+                    consumeLineByte(prefixByte, frames: &frames)
                 }
-                lineBuffer.removeAll(keepingCapacity: true)
-            } else if byte == 0x0D {
-                if let frame = processLineBytes(lineBuffer) {
-                    frames.append(frame)
-                }
-                lineBuffer.removeAll(keepingCapacity: true)
-                pendingCR = true
-            } else {
-                lineBuffer.append(byte)
             }
+            consumeLineByte(byte, frames: &frames)
         }
 
         return frames
@@ -187,10 +170,30 @@ public struct SSEFrameParser: Sendable {
     public mutating func resetForReconnect() {
         lineBuffer.removeAll(keepingCapacity: false)
         pendingCR = false
-        checkedBOM = false
+        matchedBOMBytes = 0
         currentEventType = nil
         dataLines.removeAll(keepingCapacity: false)
         hasDataField = false
+    }
+
+    private mutating func consumeLineByte(_ byte: UInt8, frames: inout [SSEFrame]) {
+        if pendingCR {
+            pendingCR = false
+            if byte == 0x0A {
+                // The CR already ended this line, even if the LF arrived in a later chunk.
+                return
+            }
+        }
+
+        if byte == 0x0A || byte == 0x0D {
+            if let frame = processLineBytes(lineBuffer) {
+                frames.append(frame)
+            }
+            lineBuffer.removeAll(keepingCapacity: true)
+            pendingCR = byte == 0x0D
+        } else {
+            lineBuffer.append(byte)
+        }
     }
 
     private mutating func processLineBytes(_ bytes: [UInt8]) -> SSEFrame? {
