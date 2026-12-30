@@ -138,21 +138,21 @@ private struct ParseState {
             return
         }
 
-        if line.hasPrefix("diff --git ") {
+        if FileBuilder.hasUTF8Prefix(line, "diff --git ") {
             startFile(FileBuilder(gitHeader: line))
-        } else if line.hasPrefix("@@") {
+        } else if FileBuilder.hasUTF8Prefix(line, "@@") {
             startHunk(header: line)
-        } else if line.hasPrefix("--- ") {
+        } else if let oldMarker = FileBuilder.droppingUTF8Prefix("--- ", from: line) {
             // A plain `diff -u` has no `diff --git` line: `---` opens the next file.
             if file == nil || file?.hasHunks == true || file?.sawOldMarker == true {
                 startFile(FileBuilder())
             }
-            file?.applyOldMarker(Self.path(fromMarker: line.dropFirst(4)))
-        } else if line.hasPrefix("+++ ") {
+            file?.applyOldMarker(Self.path(fromMarker: oldMarker))
+        } else if let newMarker = FileBuilder.droppingUTF8Prefix("+++ ", from: line) {
             if file == nil {
                 startFile(FileBuilder())
             }
-            file?.applyNewMarker(Self.path(fromMarker: line.dropFirst(4)))
+            file?.applyNewMarker(Self.path(fromMarker: newMarker))
         } else if file != nil {
             file?.applyExtendedHeader(line)
         }
@@ -167,8 +167,14 @@ private struct ParseState {
     private mutating func consumeHunkLine(_ line: String) -> Bool {
         guard var current = hunk else { return false }
 
-        if line.hasPrefix("\\") {
-            current.lines.append(DiffLine(kind: .noNewlineMarker, text: String(line.dropFirst(2))))
+        if line.utf8.first == UInt8(ascii: "\\") {
+            let text: String
+            if let rest = FileBuilder.droppingUTF8Prefix("\\ ", from: line) {
+                text = String(decoding: rest, as: UTF8.self)
+            } else {
+                text = String(line.unicodeScalars.dropFirst(2))
+            }
+            current.lines.append(DiffLine(kind: .noNewlineMarker, text: text))
             hunk = current
             return true
         }
@@ -178,16 +184,16 @@ private struct ParseState {
             return false
         }
 
-        let marker = line.first
-        let content = String(line.dropFirst())
-        switch marker {
-        case "+":
-            current.appendAddition(content)
-        case "-":
-            current.appendDeletion(content)
-        case " ", nil:
+        switch line.utf8.first {
+        case UInt8(ascii: "+"):
+            current.appendAddition(String(decoding: line.utf8.dropFirst(), as: UTF8.self))
+        case UInt8(ascii: "-"):
+            current.appendDeletion(String(decoding: line.utf8.dropFirst(), as: UTF8.self))
+        case UInt8(ascii: " "):
+            current.appendContext(String(decoding: line.utf8.dropFirst(), as: UTF8.self))
+        case nil:
             // Some tools strip the trailing space of an empty context line.
-            current.appendContext(content)
+            current.appendContext("")
         default:
             closeHunk()
             return false
@@ -224,16 +230,36 @@ private struct ParseState {
     }
 
     /// `a/Sources/File.swift`, `b/…`, `/dev/null`, optionally followed by a tab and timestamp.
-    private static func path(fromMarker raw: Substring) -> String? {
-        var value = String(raw)
-        if let tab = value.firstIndex(of: "\t") {
-            value = String(value[..<tab])
+    private static func path(fromMarker rawBytes: Substring.UTF8View) -> String? {
+        let bytes = Array(rawBytes.drop(while: { $0 == UInt8(ascii: " ") }))
+
+        let value: String
+        if let quoteEnd = FileBuilder.endOfQuotedToken(in: bytes, startingAt: 0) {
+            let trailing = bytes[quoteEnd...].drop(while: { $0 == UInt8(ascii: " ") })
+            if trailing.isEmpty || trailing.first == UInt8(ascii: "\t") {
+                value = FileBuilder.unquote(String(decoding: bytes[0..<quoteEnd], as: UTF8.self))
+            } else {
+                value = Self.unquotedMarkerPath(from: bytes)
+            }
+        } else {
+            value = Self.unquotedMarkerPath(from: bytes)
         }
-        value = FileBuilder.unquote(value.trimmingCharacters(in: .whitespaces))
-        if value == "/dev/null" {
+
+        if value.utf8.elementsEqual("/dev/null".utf8) {
             return nil
         }
         return FileBuilder.strippingSidePrefix(value)
+    }
+
+    private static func unquotedMarkerPath(from bytes: [UInt8]) -> String {
+        let beforeTab: ArraySlice<UInt8>
+        if let tabIndex = bytes.firstIndex(of: UInt8(ascii: "\t")) {
+            beforeTab = bytes[..<tabIndex]
+        } else {
+            beforeTab = bytes[...]
+        }
+        let trimmed = FileBuilder.trimmingASCIISpaces(beforeTab)
+        return FileBuilder.unquote(String(decoding: trimmed, as: UTF8.self))
     }
 }
 
@@ -302,17 +328,21 @@ private struct HunkBuilder {
     private static func parseRanges(_ header: String) -> (oldStart: Int, oldCount: Int, newStart: Int, newCount: Int) {
         var old = (start: 0, count: 0)
         var new = (start: 0, count: 0)
-        for token in header.split(separator: " ") {
-            guard let sign = token.first, sign == "-" || sign == "+" else {
-                if token.hasPrefix("@@") && (old.start != 0 || new.start != 0 || old.count != 0 || new.count != 0) {
+        for token in header.utf8.split(separator: UInt8(ascii: " ")) {
+            guard let sign = token.first, sign == UInt8(ascii: "-") || sign == UInt8(ascii: "+") else {
+                if token.starts(with: "@@".utf8) && (old.start != 0 || new.start != 0 || old.count != 0 || new.count != 0) {
                     break
                 }
                 continue
             }
-            let parts = token.dropFirst().split(separator: ",", maxSplits: 1)
-            guard let start = parts.first.flatMap({ Int($0) }) else { continue }
-            let count = parts.count > 1 ? (Int(parts[1]) ?? 1) : 1
-            if sign == "-" {
+            let parts = token.dropFirst().split(separator: UInt8(ascii: ","), maxSplits: 1)
+            guard let firstPart = parts.first,
+                  let start = Int(String(decoding: firstPart, as: UTF8.self))
+            else {
+                continue
+            }
+            let count = parts.count > 1 ? (Int(String(decoding: parts[1], as: UTF8.self)) ?? 1) : 1
+            if sign == UInt8(ascii: "-") {
                 old = (start, count)
             } else {
                 new = (start, count)
@@ -322,7 +352,7 @@ private struct HunkBuilder {
     }
 }
 
-private struct FileBuilder {
+struct FileBuilder {
     private var oldPath: String?
     private var newPath: String?
     private var renameFrom: String?
@@ -341,13 +371,72 @@ private struct FileBuilder {
 
     /// `diff --git a/old/path b/new/path`
     init(gitHeader: String) {
-        let body = gitHeader.dropFirst("diff --git ".count)
-        if let split = body.range(of: " b/", options: .backwards) {
-            oldPath = Self.strippingSidePrefix(Self.unquote(String(body[..<split.lowerBound])))
-            newPath = Self.unquote(String(body[split.upperBound...]))
-        } else if let split = body.range(of: " \"b/", options: .backwards) {
-            oldPath = Self.strippingSidePrefix(Self.unquote(String(body[..<split.lowerBound])))
-            newPath = Self.strippingSidePrefix(Self.unquote(String(body[split.lowerBound...].dropFirst())))
+        guard let bodyUTF8 = Self.droppingUTF8Prefix("diff --git ", from: gitHeader) else {
+            return
+        }
+        let bytes = Array(bodyUTF8)
+
+        // Case 1: Old path is C-quoted (`"a/..." <new>`), where `<new>` may be quoted or unquoted.
+        if let firstEnd = Self.endOfQuotedToken(in: bytes, startingAt: 0),
+           firstEnd + 1 < bytes.count,
+           bytes[firstEnd] == UInt8(ascii: " ")
+        {
+            let rawOld = String(decoding: bytes[0..<firstEnd], as: UTF8.self)
+            let rawNew = String(decoding: bytes[(firstEnd + 1)...], as: UTF8.self)
+            oldPath = Self.strippingSidePrefix(Self.unquote(rawOld))
+            newPath = Self.strippingSidePrefix(Self.unquote(rawNew))
+            return
+        }
+
+        // Case 2: Old path is unquoted and new path is C-quoted (`a/... "b/..."`).
+        if bytes.last == UInt8(ascii: "\"") {
+            var i = 2
+            while i < bytes.count {
+                if bytes[i] == UInt8(ascii: "\""),
+                   bytes[i - 1] == UInt8(ascii: " "),
+                   Self.endOfQuotedToken(in: bytes, startingAt: i) == bytes.count
+                {
+                    let rawOld = String(decoding: bytes[0 ..< (i - 1)], as: UTF8.self)
+                    let rawNew = String(decoding: bytes[i...], as: UTF8.self)
+                    oldPath = Self.strippingSidePrefix(rawOld)
+                    newPath = Self.strippingSidePrefix(Self.unquote(rawNew))
+                    return
+                }
+                i += 1
+            }
+        }
+
+        // Case 3: Both paths unquoted and identical (`a/<path> b/<path>`), including paths containing `" b/"`.
+        if bytes.count >= 7,
+           (bytes.count - 5).isMultiple(of: 2),
+           bytes[0] == UInt8(ascii: "a"),
+           bytes[1] == UInt8(ascii: "/")
+        {
+            let pathLen = (bytes.count - 5) / 2
+            let sepIndex = 2 + pathLen
+            if bytes[sepIndex] == UInt8(ascii: " "),
+               bytes[sepIndex + 1] == UInt8(ascii: "b"),
+               bytes[sepIndex + 2] == UInt8(ascii: "/"),
+               bytes[2..<sepIndex] == bytes[(sepIndex + 3)..<bytes.count]
+            {
+                let path = String(decoding: bytes[2..<sepIndex], as: UTF8.self)
+                oldPath = path
+                newPath = path
+                return
+            }
+        }
+
+        // Case 4: Both paths unquoted and different (e.g., rename), or fallback for malformed headers.
+        if let split = Self.lastRange(of: Array(" b/".utf8), in: bytes) {
+            let rawOld = String(decoding: bytes[..<split.lowerBound], as: UTF8.self)
+            let rawNew = String(decoding: bytes[split.upperBound...], as: UTF8.self)
+            oldPath = Self.strippingSidePrefix(Self.unquote(rawOld))
+            newPath = Self.unquote(rawNew)
+        } else if let split = Self.lastRange(of: Array(" \"b/".utf8), in: bytes) {
+            let rawOld = String(decoding: bytes[..<split.lowerBound], as: UTF8.self)
+            let rawNew = String(decoding: bytes[(split.lowerBound + 1)...], as: UTF8.self)
+            oldPath = Self.strippingSidePrefix(Self.unquote(rawOld))
+            newPath = Self.strippingSidePrefix(Self.unquote(rawNew))
         }
     }
 
@@ -369,20 +458,20 @@ private struct FileBuilder {
     }
 
     mutating func applyExtendedHeader(_ line: String) {
-        if line.hasPrefix("new file mode") {
+        if Self.hasUTF8Prefix(line, "new file mode") {
             isNewFile = true
-        } else if line.hasPrefix("deleted file mode") {
+        } else if Self.hasUTF8Prefix(line, "deleted file mode") {
             isDeletedFile = true
-        } else if line.hasPrefix("rename from ") {
-            renameFrom = Self.unquote(String(line.dropFirst("rename from ".count)))
-        } else if line.hasPrefix("rename to ") {
-            renameTo = Self.unquote(String(line.dropFirst("rename to ".count)))
-        } else if line.hasPrefix("Binary files ") || line.hasPrefix("GIT binary patch") {
+        } else if let fromBytes = Self.droppingUTF8Prefix("rename from ", from: line) {
+            renameFrom = Self.unquote(String(decoding: fromBytes, as: UTF8.self))
+        } else if let toBytes = Self.droppingUTF8Prefix("rename to ", from: line) {
+            renameTo = Self.unquote(String(decoding: toBytes, as: UTF8.self))
+        } else if Self.hasUTF8Prefix(line, "Binary files ") || Self.hasUTF8Prefix(line, "GIT binary patch") {
             isBinary = true
         }
     }
 
-    mutating func append(_ hunk: HunkBuilder) {
+    fileprivate mutating func append(_ hunk: HunkBuilder) {
         for line in hunk.lines {
             switch line.kind {
             case .addition: additions += 1
@@ -401,12 +490,19 @@ private struct FileBuilder {
             return nil
         }
 
+        let pathsDiffer: Bool
+        if let resolvedOld, let resolvedNew {
+            pathsDiffer = !resolvedOld.utf8.elementsEqual(resolvedNew.utf8)
+        } else {
+            pathsDiffer = false
+        }
+
         let change: DiffFileChange
         if isNewFile {
             change = .added
         } else if isDeletedFile {
             change = .deleted
-        } else if renameFrom != nil || (resolvedOld != nil && resolvedNew != nil && resolvedOld != resolvedNew) {
+        } else if renameFrom != nil || pathsDiffer {
             change = .renamed
         } else {
             change = .modified
@@ -425,17 +521,150 @@ private struct FileBuilder {
     }
 
     static func strippingSidePrefix(_ path: String) -> String {
-        if path.hasPrefix("a/") || path.hasPrefix("b/") {
-            return String(path.dropFirst(2))
+        if let stripped = Self.droppingUTF8Prefix("a/", from: path) ?? Self.droppingUTF8Prefix("b/", from: path) {
+            return String(decoding: stripped, as: UTF8.self)
         }
         return path
     }
 
-    /// Git quotes paths with unusual characters: `"a/path with \"quote\""`.
+    static func hasUTF8Prefix(_ string: String, _ prefix: String) -> Bool {
+        string.utf8.starts(with: prefix.utf8)
+    }
+
+    static func droppingUTF8Prefix(_ prefix: String, from string: String) -> Substring.UTF8View? {
+        let prefixUTF8 = prefix.utf8
+        guard string.utf8.starts(with: prefixUTF8) else { return nil }
+        return string.utf8.dropFirst(prefixUTF8.count)
+    }
+
+    static func trimmingASCIISpaces(_ bytes: ArraySlice<UInt8>) -> ArraySlice<UInt8> {
+        var start = bytes.startIndex
+        var end = bytes.endIndex
+        while start < end, bytes[start] == UInt8(ascii: " ") {
+            start += 1
+        }
+        while end > start, bytes[end - 1] == UInt8(ascii: " ") {
+            end -= 1
+        }
+        return bytes[start..<end]
+    }
+
+    private static func lastRange(of needle: [UInt8], in haystack: [UInt8]) -> Range<Int>? {
+        guard !needle.isEmpty, haystack.count >= needle.count else { return nil }
+        for start in stride(from: haystack.count - needle.count, through: 0, by: -1) {
+            if haystack[start ..< (start + needle.count)].elementsEqual(needle) {
+                return start ..< (start + needle.count)
+            }
+        }
+        return nil
+    }
+
+    /// Finds the byte index immediately after a Git C-quoted token starting at `start`.
+    static func endOfQuotedToken(in bytes: [UInt8], startingAt start: Int) -> Int? {
+        guard start < bytes.count, bytes[start] == UInt8(ascii: "\"") else { return nil }
+        var i = start + 1
+        while i < bytes.count {
+            let byte = bytes[i]
+            if byte == UInt8(ascii: "\\") {
+                guard i + 1 < bytes.count else { return nil }
+                i += 2
+                continue
+            }
+            if byte == UInt8(ascii: "\"") {
+                return i + 1
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// Decodes a Git C-quoted path (`"..."`) in a single pass at the UTF-8 byte level,
+    /// matching Git's `unquote_c_style` semantics. Unquoted paths are returned unchanged.
     static func unquote(_ path: String) -> String {
-        guard path.count >= 2, path.hasPrefix("\""), path.hasSuffix("\"") else { return path }
-        return String(path.dropFirst().dropLast())
-            .replacingOccurrences(of: "\\\"", with: "\"")
-            .replacingOccurrences(of: "\\\\", with: "\\")
+        let utf8 = path.utf8
+        guard utf8.count >= 2,
+              utf8.first == UInt8(ascii: "\""),
+              utf8.last == UInt8(ascii: "\"")
+        else {
+            return path
+        }
+
+        let bytes = Array(utf8)
+        let end = bytes.count - 1
+        var output: [UInt8] = []
+        output.reserveCapacity(end - 1)
+
+        var i = 1
+        while i < end {
+            let byte = bytes[i]
+            guard byte == UInt8(ascii: "\\") else {
+                output.append(byte)
+                i += 1
+                continue
+            }
+
+            guard i + 1 < end else {
+                // Truncated trailing backslash: preserve literally without crashing.
+                output.append(byte)
+                break
+            }
+
+            let next = bytes[i + 1]
+            switch next {
+            case UInt8(ascii: "a"):
+                output.append(0x07)
+                i += 2
+            case UInt8(ascii: "b"):
+                output.append(0x08)
+                i += 2
+            case UInt8(ascii: "t"):
+                output.append(0x09)
+                i += 2
+            case UInt8(ascii: "n"):
+                output.append(0x0A)
+                i += 2
+            case UInt8(ascii: "v"):
+                output.append(0x0B)
+                i += 2
+            case UInt8(ascii: "f"):
+                output.append(0x0C)
+                i += 2
+            case UInt8(ascii: "r"):
+                output.append(0x0D)
+                i += 2
+            case UInt8(ascii: "\""):
+                output.append(UInt8(ascii: "\""))
+                i += 2
+            case UInt8(ascii: "\\"):
+                output.append(UInt8(ascii: "\\"))
+                i += 2
+            case UInt8(ascii: "0")...UInt8(ascii: "3"):
+                if i + 3 < end,
+                   let d1 = Self.octalDigit(bytes[i + 2]),
+                   let d2 = Self.octalDigit(bytes[i + 3])
+                {
+                    let d0 = next - UInt8(ascii: "0")
+                    output.append((d0 << 6) | (d1 << 3) | d2)
+                    i += 4
+                } else {
+                    // Truncated or malformed octal escape: preserve literally.
+                    output.append(byte)
+                    output.append(next)
+                    i += 2
+                }
+            default:
+                // Invalid or out-of-range (e.g. \400..\777) escape: preserve literally.
+                output.append(byte)
+                output.append(next)
+                i += 2
+            }
+        }
+
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    private static func octalDigit(_ byte: UInt8) -> UInt8? {
+        guard byte >= UInt8(ascii: "0"), byte <= UInt8(ascii: "7") else { return nil }
+        return byte - UInt8(ascii: "0")
     }
 }
