@@ -111,6 +111,104 @@ final class SSEEventStreamTests: XCTestCase {
         XCTAssertEqual(secondFrames[0].data, "你好世界")
     }
 
+    func testSSEFrameParserStripsSplitLeadingBOM() {
+        let chunkings: [(prefix: [[UInt8]], tail: [UInt8])] = [
+            ([[0xEF]], [0xBB, 0xBF]),
+            ([[0xEF, 0xBB]], [0xBF]),
+            ([[0xEF], [0xBB]], [0xBF]),
+        ]
+
+        for (prefix, tail) in chunkings {
+            var parser = SSEFrameParser()
+            for chunk in prefix {
+                XCTAssertEqual(parser.feed(chunk), [])
+            }
+            XCTAssertEqual(
+                parser.feed(tail + Array("data: first\n\n".utf8)),
+                [SSEFrame(data: "first")],
+                "BOM chunks: \(prefix + [tail])"
+            )
+        }
+    }
+
+    func testSSEFrameParserIgnoresEmptyChunksWhileCheckingForBOM() {
+        var parser = SSEFrameParser()
+
+        XCTAssertEqual(parser.feed([]), [])
+        XCTAssertEqual(parser.feed([]), [])
+        XCTAssertEqual(parser.feed([0xEF]), [])
+        XCTAssertEqual(parser.feed([]), [])
+        XCTAssertEqual(
+            parser.feed([0xBB, 0xBF] + Array("data: first\n\n".utf8)),
+            [SSEFrame(data: "first")]
+        )
+    }
+
+    func testSSEFrameParserPreservesNonMatchingBOMPrefixes() {
+        let prefixes: [[[UInt8]]] = [
+            [[0xEF]],
+            [[0xEF], [0xBB]],
+            [[0xEF], [0xBC], [0x81]], // Fullwidth exclamation mark (！).
+        ]
+
+        for chunks in prefixes {
+            var parser = SSEFrameParser()
+            for chunk in chunks {
+                XCTAssertEqual(parser.feed(chunk), [])
+            }
+            // The prefix makes the first field unrecognized. Losing it would emit an extra frame.
+            XCTAssertEqual(
+                parser.feed("data: ignored\n\ndata: kept\n\n"),
+                [SSEFrame(data: "kept")],
+                "Non-BOM chunks: \(chunks)"
+            )
+        }
+    }
+
+    func testSSEFrameParserProcessesLineEndingsThatDisproveBOM() {
+        let endings: [[[UInt8]]] = [
+            [[0xEF, 0x0D], [0x0A]],
+            [[0xEF], [0x0D]],
+            [[0xEF, 0xBB], [0x0A]],
+        ]
+
+        for chunks in endings {
+            var parser = SSEFrameParser()
+            for chunk in chunks {
+                XCTAssertEqual(parser.feed(chunk), [])
+            }
+            XCTAssertEqual(
+                parser.feed("data: first\r\ndata: second\r\r"),
+                [SSEFrame(data: "first\nsecond")],
+                "Line-ending chunks: \(chunks)"
+            )
+        }
+    }
+
+    func testSSEFrameParserRestartsBOMDetectionOnReconnect() {
+        var parser = SSEFrameParser()
+        XCTAssertEqual(parser.feed([0xEF, 0xBB]), [])
+
+        parser.resetForReconnect()
+        XCTAssertEqual(parser.feed("id: evt-1\nretry: 500\ndata: second\n\n"), [
+            SSEFrame(id: "evt-1", data: "second", retryMilliseconds: 500),
+        ])
+
+        parser.resetForReconnect()
+        XCTAssertEqual(parser.feed([0xEF, 0xBB]), [])
+        XCTAssertEqual(parser.feed([0xBF] + Array("data: third\n\n".utf8)), [
+            SSEFrame(id: "evt-1", data: "third", retryMilliseconds: 500),
+        ])
+    }
+
+    func testSSEFrameParserPreservesMidstreamBOM() {
+        var parser = SSEFrameParser()
+        XCTAssertEqual(parser.feed("\u{FEFF}data: first\n\n"), [SSEFrame(data: "first")])
+        XCTAssertEqual(parser.feed("\u{FEFF}data: ignored\n\ndata: a\u{FEFF}b\n\n"), [
+            SSEFrame(data: "a\u{FEFF}b"),
+        ])
+    }
+
     func testSSEFrameParserPreservesEmptyDataFields() {
         var parser = SSEFrameParser()
 
