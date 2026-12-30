@@ -105,6 +105,26 @@ final class DiffParserTests: XCTestCase {
         XCTAssertEqual(files.totalDeletions, 3)
     }
 
+    func testParsesGitBinaryPatchAsBinary() throws {
+        let binaryPatch = """
+        diff --git a/Assets/icon.bin b/Assets/icon.bin
+        index 1111111..2222222 100644
+        GIT binary patch
+        literal 4
+        LcmZQzU|<0R002M$
+
+        literal 0
+        HcmV?d00001
+        """
+
+        let files = DiffParser().parse(binaryPatch)
+        XCTAssertEqual(files.count, 1)
+        let file = try XCTUnwrap(files.first)
+        XCTAssertEqual(file.path, "Assets/icon.bin")
+        XCTAssertTrue(file.isBinary)
+        XCTAssertTrue(file.hunks.isEmpty)
+    }
+
     func testParsesPlainUnifiedDiffAndCRLF() {
         let plain = "--- old/a.txt\t2026-01-01 10:00:00\r\n+++ new/a.txt\t2026-01-02 10:00:00\r\n@@ -1,2 +1,2 @@\r\n one\r\n-two\r\n+2\r\n--- b.txt\r\n+++ b.txt\r\n@@ -3 +3 @@\r\n-x\r\n+y\r\n"
         let files = DiffParser().parse(plain)

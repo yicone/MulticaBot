@@ -111,6 +111,19 @@ final class SSEEventStreamTests: XCTestCase {
         XCTAssertEqual(secondFrames[0].data, "你好世界")
     }
 
+    func testSSEFrameParserPreservesEmptyDataFields() {
+        var parser = SSEFrameParser()
+
+        let singleEmptyFrames = parser.feed("data:\n\n")
+        XCTAssertEqual(singleEmptyFrames.count, 1)
+        XCTAssertEqual(singleEmptyFrames[0].event, "message")
+        XCTAssertEqual(singleEmptyFrames[0].data, "")
+
+        let multilineFrames = parser.feed("data: first\ndata:\ndata: third\n\n")
+        XCTAssertEqual(multilineFrames.count, 1)
+        XCTAssertEqual(multilineFrames[0].data, "first\n\nthird")
+    }
+
     func testMulticaSSEEventDecoderDecodesAllCoreEvents() {
         let deltaFrame = SSEFrame(
             id: "1",
@@ -274,6 +287,57 @@ final class SSEEventStreamTests: XCTestCase {
             return nil
         }
         XCTAssertEqual(deltas, ["Part 1", " Part 2"])
+    }
+
+    func testSSEEventStreamHonorsRetryAfterSecondsOnTransientError() async throws {
+        let profile = ServerProfile.cloud(workspaceId: "ws-retry-after")
+        let auth = AuthManager.inMemory()
+        try await auth.upsertProfile(profile, token: "retry-token")
+        let apiClient = MulticaAPIClient(authManager: auth)
+
+        let transport = MockSSETransport(scripts: [
+            .init(
+                chunks: [
+                    .connected(statusCode: 429, contentType: "application/json", retryAfterSeconds: 30),
+                ]
+            ),
+            .init(
+                chunks: [
+                    .connected(statusCode: 200, contentType: "text/event-stream", retryAfterSeconds: nil),
+                ],
+                holdOpenUntilCancelled: true
+            ),
+        ])
+
+        let sleepRecorder = SleepRecorder()
+        let policy = SSEReconnectPolicy(
+            initialDelay: 1.0,
+            maxDelay: 10.0,
+            multiplier: 2.0,
+            maxRetries: 2,
+            jitterFactor: 0.0
+        )
+
+        let stream = SSEEventStream(
+            apiClient: apiClient,
+            transport: transport,
+            reconnectPolicy: policy,
+            sleep: { nanos in
+                await sleepRecorder.record(nanos)
+            }
+        )
+
+        for try await event in stream.events(for: profile) {
+            if event == .connected {
+                break
+            }
+        }
+
+        let requests = await transport.recordedRequests
+        XCTAssertEqual(requests.count, 2)
+        let sleeps = await sleepRecorder.recordedNanoseconds
+        XCTAssertEqual(sleeps.count, 1)
+        XCTAssertGreaterThanOrEqual(sleeps[0], 30_000_000_000)
     }
 
     func testSSEEventStreamDoesNotRetryOnUnauthorized() async throws {
