@@ -480,7 +480,7 @@ final class DiffParserTests: XCTestCase {
     func testParsesPlainUnifiedDiffWithCombiningMarkAfterMarkerSpaceAndTab() {
         let plain = [
             "--- \u{0301}.txt\t\u{0301}2026-01-01 00:00:00",
-            "+++  \u{0301}.txt  \t\u{0301}2026-01-02 00:00:00",
+            "+++  \u{0301}.txt\t\u{0301}2026-01-02 00:00:00",
             "@@ -1 +1 @@",
             "-old",
             "+new",
@@ -492,5 +492,17 @@ final class DiffParserTests: XCTestCase {
         XCTAssertEqual(files[0].change, .modified)
         XCTAssertEqual(files[0].additions, 1)
         XCTAssertEqual(files[0].deletions, 1)
+    }
+
+    func testPreservesTrailingSpaceInUnquotedMarkerPathBeforeTab() {
+        let gitTrailingTab = "diff --git a/x  b/x \n--- a/x \t\n+++ b/x \t\n@@ -1 +1 @@\n-old\n+new\n"
+        let gitFiles = DiffParser().parse(gitTrailingTab)
+        XCTAssertEqual(gitFiles.count, 1)
+        XCTAssertEqual(gitFiles.first.map { Array($0.path.utf8) }, [0x78, 0x20])
+
+        let withTimestamp = "--- a/note \t2026-01-01 10:00:00\n+++ b/note \t2026-01-02 10:00:00\n@@ -1 +1 @@\n-a\n+b\n"
+        let tsFiles = DiffParser().parse(withTimestamp)
+        XCTAssertEqual(tsFiles.count, 1)
+        XCTAssertEqual(tsFiles[0].path, "note ")
     }
 }

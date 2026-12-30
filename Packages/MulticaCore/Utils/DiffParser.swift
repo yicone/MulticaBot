@@ -252,14 +252,14 @@ private struct ParseState {
     }
 
     private static func unquotedMarkerPath(from bytes: [UInt8]) -> String {
-        let beforeTab: ArraySlice<UInt8>
+        let slice: ArraySlice<UInt8>
         if let tabIndex = bytes.firstIndex(of: UInt8(ascii: "\t")) {
-            beforeTab = bytes[..<tabIndex]
+            // A tab explicitly terminates the path (Git emits a trailing tab for paths ending in spaces).
+            slice = bytes[..<tabIndex]
         } else {
-            beforeTab = bytes[...]
+            slice = FileBuilder.trimmingASCIISpaces(bytes[...])
         }
-        let trimmed = FileBuilder.trimmingASCIISpaces(beforeTab)
-        return FileBuilder.unquote(String(decoding: trimmed, as: UTF8.self))
+        return FileBuilder.unquote(String(decoding: slice, as: UTF8.self))
     }
 }
 
